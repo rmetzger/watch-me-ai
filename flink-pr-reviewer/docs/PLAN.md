@@ -1,6 +1,6 @@
 # Flink PR Reviewer — Plan
 
-Status: **DRAFT, waiting for review** · Last updated: 2026-11-22
+Status: **Plan accepted; phase 0 in progress** · Last updated: 2026-11-22
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -26,6 +26,21 @@ where this project should stand out.
 
 **Constraint for now:** nothing gets posted to `apache/flink` until the community
 agrees. Reviews are produced and shown only inside our own infrastructure.
+
+### Principles
+
+1. **All state in the repo.** Plan, decisions, config, prompts, outputs and
+   usage logs live here. The exceptions are secrets and large caches.
+2. **Fair use of upstream services.** GitHub and Apache infrastructure (JIRA,
+   wiki, mailing lists) are shared resources, and the ASF is a non-profit.
+   Fetch as rarely as possible, prefer git and local copies over HTTP APIs,
+   cache everything, and never hammer anyone. Details in section 5.8.
+3. **Low noise over high recall.** A wrong or pointless comment costs more
+   trust than a missed nit.
+4. **Transparency.** The bot is clearly labelled, and how it works (prompts,
+   guidelines, numbers) is public.
+5. **Least privilege.** The review agent runs read-only, without network
+   access or write tokens.
 
 ### Non-goals (for now)
 
@@ -177,6 +192,65 @@ surface you're looking for.
   licence changes (NOTICE files).
 - Notes per module: what lives where, and what belongs in which layer.
 
+### 4.4 Evaluation (prompts, guidelines, models)
+
+Any change to prompts, guidelines, pipeline stages or model choice is a
+**variant**. A variant is checked against a frozen eval set before it becomes
+the default.
+
+- **A variant is a config override file** (`eval/variants/<name>.toml`),
+  merged over the defaults by the normal config loader. It covers the model
+  per stage, the backend, which passes are on, the prompt set
+  (`prompts/<set>/`) and the guidelines revision. Comparing models or
+  providers is just another variant (for example `backend.type =
+  "anthropic-api"`).
+- **Variant identity** is a hash of the effective config plus the prompt and
+  guidelines files. Results are cached per `(variant hash, PR)`, so a variant
+  that hasn't changed is never re-run.
+- **Eval sets** (`eval/sets/<name>.yaml`) list PRs with base and head SHAs
+  frozen at the PR's *first* revision.
+  - Two sizes: `smoke` (about 10 PRs, run on every prompt change) and `full`
+    (about 50–100 PRs, run before changing a default).
+  - A `dev` split to iterate on, and a `holdout` split used only for final
+    comparisons, so prompts aren't overfitted to the examples.
+- **Ground truth is kept apart from the inputs.** Human review comments,
+  the later commits that addressed them, and the final outcome are stored in
+  `eval/truth/<pr>.json` and never enter the reviewer's context. The reviewer
+  sees only the first revision.
+  - Truth is fetched once per PR and committed (fair use).
+- **Training-data leakage:** older Flink PRs and their reviews may be in a
+  model's training data. The holdout set prefers PRs created after the
+  evaluated models' training cutoffs, and results are also reported by PR
+  date.
+- **Metrics per variant:**
+  - *Recall:* the share of substantive human comments the bot also raised. An
+    LLM judge matches bot and human comments. The judge model is pinned
+    separately, so it stays the same across comparisons.
+  - *Precision:* the share of bot comments labelled `useful`. The judge
+    pre-labels and a human confirms. Labels are keyed by a hash of
+    (PR, path, line, normalised text), so they carry over between runs and
+    only new findings need labelling.
+  - *Verdict agreement* with what actually happened to the PR.
+  - *Noise:* comments per PR and the share of nits.
+  - *Robustness:* anchor validity and schema failures.
+  - *Cost:* tokens per stage, estimated $ at API prices, and wall time.
+- **Variance:** model output varies from run to run. Run the smoke set at
+  least 3 times per variant and report mean ± spread. A difference only counts
+  if it is bigger than the spread.
+- **Outputs:** `eval/runs/<date>-<variant>/` (review JSON and metrics per PR)
+  and a generated `eval/LEADERBOARD.md` (later also on Pages). Both are
+  committed, so results stay comparable across machines and over time.
+- **CLI:** `flink-reviewer eval run --set smoke --variant <name> --repeat 3`,
+  `eval compare <run-a> <run-b>`, and `eval label` (a labelling helper).
+- **Budget:** eval runs are logged in the same ledger but draw on a separate
+  eval budget, so experiments can't eat into the review budget.
+
+What makes the architecture eval-ready from phase 1:
+- Context assembly is deterministic: the reviewer's input depends only on
+  (snapshot, SHAs, variant).
+- Prompts, guidelines and model choice live only in files and config.
+- Every `review.json` records its variant hash.
+
 ---
 
 ## 5. Key design decisions
@@ -202,10 +276,13 @@ repo. The backtest set (phase 2) doubles as a **regression benchmark** for
 judging a model or provider switch before the subscription ends.
 
 ### 5.3 Configuration
-One TOML file (`flink-pr-reviewer/config/default.toml`) plus env-var
-overrides. It holds backend and auth mode, the model per stage (triage /
-review / verify), which passes are on, budget limits, PR selection filters,
-and output paths. Model IDs are set in config, never hard-coded.
+`flink-pr-reviewer/config/default.toml` holds every default. Override files are
+merged on top: `config/local.toml` (git-ignored), then `--config` /
+`FLINK_REVIEWER_CONFIG`. Eval variants use the same mechanism. Config covers
+the backend, the model per stage (triage / review / verify), which passes are
+on, budget limits, fair-use limits, PR selection filters and paths. Unknown
+keys are rejected. Model IDs are set in config, never hard-coded. Secrets
+come only from environment variables.
 
 ### 5.4 Token budget
 - Review each `(PR, head SHA)` **at most once**. Re-reviews after new pushes
@@ -239,7 +316,7 @@ watch-me-ai/
     ├── guidelines/                 # Flink review knowledge (community-editable)
     ├── data/prs/<n>/pr.json        # PR snapshots (metadata, files, comments, SHAs)
     ├── reviews/<n>/<sha>.json|.md  # review outputs
-    ├── eval/                       # backtest sets, human labels of bot comments
+    ├── eval/                       # sets, truth, variants, labels, runs, LEADERBOARD.md
     ├── runs/ledger.jsonl           # usage ledger
     └── tests/
 ```
@@ -257,7 +334,7 @@ laptop you work from `main`. → Q3.
   GitHub Actions is used only for CI (lint, tests, image builds) and the Pages
   deploy.
 
-### 5.7 Hosting and access control (proposal, pending decision → Q6)
+### 5.7 Hosting and access control (decided: single VM)
 
 Requirements (2026-11-22): GitHub login, so Flink committers can co-manage
 later. Users can see token usage. Committers can approve extra reviews beyond
@@ -347,7 +424,46 @@ token and the other secrets stay with Robert.
   can be automatic by checking `permissions.push` on `apache/flink` with the
   user's own OAuth token.
 
-### 5.8 Security
+### 5.8 Fair use of upstream services (decided 2026-11-22)
+
+Goal: be a good citizen towards GitHub and Apache infra. Every outbound call
+has to be justified.
+
+- **Git first.** One long-lived local mirror of `apache/flink`, updated with a
+  single incremental `git fetch` of `master` and `refs/pull/*/head` on a
+  schedule (default every 30 min). Reviews never fetch on their own. Code,
+  diffs, commit messages and history come from the mirror, not the API.
+- **Docs and style guide from git, not the website.** The Flink docs source is
+  in `apache/flink/docs/`, and the code style guide is in `apache/flink-web`.
+  We don't need to fetch `nightlies.apache.org` or `flink.apache.org`.
+- **GitHub API only for what git can't provide:** PR title and description,
+  labels, review comments.
+  - One incremental "PRs updated since T" listing per sync, which stops at the
+    first already-known PR.
+  - **Conditional requests (ETag / `If-None-Match`).** Unchanged resources
+    return 304, which doesn't count against the rate limit.
+  - Fetch per-PR details only when `updated_at` has changed. GraphQL where one
+    query replaces many REST calls.
+  - Respect the rate-limit headers. Back off on secondary limits. One request
+    at a time.
+- **Apache JIRA / wiki / lists:** fetch on demand only for PRs we actually
+  review, one request at a time with a minimum spacing per host. Long cache
+  lifetimes: JIRA tickets refresh only when a PR is re-reviewed *and* the
+  cached copy is older than 7 days. FLIP pages refresh after 30 days.
+  Mailing-list archives are immutable and cached forever.
+- **One HTTP client for everything** (`fetch/http.py`): an on-disk cache keyed
+  by URL with its ETag or Last-Modified value, a per-host minimum spacing, a
+  per-host daily request budget (it stops when exceeded), and a request
+  counter per host per day for the ledger and dashboard. No other code makes
+  HTTP calls.
+- **Committed snapshots are the cache of record.** `data/prs/<n>/pr.json`
+  means a laptop, the VM and a cloud session never re-fetch what someone has
+  already fetched.
+- **Tests never touch the network.** Fixtures are recorded once and committed.
+- **Configurable `User-Agent`** that identifies the tool, so upstream admins
+  can see who we are and contact us.
+
+### 5.9 Security
 PR content is untrusted input (prompt injection is possible). The review agent
 gets **read-only** tools on a local checkout, no network access, and no GitHub
 write token. Posting (later) is a separate step that only reads the validated
@@ -359,11 +475,12 @@ write token. Posting (later) is a separate step that only reads the validated
 
 Each phase ends with something you can look at and review.
 
-### Phase 0 — Scaffolding
-- [ ] `CLAUDE.md` (repo conventions, "update PLAN.md" rule), `.gitignore`
-- [ ] `pyproject.toml`, package skeleton, `config/default.toml`, config loader
-- [ ] CI workflow: ruff and pytest
-- [ ] `docs/DECISIONS.md` seeded with the decisions from this plan
+### Phase 0 — Scaffolding ✅ (2026-11-22, waiting for PR merge)
+- [x] `CLAUDE.md` (repo conventions, "update PLAN.md" rule), `.gitignore`
+- [x] `pyproject.toml`, package skeleton, `config/default.toml`, config loader
+      (deep-merged overrides, strict validation), `flink-reviewer config` CLI
+- [x] Tests (network blocked by a fixture), CI workflow: ruff and pytest
+- [x] `docs/DECISIONS.md` seeded with the decisions from this plan
 
 ### Phase 1 — First reviews, end to end
 - [ ] `fetch`: PR snapshot via the GitHub API, plus a git-only fallback
@@ -373,17 +490,18 @@ Each phase ends with something you can look at and review.
 - [ ] Pipeline v1: context → single deep-review pass → anchor validation → verdict
 - [ ] `render`: Markdown report per PR (summary, verdict, comments with diff excerpts)
 - [ ] Ledger
+- [ ] Provenance: `review.json` records the variant hash (config, prompts, guidelines)
 - [ ] Run on about 10 hand-picked PRs (mixed sizes and modules). You judge the quality.
 
-### Phase 2 — Quality
+### Phase 2 — Quality (measure first, then improve)
+- [ ] Eval harness (section 4.4): variants, eval sets, truth extraction,
+      judge, metrics, `LEADERBOARD.md`. Baseline the phase 1 pipeline.
+- [ ] Labelling helper for bot comments (`useful` / `wrong` / `noise`)
 - [ ] Guidelines pack v1 (code style guide plus area checklists)
-- [ ] Triage stage, separate design pass, verification pass
-- [ ] Backtest harness: historical PRs at their first revision compared with
-      the human review comments that followed (an LLM judge matches them),
-      plus verdict agreement
-- [ ] Labelling format for bot comments (`useful` / `wrong` / `noise`) to
-      measure precision
-- [ ] Iterate prompts against the backtest, and record the numbers in this file
+- [ ] Triage stage, separate design pass, verification pass, each measured
+      against the smoke set
+- [ ] Model comparison: at least two models per stage on the full set
+- [ ] Record headline numbers in this file
 
 ### Phase 3 — Publishing
 - [ ] Static site generator: index of reviewed PRs, and one page per PR
@@ -418,12 +536,10 @@ Each phase ends with something you can look at and review.
 - **Q2 — Where automated runs execute:** GitHub Actions with your subscription
   token as a secret (my recommendation), your laptop, or scheduled Claude
   cloud sessions?
-- **Q3 — Branching:** land work on `main` through PRs you merge, or may I push
-  to `main` directly?
-- **Q4 — PR scope for phase 1:** any modules you care about most (runtime,
-  table/SQL, connectors, checkpointing)? Any specific PRs you already know
-  are good or bad test cases?
-- **Q5 — Python** for the implementation: OK?
+- ~~**Q3 — Branching**~~ → **Decided:** work lands on `main` through PRs that
+  Robert merges.
+- **Q4 — PR scope for phase 1:** Robert will share example PRs later.
+- ~~**Q5 — Python**~~ → **Decided:** Python.
 - ~~**Q6 — Hosting**~~ → **Decided:** a single VM (option C). This also
   answers Q2. Provider proposal: Hetzner and Cloudflare Tunnel (section 5.7),
   waiting for confirmation.
