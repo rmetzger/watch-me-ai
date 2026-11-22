@@ -38,16 +38,11 @@ agrees. Reviews are produced and shown only inside our own infrastructure.
 
 ## 2. Feedback on the proposal (where I disagree or see risks)
 
-1. **GitHub Pages is not "internal".** `rmetzger/watch-me-ai` is a **private**
-   repo. Pages from a private repo needs a paid plan, and even then the site is
-   **public** (private Pages is an Enterprise Cloud feature). Publishing AI
-   critiques of named contributors' PRs on a public site *before* the community
-   agreed could hurt the buy-in you're trying to win.
-   **Proposal:** in phase 1, write reviews as Markdown files in the private repo.
-   GitHub renders them well, they need no infrastructure, and you can share
-   them with chosen people by adding them as collaborators. Build the static
-   site generator as well, but turn on public Pages only once you've picked a
-   showcase set, or after raising it on dev@. → Open question Q1.
+1. **GitHub Pages is not "internal".** Pages sites are public.
+   **Decided (2026-11-22):** fine. `watch-me-ai` will be made public, which also
+   makes Pages and Actions minutes free. Every Pages page still carries a clear
+   disclaimer: experimental, not posted to the PR, and not the views of the
+   Flink PMC. Because the repo is public, secrets must never be committed.
 
 2. **"Like a human review" should still be clearly a bot.** A machine account
    is fine under GitHub's terms, but the account name, bio and a footer on each
@@ -91,8 +86,9 @@ Tested on 2026-11-22:
 | --- | --- |
 | Python 3.13, `uv`, `git`, Claude Code CLI | ✅ installed |
 | Clone `apache/flink` and fetch PR heads (`refs/pull/<n>/head`) via git | ✅ works (anonymous git proxy) |
-| GitHub **API** for `apache/flink` (PR title, description, review comments) | ❌ This session's GitHub access covers only `rmetzger/watch-me-ai`. Reading `apache/flink` through the API would mean attaching it with push-level credentials, which I don't recommend. `gh` here is limited to search. |
-| `issues.apache.org` (JIRA), `flink.apache.org`, `cwiki.apache.org` | ❌ blocked by network policy. Can be allow-listed in the environment settings when we need them. |
+| GitHub **API and web** for `apache/flink` (PR title, description, review comments, `.diff` URLs) | ❌ Blocked by the Claude cloud GitHub proxy, not by GitHub. The proxy handles all GitHub traffic and allows only repos attached to the session, plus anonymous `git clone` and `git fetch` of public repos. Adding hosts to the allowlist doesn't help (`github.com` is already allowed). Attaching `apache/flink` would need the Claude GitHub App on the `apache` org, and it would put write-capable credentials in the session. **Workaround:** a GitHub Actions workflow in `watch-me-ai` fetches PR snapshots into `data/prs/` (its token can read public repos), and cloud sessions read them from the repo. |
+| `issues.apache.org` (JIRA), `cwiki.apache.org` (FLIPs), `nightlies.apache.org` (docs), `lists.apache.org` (dev@) | Blocked on the Default environment. Proposed a `watch-me-ai` environment that allows them (2026-11-22). |
+| `api.anthropic.com` | ✅ reachable |
 | Push to `watch-me-ai` | ✅ on the session branch `claude/blissful-allen-6xq10k`. `main` only with your permission or through PRs. |
 
 **What this means:** code, prompts and the review engine can be developed here,
@@ -258,10 +254,10 @@ laptop you work from `main`. → Q3.
   in a cloud session for the review step.
 - **Automated (phase 4), recommended:** a scheduled GitHub Actions workflow in
   `watch-me-ai` (fetch with `GITHUB_TOKEN`, review with the subscription token
-  stored as an Actions secret), committing results to the repo. Note that
-  Actions minutes on a private repo are limited. A Flink review job might take
-  10–20 minutes, so the free quota covers roughly 100–200 reviews a month.
-  Alternative: a scheduled Claude cloud session.
+  stored as an Actions secret), committing results to the repo. Actions
+  minutes are free once the repo is public. Alternative: a scheduled Claude
+  cloud session. Because of the GitHub proxy (section 3), the fetch step
+  must run in Actions or on the laptop in any case.
 
 ### 5.7 Security
 PR content is untrusted input (prompt injection is possible). The review agent
@@ -305,7 +301,7 @@ Each phase ends with something you can look at and review.
 - [ ] Static site generator: index of reviewed PRs, and one page per PR
       showing the diff hunks with inline comments and the verdict, linking to
       the real PR
-- [ ] Pages deploy workflow, enabled once Q1 is decided
+- [ ] Pages deploy workflow (the repo goes public, so Pages can be used)
 
 ### Phase 4 — Automation
 - [ ] `select`: pick new or updated PRs within budget
@@ -326,8 +322,8 @@ Each phase ends with something you can look at and review.
 
 ## 7. Open questions for you
 
-- **Q1 — Visibility:** start with Markdown reports in the private repo and
-  decide on public Pages later (my recommendation)? Or public Pages right away?
+- ~~**Q1 — Visibility**~~ → **Decided:** the repo goes public, and Pages may be
+  used from phase 3 on.
 - **Q2 — Where automated runs execute:** GitHub Actions with your subscription
   token as a secret (my recommendation), your laptop, or scheduled Claude
   cloud sessions?
