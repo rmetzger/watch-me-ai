@@ -1,0 +1,339 @@
+# Flink PR Reviewer — Plan
+
+Status: **DRAFT, waiting for review** · Last updated: 2026-11-22
+
+This file is the source of truth for where the project stands. Work happens in a
+Claude cloud session and on a laptop, so update this file whenever a decision is
+made or a phase moves forward. Don't rely on chat history.
+
+---
+
+## 1. Goal
+
+Raise PR quality on Apache Flink to a consistent level with an agentic reviewer
+that reviews the way a senior Flink committer does:
+
+- **Line level:** inline comments on correctness, error handling, error and log
+  messages, naming, tests, Javadoc, Flink code style, and nits.
+- **Design level:** is the change architecturally sound? Is it in the right layer
+  or module? Does it match the JIRA ticket or FLIP? Does it keep public API,
+  state, serializer and config compatibility? Is there a simpler way?
+- **Verdict:** `APPROVE` / `COMMENT` / `REQUEST_CHANGES` with a short summary,
+  laid out like a human GitHub review.
+
+Copilot-style reviewers mostly cover the first bullet. The second bullet is
+where this project should stand out.
+
+**Constraint for now:** nothing gets posted to `apache/flink` until the community
+agrees. Reviews are produced and shown only inside our own infrastructure.
+
+### Non-goals (for now)
+
+- Posting to `apache/flink` (later phase, gated on community buy-in).
+- Auto-fixing PRs or pushing code.
+- Reviewing repos other than `apache/flink` (keep the design open for
+  `flink-connector-*`, `flink-kubernetes-operator` and so on).
+
+---
+
+## 2. Feedback on the proposal (where I disagree or see risks)
+
+1. **GitHub Pages is not "internal".** `rmetzger/watch-me-ai` is a **private**
+   repo. Pages from a private repo needs a paid plan, and even then the site is
+   **public** (private Pages is an Enterprise Cloud feature). Publishing AI
+   critiques of named contributors' PRs on a public site *before* the community
+   agreed could hurt the buy-in you're trying to win.
+   **Proposal:** in phase 1, write reviews as Markdown files in the private repo.
+   GitHub renders them well, they need no infrastructure, and you can share
+   them with chosen people by adding them as collaborators. Build the static
+   site generator as well, but turn on public Pages only once you've picked a
+   showcase set, or after raising it on dev@. → Open question Q1.
+
+2. **"Like a human review" should still be clearly a bot.** A machine account
+   is fine under GitHub's terms, but the account name, bio and a footer on each
+   comment should say it's an AI reviewer run by you. Flink contributors (and
+   ASF) will react far worse to an undisclosed AI than to a labelled one. Also,
+   a non-committer's `APPROVE` doesn't count for merging, so phrase the verdict
+   as a recommendation ("Ready to merge from the bot's point of view").
+   Longer term, a GitHub App (shows as `[bot]`, higher rate limits) may fit
+   better than a user account. Worth asking ASF INFRA once we get there.
+
+3. **Subscription tokens in automation.** Running unattended reviews (CI, cron)
+   on a personal subscription token works technically: Claude Code supports an
+   OAuth token for headless and CI use. But check that your plan's terms allow
+   this use, and expect usage windows and caps to limit throughput. That's one
+   more reason for the configurable backend and a strict budget (sections 5.4
+   and 5.6).
+
+4. **"All state in the repo": agreed, with three exceptions:**
+   - **Secrets** (tokens, API keys) never go in the repo. They live in env vars,
+     GitHub Actions secrets, or a git-ignored local `.env`.
+   - **The Flink checkout** (several GB) lives in a git-ignored cache.
+     Everything we store records base and head SHAs, so diffs can always be
+     regenerated with git.
+   - **Large raw dumps** aren't committed. We store compact PR snapshots
+     (metadata, file list, comments) plus our review outputs.
+
+5. **Measure quality before scaling.** The fastest way to win the community over
+   (and to tune prompts, and later to compare model providers when the
+   subscription runs out) is a **backtest**: review historical PRs at their
+   *first* revision, then compare against what human reviewers actually raised
+   later. "The bot found 70% of what committers found, plus X real issues they
+   missed" is a far stronger pitch than a demo. This is phase 2.
+
+---
+
+## 3. What this cloud environment can and cannot do
+
+Tested on 2026-11-22:
+
+| Capability | Status |
+| --- | --- |
+| Python 3.13, `uv`, `git`, Claude Code CLI | ✅ installed |
+| Clone `apache/flink` and fetch PR heads (`refs/pull/<n>/head`) via git | ✅ works (anonymous git proxy) |
+| GitHub **API** for `apache/flink` (PR title, description, review comments) | ❌ This session's GitHub access covers only `rmetzger/watch-me-ai`. Reading `apache/flink` through the API would mean attaching it with push-level credentials, which I don't recommend. `gh` here is limited to search. |
+| `issues.apache.org` (JIRA), `flink.apache.org`, `cwiki.apache.org` | ❌ blocked by network policy. Can be allow-listed in the environment settings when we need them. |
+| Push to `watch-me-ai` | ✅ on the session branch `claude/blissful-allen-6xq10k`. `main` only with your permission or through PRs. |
+
+**What this means:** code, prompts and the review engine can be developed here,
+and reviews can run here on fixtures or git-only data. **Fetching PR metadata**
+needs a GitHub token, so it runs on your laptop (`gh auth`) or in GitHub Actions
+(`GITHUB_TOKEN` can read public repos). The tool is written so each step
+(fetch → review → render) runs separately and hands off through files in the
+repo, so it doesn't matter which machine runs which step.
+
+---
+
+## 4. Architecture
+
+```
+            ┌────────────┐   pr.json + diff   ┌──────────────┐  review.json  ┌──────────┐
+ apache/    │ 1. fetch   │ ─────────────────▶ │ 2. review    │ ────────────▶ │ 3. render│──▶ Markdown / static site
+ flink  ──▶ │ (GH API,   │   (committed to    │ (agent with  │  (committed)  │          │
+ + JIRA     │  git, JIRA)│    the repo)       │  read-only   │               └──────────┘
+            └────────────┘                    │  Flink repo) │                ┌──────────┐
+                                              └──────────────┘ ────────────▶  │ 4. post  │──▶ (later) GitHub review
+                                                     │                        └──────────┘
+                                                     ▼
+                                              runs/ledger.jsonl (tokens, cost, duration)
+```
+
+### 4.1 Review pipeline (inside step 2)
+
+1. **Context assembly** (no LLM): PR metadata, diff with explicit line
+   numbers, commit messages, the linked JIRA ticket (`FLINK-xxxxx` parsed from
+   the title), FLIP links, the touched modules, and the matching review
+   guidelines from `guidelines/`.
+2. **Triage** (short LLM call): classify the PR (bugfix / feature / refactor /
+   test / docs / deps / hotfix), its size and risk, and the modules touched.
+   Pick review depth and checklists, or skip it (for example a trivial
+   dependency bump).
+3. **Deep review** (agentic, can explore the Flink checkout at the PR head
+   with read-only tools: read, grep, `git log`, `git blame`): produces
+   candidate findings. The design pass and the line-level pass can be separate
+   prompts, each switched on or off in config.
+4. **Verification** (key to low noise): a sceptical second pass re-checks every
+   finding. Is it real? Is it in the diff's scope? Is it actionable? Is it
+   already handled elsewhere? Low-confidence findings are dropped or moved to
+   the summary. Noise is what makes contributors ignore review bots, so this
+   step matters.
+5. **Anchor validation** (no LLM): every inline comment must point at a line
+   that exists in a diff hunk (GitHub rejects other lines). Invalid anchors are
+   fixed or moved into the summary.
+6. **Verdict and summary:** what the PR does, overall assessment, blocking
+   issues, suggestions, nits, and the verdict.
+
+### 4.2 Output contract
+
+`review.json`, validated with pydantic, close to the shape of GitHub's
+"create review" API, so posting later is trivial:
+
+```jsonc
+{
+  "pr": 27000, "head_sha": "66ab32e9…", "base_sha": "…",
+  "verdict": "REQUEST_CHANGES",             // APPROVE | COMMENT | REQUEST_CHANGES
+  "summary": "markdown…",
+  "comments": [
+    { "path": "flink-runtime/src/main/java/…/Foo.java",
+      "line": 120, "side": "RIGHT", "start_line": null,
+      "severity": "blocking",               // blocking | suggestion | nit | question
+      "category": "error-handling",         // correctness, api-compat, architecture, tests, style, …
+      "body": "markdown…", "confidence": 0.8 }
+  ],
+  "meta": { "backend": "claude-code", "models": {…}, "tokens": {…},
+            "duration_s": 312, "tool_version": "0.1.0", "guidelines_rev": "<git sha>" }
+}
+```
+
+### 4.3 Flink knowledge ("guidelines pack")
+
+The design-level review depends on Flink-specific knowledge. It is kept as
+plain Markdown in `flink-pr-reviewer/guidelines/` so the **community can
+improve the reviewer through normal PRs**. This is also the collaboration
+surface you're looking for.
+
+- Flink Code Style and Quality Guide (from `apache/flink-web`, readable via git).
+- Checklists per area: public API annotations (`@Public`, `@PublicEvolving`,
+  `@Internal`) and compatibility, state and serializer compatibility,
+  checkpointing and recovery, threading (mailbox model), config options and
+  docs, metrics, exceptions and messages, logging, tests (no sleeps,
+  `MiniCluster` use, AssertJ), Table/SQL planner specifics, and dependency or
+  licence changes (NOTICE files).
+- Notes per module: what lives where, and what belongs in which layer.
+
+---
+
+## 5. Key design decisions
+
+### 5.1 Language and tooling
+Python 3.12+, `uv`, `ruff`, `pytest`, `pydantic`, `typer` for the CLI. One
+package, `flink_reviewer`, with the CLI `flink-reviewer` (`fetch`, `review`,
+`render`, `select`, `backtest`, and later `post`).
+
+### 5.2 Model backends (configurable)
+The reviewer talks to models only through a small `Backend` interface:
+"run this agent task with these tools against this workspace, return output
+matching this schema".
+
+| Backend | Covers | When |
+| --- | --- | --- |
+| `claude-code` | Runs Claude Code headless with read-only tools. Auth: **subscription OAuth token**, *or* an Anthropic API key, *or* Bedrock / Vertex / Foundry, all through Claude Code's own env vars. | **Phase 1 default.** Fastest path to high quality, uses your subscription. |
+| `anthropic-api` | Anthropic SDK with our own tool definitions (read / grep / git) and the SDK tool runner. | If we need finer control or batch pricing. |
+| `openai-compatible` / LiteLLM | Non-Claude models (if ASF, a sponsor, or self-hosting provides access). | Only once actually needed. The interface is in place from day one. |
+
+Prompts, tools and the output schema are provider-neutral and live in the
+repo. The backtest set (phase 2) doubles as a **regression benchmark** for
+judging a model or provider switch before the subscription ends.
+
+### 5.3 Configuration
+One TOML file (`flink-pr-reviewer/config/default.toml`) plus env-var
+overrides. It holds backend and auth mode, the model per stage (triage /
+review / verify), which passes are on, budget limits, PR selection filters,
+and output paths. Model IDs are set in config, never hard-coded.
+
+### 5.4 Token budget
+- Review each `(PR, head SHA)` **at most once**. Re-reviews after new pushes
+  are incremental and reuse earlier findings.
+- Skip filters: draft PRs, oversized diffs (configurable line limit), pure
+  dependency bumps, docs-only changes (optionally a cheaper "docs" path).
+- Daily and monthly caps on the number of reviews.
+- Every run appends to `runs/ledger.jsonl`: tokens in/out, cache hits, model,
+  backend, duration, and an estimated cost at API prices, even on the
+  subscription, so we know what a provider switch would cost.
+
+### 5.5 Repo layout and state
+```
+watch-me-ai/
+├── CLAUDE.md                       # conventions for any Claude session (cloud or laptop)
+├── .github/workflows/              # CI (lint and tests), later: Pages deploy, scheduled reviews
+└── flink-pr-reviewer/
+    ├── docs/PLAN.md                # this file, the living status
+    ├── docs/DECISIONS.md           # short ADR-style log
+    ├── pyproject.toml
+    ├── config/default.toml
+    ├── src/flink_reviewer/
+    │   ├── cli.py
+    │   ├── config.py
+    │   ├── fetch/                  # GitHub API, git, JIRA
+    │   ├── backends/               # base.py, claude_code.py, (anthropic_api.py, …)
+    │   ├── review/                 # pipeline stages, schema, anchor validation
+    │   ├── render/                 # Markdown and static site
+    │   └── eval/                   # backtest and metrics
+    ├── prompts/                    # stage prompts (versioned)
+    ├── guidelines/                 # Flink review knowledge (community-editable)
+    ├── data/prs/<n>/pr.json        # PR snapshots (metadata, files, comments, SHAs)
+    ├── reviews/<n>/<sha>.json|.md  # review outputs
+    ├── eval/                       # backtest sets, human labels of bot comments
+    ├── runs/ledger.jsonl           # usage ledger
+    └── tests/
+```
+Git-ignored: `.cache/` (Flink checkout), `.env`.
+
+**Branching:** this cloud session pushes to `claude/blissful-allen-6xq10k`.
+Proposal: everything lands on `main` through PRs, which you merge. On the
+laptop you work from `main`. → Q3.
+
+### 5.6 Where the reviews run
+- **Manual (phases 1–2):** `flink-reviewer review <pr>` on the laptop, or here
+  in a cloud session for the review step.
+- **Automated (phase 4), recommended:** a scheduled GitHub Actions workflow in
+  `watch-me-ai` (fetch with `GITHUB_TOKEN`, review with the subscription token
+  stored as an Actions secret), committing results to the repo. Note that
+  Actions minutes on a private repo are limited. A Flink review job might take
+  10–20 minutes, so the free quota covers roughly 100–200 reviews a month.
+  Alternative: a scheduled Claude cloud session.
+
+### 5.7 Security
+PR content is untrusted input (prompt injection is possible). The review agent
+gets **read-only** tools on a local checkout, no network access, and no GitHub
+write token. Posting (later) is a separate step that only reads the validated
+`review.json`.
+
+---
+
+## 6. Phases
+
+Each phase ends with something you can look at and review.
+
+### Phase 0 — Scaffolding
+- [ ] `CLAUDE.md` (repo conventions, "update PLAN.md" rule), `.gitignore`
+- [ ] `pyproject.toml`, package skeleton, `config/default.toml`, config loader
+- [ ] CI workflow: ruff and pytest
+- [ ] `docs/DECISIONS.md` seeded with the decisions from this plan
+
+### Phase 1 — First reviews, end to end
+- [ ] `fetch`: PR snapshot via the GitHub API, plus a git-only fallback
+      (commits and diff from `refs/pull/<n>/head`)
+- [ ] Flink checkout cache: shallow clone, then check out the PR head into a worktree
+- [ ] `claude-code` backend: headless run, read-only tools, JSON output, usage capture
+- [ ] Pipeline v1: context → single deep-review pass → anchor validation → verdict
+- [ ] `render`: Markdown report per PR (summary, verdict, comments with diff excerpts)
+- [ ] Ledger
+- [ ] Run on about 10 hand-picked PRs (mixed sizes and modules). You judge the quality.
+
+### Phase 2 — Quality
+- [ ] Guidelines pack v1 (code style guide plus area checklists)
+- [ ] Triage stage, separate design pass, verification pass
+- [ ] Backtest harness: historical PRs at their first revision compared with
+      the human review comments that followed (an LLM judge matches them),
+      plus verdict agreement
+- [ ] Labelling format for bot comments (`useful` / `wrong` / `noise`) to
+      measure precision
+- [ ] Iterate prompts against the backtest, and record the numbers in this file
+
+### Phase 3 — Publishing
+- [ ] Static site generator: index of reviewed PRs, and one page per PR
+      showing the diff hunks with inline comments and the verdict, linking to
+      the real PR
+- [ ] Pages deploy workflow, enabled once Q1 is decided
+
+### Phase 4 — Automation
+- [ ] `select`: pick new or updated PRs within budget
+- [ ] Scheduled Actions workflow: fetch → review → render → commit
+- [ ] Budget dashboard (from the ledger)
+
+### Phase 5 — Community rollout
+- [ ] Showcase and backtest numbers shared on dev@flink.apache.org
+- [ ] Create a bot account (clearly labelled) and decide between user and GitHub App
+- [ ] `post` command: dry run → post to a test fork → opt-in on `apache/flink`
+      (for example only when the PR author asks with a label or comment)
+
+### Phase 6 — Model independence
+- [ ] Second backend, chosen by whatever access is actually available then;
+      check it against the backtest benchmark
+
+---
+
+## 7. Open questions for you
+
+- **Q1 — Visibility:** start with Markdown reports in the private repo and
+  decide on public Pages later (my recommendation)? Or public Pages right away?
+- **Q2 — Where automated runs execute:** GitHub Actions with your subscription
+  token as a secret (my recommendation), your laptop, or scheduled Claude
+  cloud sessions?
+- **Q3 — Branching:** land work on `main` through PRs you merge, or may I push
+  to `main` directly?
+- **Q4 — PR scope for phase 1:** any modules you care about most (runtime,
+  table/SQL, connectors, checkpointing)? Any specific PRs you already know
+  are good or bad test cases?
+- **Q5 — Python** for the implementation: OK?
