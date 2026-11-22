@@ -259,7 +259,50 @@ laptop you work from `main`. → Q3.
   cloud session. Because of the GitHub proxy (section 3), the fetch step
   must run in Actions or on the laptop in any case.
 
-### 5.7 Security
+### 5.7 Hosting and access control (proposal, pending decision → Q6)
+
+Requirements (2026-11-22): GitHub login, so Flink committers can co-manage
+later. Users can see token usage. Committers can approve extra reviews beyond
+the default one. PR authors can request up to 3 follow-up reviews.
+
+**Key point:** the system splits into two parts.
+- **Control plane:** login, roles, quotas, approvals, dashboard. This part is light.
+- **Worker plane:** a 10–20 minute agent run on a multi-GB Flink checkout with
+  git and the Claude Code CLI. This part needs a real container or VM, so it
+  **cannot** run on Cloudflare Workers itself.
+
+| Option | Control plane | Worker | Cost | Notes |
+| --- | --- | --- | --- | --- |
+| A. GitHub-native | GitHub itself: Issues and labels as the request and approval UI, repo roles as permissions, Pages as the dashboard | GitHub Actions (free on public repos, 4 vCPU / 16 GB runners) | $0 | No auth code to write. All state stays in the repo. The UX is GitHub's UI, not a custom app. |
+| B. Cloudflare Workers + Actions | Worker with GitHub OAuth, D1 database, small dashboard | GitHub Actions, triggered through the API | $0–5/mo | Proper UI. No server to patch. Co-managers don't need write access to the repo (see the security note below). |
+| C. Single VM (Hetzner, about €5/mo) | Small web app and SQLite | Same VM | about €5/mo | Simplest to debug. You own patching, TLS, backups and hardening, and one box holds every secret. |
+
+**Recommendation:** start with **A**. It fits the current plan and costs
+nothing. Keep the data model independent of the UI so **B** can be added on top
+once committers co-manage the tool. Choose **C** only if Actions limits get in
+the way.
+
+**Security note:** anyone with *write* access to `watch-me-ai` can change a
+workflow and read its secrets, including the Claude token. Under A,
+co-managers therefore get the **triage** role (labels and issues only), and
+the token sits behind a protected GitHub Actions environment. Under B,
+co-managers act through the app and never need repo write access.
+
+**Policy model (the same for A, B and C):**
+- Roles: `admin` (you); `maintainer` (committers: approve extra reviews,
+  adjust filters); `author` (may request follow-ups on their own PRs, checked
+  against the PR's `user.login`); `public` (read only).
+- Each PR gets 1 automatic initial review if it passes the filters.
+- Up to 3 follow-up reviews requested by the author, and only after the head
+  SHA has changed since the last review.
+- Extra reviews approved by maintainers, limited only by the global budget.
+- Global daily and monthly caps, plus a kill switch. Every trigger is logged
+  with who asked.
+- Committer check: a hand-maintained list of maintainers at first. Later this
+  can be automatic by checking `permissions.push` on `apache/flink` with the
+  user's own OAuth token.
+
+### 5.8 Security
 PR content is untrusted input (prompt injection is possible). The review agent
 gets **read-only** tools on a local checkout, no network access, and no GitHub
 write token. Posting (later) is a separate step that only reads the validated
@@ -333,3 +376,6 @@ Each phase ends with something you can look at and review.
   table/SQL, connectors, checkpointing)? Any specific PRs you already know
   are good or bad test cases?
 - **Q5 — Python** for the implementation: OK?
+- **Q6 — Hosting:** GitHub-native first, with a Cloudflare Workers UI later
+  (my recommendation, section 5.7)? Or Workers or a VM from the start? This
+  also answers Q2.
