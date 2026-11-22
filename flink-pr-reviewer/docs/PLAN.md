@@ -285,6 +285,13 @@ confirmed by Robert):
   this size, still cheaper than DigitalOcean or AWS Lightsail for the same
   specs. Go bigger only if the reviewer later has to compile Flink or run its
   tests.
+  *Sizing (2026-11-22):* the minimum is about 2 GB RAM, which is enough for
+  one review at a time with a 2–4 GB swapfile. CX23 and CX33 were shown as
+  "not available" (prices incl. VAT: CX23 $8.51, CX33 $12.71; CPX12 with
+  1 vCPU / 2 GB costs $13.91). Check the other locations first. Use CPX12 only
+  as a stopgap, and rescale "CPU/RAM only" so the disk stays small and you
+  can move back down later. The server isn't needed until phase 4. Keep IPv4:
+  GitHub has historically been reachable only over IPv4.
 - **In front: Cloudflare free plan and Cloudflare Tunnel.** The `cloudflared`
   container makes outbound-only connections to Cloudflare. HTTPS certificates,
   DDoS protection and WAF basics come from Cloudflare. **The Hetzner Cloud
