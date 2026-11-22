@@ -252,12 +252,10 @@ laptop you work from `main`. → Q3.
 ### 5.6 Where the reviews run
 - **Manual (phases 1–2):** `flink-reviewer review <pr>` on the laptop, or here
   in a cloud session for the review step.
-- **Automated (phase 4), recommended:** a scheduled GitHub Actions workflow in
-  `watch-me-ai` (fetch with `GITHUB_TOKEN`, review with the subscription token
-  stored as an Actions secret), committing results to the repo. Actions
-  minutes are free once the repo is public. Alternative: a scheduled Claude
-  cloud session. Because of the GitHub proxy (section 3), the fetch step
-  must run in Actions or on the laptop in any case.
+- **Automated (phase 4):** on the VM (section 5.7). A scheduler and a worker
+  queue handle fetch, review and render, then export the results to the repo.
+  GitHub Actions is used only for CI (lint, tests, image builds) and the Pages
+  deploy.
 
 ### 5.7 Hosting and access control (proposal, pending decision → Q6)
 
@@ -277,16 +275,56 @@ the default one. PR authors can request up to 3 follow-up reviews.
 | B. Cloudflare Workers + Actions | Worker with GitHub OAuth, D1 database, small dashboard | GitHub Actions, triggered through the API | $0–5/mo | Proper UI. No server to patch. Co-managers don't need write access to the repo (see the security note below). |
 | C. Single VM (Hetzner, about €5/mo) | Small web app and SQLite | Same VM | about €5/mo | Simplest to debug. You own patching, TLS, backups and hardening, and one box holds every secret. |
 
-**Recommendation:** start with **A**. It fits the current plan and costs
-nothing. Keep the data model independent of the UI so **B** can be added on top
-once committers co-manage the tool. Choose **C** only if Actions limits get in
-the way.
+**Decided (2026-11-22): C, a single VM.** Proposed setup (provider still to be
+confirmed by Robert):
 
-**Security note:** anyone with *write* access to `watch-me-ai` can change a
-workflow and read its secrets, including the Claude token. Under A,
-co-managers therefore get the **triage** role (labels and issues only), and
-the token sits behind a protected GitHub Actions environment. Under B,
-co-managers act through the app and never need repo write access.
+- **VM: Hetzner Cloud**, a shared-vCPU (CX-class) server with 2 vCPU, 8 GB RAM
+  and 80 GB disk, running Ubuntu LTS with unattended security upgrades. DDoS
+  filtering is included at no charge. Hetzner raised prices sharply in 2026,
+  so check the official price selector. Expect very roughly €5–10/month for
+  this size, still cheaper than DigitalOcean or AWS Lightsail for the same
+  specs. Go bigger only if the reviewer later has to compile Flink or run its
+  tests.
+- **In front: Cloudflare free plan and Cloudflare Tunnel.** The `cloudflared`
+  container makes outbound-only connections to Cloudflare. HTTPS certificates,
+  DDoS protection and WAF basics come from Cloudflare. **The Hetzner Cloud
+  Firewall blocks all inbound traffic**, so the origin can't be attacked
+  directly even if its IP leaks. This needs a domain whose DNS is on
+  Cloudflare (about €10/year). Optional extra layer: Cloudflare Access (free
+  up to 50 users) in front of `/admin`, with GitHub as the login provider.
+- **SSH:** through Tailscale (free), so port 22 stays closed too. Or as a
+  fallback, port 22 open only to your IP, with key-only login.
+- **App:** Docker Compose with `web` (GitHub OAuth, dashboard, API), `worker`
+  (review runner as an unprivileged user that can't see the web app's
+  secrets), and `cloudflared`. Operational state lives in SQLite.
+- **Backups, three layers:**
+  1. Hetzner automated daily backups (paid add-on, 7 kept) to restore the
+     whole VM.
+  2. Litestream continuously replicates SQLite to Cloudflare R2 (free tier),
+     for point-in-time restores of the database.
+  3. Review outputs and the usage log are exported to this git repo, which is
+     also the public archive behind Pages.
+- **Rebuildable, not just backed up:** cloud-init, compose files and config
+  live in `flink-pr-reviewer/deploy/`. A fresh VM takes about 15 minutes from
+  the repo plus the secrets.
+- **Deploys are pull-based:** the VM pulls `main` or images from GHCR on a
+  timer, so CI never needs SSH keys to the box. (The Claude cloud session
+  can't SSH out anyway.)
+- **Monitoring:** a free external uptime check, plus alerts (email or Matrix)
+  for failed reviews and budget thresholds.
+- **Side effect:** the VM uses a normal GitHub token (the bot account), so the
+  Claude-proxy limit on the GitHub API (section 3) doesn't apply there.
+
+Rough total: about €7–13/month (VM, backups, domain). Cloudflare and R2 cost
+€0 at this scale.
+
+Needed from Robert: a Hetzner account, a Cloudflare account and domain, the
+bot GitHub account plus a GitHub OAuth App, and a Claude token for the worker
+(`claude setup-token`).
+
+**Security note:** co-managers (committers) act only through the web app's
+GitHub login. They never get SSH access or repo write access, so the Claude
+token and the other secrets stay with Robert.
 
 **Policy model (the same for A, B and C):**
 - Roles: `admin` (you); `maintainer` (committers: approve extra reviews,
@@ -346,10 +384,13 @@ Each phase ends with something you can look at and review.
       the real PR
 - [ ] Pages deploy workflow (the repo goes public, so Pages can be used)
 
-### Phase 4 — Automation
-- [ ] `select`: pick new or updated PRs within budget
-- [ ] Scheduled Actions workflow: fetch → review → render → commit
-- [ ] Budget dashboard (from the ledger)
+### Phase 4 — Automation and hosting (VM)
+- [ ] `deploy/`: cloud-init, Docker Compose (web, worker, cloudflared), Litestream config
+- [ ] Web app: GitHub OAuth login, roles, policy model (section 5.7), audit log
+- [ ] `select` plus a scheduler on the VM: pick new or updated PRs within budget
+- [ ] Worker queue: fetch → review → render → export to the repo
+- [ ] Dashboard: reviews, token usage, budget; maintainer approvals; author follow-up requests
+- [ ] Provision the VM, Cloudflare Tunnel, backups and the uptime check
 
 ### Phase 5 — Community rollout
 - [ ] Showcase and backtest numbers shared on dev@flink.apache.org
@@ -376,6 +417,6 @@ Each phase ends with something you can look at and review.
   table/SQL, connectors, checkpointing)? Any specific PRs you already know
   are good or bad test cases?
 - **Q5 — Python** for the implementation: OK?
-- **Q6 — Hosting:** GitHub-native first, with a Cloudflare Workers UI later
-  (my recommendation, section 5.7)? Or Workers or a VM from the start? This
-  also answers Q2.
+- ~~**Q6 — Hosting**~~ → **Decided:** a single VM (option C). This also
+  answers Q2. Provider proposal: Hetzner and Cloudflare Tunnel (section 5.7),
+  waiting for confirmation.
