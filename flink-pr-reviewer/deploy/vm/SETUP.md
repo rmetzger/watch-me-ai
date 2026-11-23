@@ -22,8 +22,9 @@ for IPv4 = €13.08/month incl. VAT, plus about 20% for backups.
    - Optional: restrict TCP 22 to your own IP.
 2. **Server** (Servers → Add server):
    - Location **Helsinki**, image **Ubuntu 26.04**, type **CAX21**
-     (Arm64), networking **IPv4 + IPv6**. Keep IPv4: GitHub has historically
-     been reachable only over IPv4.
+     (Arm64), networking **IPv4 + IPv6**. **IPv4 is required:** GitHub
+     (git, API and release downloads) can't be reached over IPv6. If the server
+     already exists without IPv4, see "Troubleshooting" at the end.
    - **SSH key:** add and select your public key. Without one, Hetzner emails
      a root password, which we don't want.
    - **Firewall:** select `watch-me-ai`.
@@ -112,3 +113,78 @@ the repo (`CLAUDE.md`, `flink-pr-reviewer/docs/PLAN.md`).
   the Hetzner firewall, so no inbound ports remain.
 - Reboot after kernel updates: `sudo reboot` as `ops` when
   `/var/run/reboot-required` exists.
+
+## Troubleshooting
+
+### Server created without IPv4 (`network is unreachable` when contacting GitHub)
+
+GitHub can't be reached over IPv6, so an IPv6-only server can't use `gh`,
+`git clone` from GitHub, or any installer that downloads from GitHub releases
+(for example `uv`). Add a primary IPv4 address (about €0.60/month):
+
+1. Power the server off. Hetzner only assigns primary IPs to stopped servers.
+   As `ops`:
+
+   ```bash
+   sudo poweroff
+   ```
+
+2. In the Hetzner console open the server → **Networking** → **Primary IPv4**
+   → create and assign a new IPv4 address in Helsinki. Alternatively use
+   **Primary IPs** → **Create Primary IP**, then assign it to `watch-me-ai-1`.
+3. Power the server on and log in as `ops`. Check that it has an IPv4 address:
+
+   ```bash
+   ip -4 -br addr
+   ```
+
+   Check that GitHub is reachable (expect `HTTP/2 200`):
+
+   ```bash
+   curl -4 -sI https://api.github.com | head -1
+   ```
+
+4. If `ip -4 -br addr` shows only `lo`, IPv4 DHCP isn't enabled. Find the
+   interface name (usually `enp1s0` on Arm servers, `eth0` on x86):
+
+   ```bash
+   ip -br link
+   ```
+
+   Enable DHCP for IPv4 on it (replace `enp1s0` if the name differs):
+
+   ```bash
+   printf 'network:\n  version: 2\n  ethernets:\n    enp1s0:\n      dhcp4: true\n' | sudo tee /etc/netplan/60-ipv4.yaml
+   ```
+
+   ```bash
+   sudo chmod 600 /etc/netplan/60-ipv4.yaml && sudo netplan apply
+   ```
+
+5. Tools that the bootstrap downloads from GitHub probably failed. Check the
+   bootstrap log:
+
+   ```bash
+   grep -iE 'error|fail' /var/log/cloud-init-output.log
+   ```
+
+   Then, as `claude`, check that `uv` and `claude` are both listed:
+
+   ```bash
+   ls ~/.local/bin
+   ```
+
+   Re-run the installer for any tool that's missing:
+
+   ```bash
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   ```
+
+   ```bash
+   curl -fsSL https://claude.ai/install.sh | bash
+   ```
+
+### `gh auth login` mentions the scopes `repo` and `read:org`
+
+That message is about classic tokens. A fine-grained token (section 3) works
+without those scopes, so ignore the hint.
