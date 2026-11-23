@@ -352,23 +352,19 @@ the default one. PR authors can request up to 3 follow-up reviews.
 | B. Cloudflare Workers + Actions | Worker with GitHub OAuth, D1 database, small dashboard | GitHub Actions, triggered through the API | $0–5/mo | Proper UI. No server to patch. Co-managers don't need write access to the repo (see the security note below). |
 | C. Single VM (Hetzner, about €5/mo) | Small web app and SQLite | Same VM | about €5/mo | Simplest to debug. You own patching, TLS, backups and hardening, and one box holds every secret. |
 
-**Decided (2026-11-22): C, a single VM.** Proposed setup (provider still to be
-confirmed by Robert):
+**Decided (2026-11-22): C, a single VM, on Hetzner Cloud.**
 
-- **VM: Hetzner Cloud**, a shared-vCPU (CX-class) server with 2 vCPU, 8 GB RAM
-  and 80 GB disk, running Ubuntu LTS with unattended security upgrades. DDoS
-  filtering is included at no charge. Hetzner raised prices sharply in 2026,
-  so check the official price selector. Expect very roughly €5–10/month for
-  this size, still cheaper than DigitalOcean or AWS Lightsail for the same
-  specs. Go bigger only if the reviewer later has to compile Flink or run its
-  tests.
-  *Sizing (2026-11-22):* the minimum is about 2 GB RAM, which is enough for
-  one review at a time with a 2–4 GB swapfile. CX23 and CX33 were shown as
-  "not available" (prices incl. VAT: CX23 $8.51, CX33 $12.71; CPX12 with
-  1 vCPU / 2 GB costs $13.91). Check the other locations first. Use CPX12 only
-  as a stopgap, and rescale "CPU/RAM only" so the disk stays small and you
-  can move back down later. The server isn't needed until phase 4. Keep IPv4:
-  GitHub has historically been reachable only over IPv4.
+- **VM: Hetzner Cloud CAX21** (Arm64 Ampere, 4 vCPU, 8 GB RAM, 80 GB NVMe),
+  **Helsinki**, **Ubuntu 26.04**. Price: €13.08/month incl. VAT and IPv4,
+  plus backups. DDoS filtering is included at no charge. Unattended security
+  upgrades. **The VM is also the development box** (Claude Code sessions run
+  as the unprivileged `claude` user through Remote Control). Bootstrap and
+  instructions: `deploy/vm/cloud-init.yaml` and `deploy/vm/SETUP.md`.
+  - Arm64 means Docker images must be built for `linux/arm64`. GitHub offers
+    free Arm runners for public repos.
+  - About 2 GB RAM would be the minimum (one review at a time). 8 GB leaves
+    room for dev sessions and later for concurrent reviews. Keep IPv4:
+    GitHub has historically been reachable only over IPv4.
 - **In front: Cloudflare free plan and Cloudflare Tunnel.** The `cloudflared`
   container makes outbound-only connections to Cloudflare. HTTPS certificates,
   DDoS protection and WAF basics come from Cloudflare. **The Hetzner Cloud
@@ -481,6 +477,9 @@ Each phase ends with something you can look at and review.
       (deep-merged overrides, strict validation), `flink-reviewer config` CLI
 - [x] Tests (network blocked by a fixture), CI workflow: ruff and pytest
 - [x] `docs/DECISIONS.md` seeded with the decisions from this plan
+- [x] VM bootstrap (`deploy/vm/`): cloud-init and setup guide
+- [ ] VM created and set up by Robert (SETUP.md steps 1–4), with Remote
+      Control running
 
 ### Phase 1 — First reviews, end to end
 - [ ] `fetch`: PR snapshot via the GitHub API, plus a git-only fallback
@@ -515,7 +514,7 @@ Each phase ends with something you can look at and review.
 - [ ] `select` plus a scheduler on the VM: pick new or updated PRs within budget
 - [ ] Worker queue: fetch → review → render → export to the repo
 - [ ] Dashboard: reviews, token usage, budget; maintainer approvals; author follow-up requests
-- [ ] Provision the VM, Cloudflare Tunnel, backups and the uptime check
+- [ ] Production setup on the VM: service user, Docker, Cloudflare Tunnel, Litestream, uptime check
 
 ### Phase 5 — Community rollout
 - [ ] Showcase and backtest numbers shared on dev@flink.apache.org
