@@ -116,6 +116,37 @@ the repo (`CLAUDE.md`, `flink-pr-reviewer/docs/PLAN.md`).
 - Reboot after kernel updates: `sudo reboot` as `ops` when
   `/var/run/reboot-required` exists.
 
+## 6. Review website (phase 3)
+
+`flink-reviewer site serve` builds the static site from `reviews/` and serves
+it on `127.0.0.1:8080` only (no scripts, strict security headers, no directory
+listings). The Cloudflare Tunnel is the only public entry point: point its
+public hostname at `http://localhost:8080`. The site is rebuilt automatically
+after every `flink-reviewer review` run.
+
+To keep it running across reboots, as `ops` allow the `claude` user's services
+to run without a login session:
+
+```bash
+sudo loginctl enable-linger claude
+```
+
+Then, as `claude`:
+
+```bash
+mkdir -p ~/.config/systemd/user && cp ~/watch-me-ai/flink-pr-reviewer/deploy/vm/review-site.service ~/.config/systemd/user/
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now review-site
+```
+
+Check it:
+
+```bash
+curl -sI http://127.0.0.1:8080/ | head -1
+```
+
 ## Troubleshooting
 
 ### Server created without IPv4 (`network is unreachable` when contacting GitHub)

@@ -516,11 +516,18 @@ Each phase ends with something you can look at and review.
 - [ ] Model comparison: at least two models per stage on the full set
 - [ ] Record headline numbers in this file
 
-### Phase 3 — Publishing
-- [ ] Static site generator: index of reviewed PRs, and one page per PR
-      showing the diff hunks with inline comments and the verdict, linking to
-      the real PR
-- [ ] Pages deploy workflow (the repo goes public, so Pages can be used)
+### Phase 3 — Publishing (on the VM, not GitHub Pages; decided 2026-11-23)
+- [x] Static site generator (`flink-reviewer site build`): index of reviewed
+      PRs, one page per review with diff excerpts and inline comments, links
+      to older reviews of the same PR. Markdown rendered with raw HTML off,
+      everything else escaped, no scripts.
+- [x] `flink-reviewer site serve`: localhost-only static server (CSP without
+      scripts, nosniff, no directory listings, GET/HEAD only). Rebuilt after
+      every review run. systemd user unit in `deploy/vm/review-site.service`.
+- [ ] Cloudflare Tunnel public hostname → `http://localhost:8080` (Robert is
+      setting this up)
+- [ ] Decide on access: public, or behind Cloudflare Access (GitHub login)
+      until the community has seen it
 
 ### Phase 4 — Automation and hosting (VM)
 - [ ] `deploy/`: cloud-init, Docker Compose (web, worker, cloudflared), Litestream config

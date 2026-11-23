@@ -153,8 +153,43 @@ def review(
             + (f", ~${cost:.2f}" if cost else "")
             + f" -> {path.with_suffix('.md')}"
         )
+    from flink_reviewer.render.site import build_site
+
+    build_site(cfg.paths.reviews_dir, cfg.paths.site_dir)  # keep the website current
     if failed:
         raise typer.Exit(1)
+
+
+site_app = typer.Typer(help="The review website.", no_args_is_help=True)
+app.add_typer(site_app, name="site")
+
+
+@site_app.command("build")
+def site_build(config: ConfigOption = None) -> None:
+    """Regenerate the website from all stored reviews."""
+    from flink_reviewer.render.site import build_site
+
+    cfg = load_config(config)
+    count = build_site(cfg.paths.reviews_dir, cfg.paths.site_dir)
+    typer.echo(f"built {count} review pages into {cfg.paths.site_dir}")
+
+
+@site_app.command("serve")
+def site_serve(config: ConfigOption = None) -> None:
+    """Build the website, then serve it on the configured localhost port."""
+    from flink_reviewer.render.serve import make_server
+    from flink_reviewer.render.site import build_site
+
+    cfg = load_config(config)
+    build_site(cfg.paths.reviews_dir, cfg.paths.site_dir)
+    server = make_server(cfg.paths.site_dir, cfg.site.host, cfg.site.port)
+    typer.echo(f"serving {cfg.paths.site_dir} on http://{cfg.site.host}:{cfg.site.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 @app.command("render")
