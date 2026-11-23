@@ -55,6 +55,11 @@ class ReviewConfig(_Strict):
     diff_context_lines: int
 
 
+class SiteConfig(_Strict):
+    host: str
+    port: int
+
+
 class HostPolicy(_Strict):
     min_interval_s: float
     daily_request_budget: int
@@ -78,6 +83,7 @@ class PathsConfig(_Strict):
     reviews_dir: Path
     runs_dir: Path
     prompts_dir: Path
+    site_dir: Path
 
     def resolved(self, root: Path) -> PathsConfig:
         return PathsConfig(
@@ -92,6 +98,7 @@ class Config(_Strict):
     review: ReviewConfig
     budget: BudgetConfig
     fair_use: FairUseConfig
+    site: SiteConfig
     paths: PathsConfig
 
 
