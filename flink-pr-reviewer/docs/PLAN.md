@@ -354,17 +354,16 @@ the default one. PR authors can request up to 3 follow-up reviews.
 
 **Decided (2026-11-22): C, a single VM, on Hetzner Cloud.**
 
-- **VM: Hetzner Cloud CAX21** (Arm64 Ampere, 4 vCPU, 8 GB RAM, 80 GB NVMe),
-  **Helsinki**, **Ubuntu 26.04**. Price: €13.08/month incl. VAT and IPv4,
-  plus backups. DDoS filtering is included at no charge. Unattended security
-  upgrades. **The VM is also the development box** (Claude Code sessions run
-  as the unprivileged `claude` user through Remote Control). Bootstrap and
+- **VM: Hetzner Cloud, a small x86 server** (2 vCPU, 4 GB RAM, 40 GB disk;
+  CX23 class), **Helsinki**, **Ubuntu 26.04**, with backups. (CAX21 was the
+  first choice; Robert went with the smaller machine, 2026-11-23.) DDoS
+  filtering is included at no charge. Unattended security upgrades, 2 GB swap.
+  **The VM is also the development box** (Claude Code sessions run as the
+  unprivileged `claude` user through Remote Control). Bootstrap and
   instructions: `deploy/vm/cloud-init.yaml` and `deploy/vm/SETUP.md`.
-  - Arm64 means Docker images must be built for `linux/arm64`. GitHub offers
-    free Arm runners for public repos.
-  - About 2 GB RAM would be the minimum (one review at a time). 8 GB leaves
-    room for dev sessions and later for concurrent reviews. Keep IPv4:
-    GitHub has historically been reachable only over IPv4.
+  - 4 GB is enough for development plus one review at a time. Reviews run
+    one after another; rescale ("CPU and RAM only") if that becomes a bottleneck.
+  - IPv4 is required: GitHub can't be reached over IPv6.
 - **In front: Cloudflare free plan and Cloudflare Tunnel.** The `cloudflared`
   container makes outbound-only connections to Cloudflare. HTTPS certificates,
   DDoS protection and WAF basics come from Cloudflare. **The Hetzner Cloud
