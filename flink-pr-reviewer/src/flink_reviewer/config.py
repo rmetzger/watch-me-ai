@@ -48,6 +48,13 @@ class BudgetConfig(_Strict):
     author_followups_per_pr: int
 
 
+class ReviewConfig(_Strict):
+    prompt_set: str
+    effort: str
+    timeout_min: int
+    diff_context_lines: int
+
+
 class HostPolicy(_Strict):
     min_interval_s: float
     daily_request_budget: int
@@ -70,6 +77,7 @@ class PathsConfig(_Strict):
     data_dir: Path
     reviews_dir: Path
     runs_dir: Path
+    prompts_dir: Path
 
     def resolved(self, root: Path) -> PathsConfig:
         return PathsConfig(
@@ -81,6 +89,7 @@ class Config(_Strict):
     upstream: UpstreamConfig
     backend: BackendConfig
     models: ModelsConfig
+    review: ReviewConfig
     budget: BudgetConfig
     fair_use: FairUseConfig
     paths: PathsConfig

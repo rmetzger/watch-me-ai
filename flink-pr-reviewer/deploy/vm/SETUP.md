@@ -57,7 +57,9 @@ ssh claude@<server-ip>
 - Repository access: **only `rmetzger/watch-me-ai`**
 - Permissions: **Contents: read and write**, **Pull requests: read and write**
   (Metadata: read is added automatically)
-- Expiration: 90 days
+- Expiration: 90 days. **Must be 366 days or less**: the ASF GitHub
+  enterprise rejects fine-grained tokens with a longer (or no) lifetime when
+  they read `apache/*` repos.
 
 The same token can also read public repos such as `apache/flink` through the
 API.
