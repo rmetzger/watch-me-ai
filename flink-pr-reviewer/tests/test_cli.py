@@ -21,4 +21,4 @@ def test_config_prints_effective_config_as_json() -> None:
     assert result.exit_code == 0
     config = json.loads(result.output)
     assert config["upstream"]["repo"] == "apache/flink"
-    assert set(config) == {"upstream", "backend", "models", "budget", "fair_use", "paths"}
+    assert set(config) == {"upstream", "backend", "models", "review", "budget", "fair_use", "paths"}

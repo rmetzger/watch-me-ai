@@ -354,17 +354,16 @@ the default one. PR authors can request up to 3 follow-up reviews.
 
 **Decided (2026-11-22): C, a single VM, on Hetzner Cloud.**
 
-- **VM: Hetzner Cloud CAX21** (Arm64 Ampere, 4 vCPU, 8 GB RAM, 80 GB NVMe),
-  **Helsinki**, **Ubuntu 26.04**. Price: €13.08/month incl. VAT and IPv4,
-  plus backups. DDoS filtering is included at no charge. Unattended security
-  upgrades. **The VM is also the development box** (Claude Code sessions run
-  as the unprivileged `claude` user through Remote Control). Bootstrap and
+- **VM: Hetzner Cloud, a small x86 server** (2 vCPU, 4 GB RAM, 40 GB disk;
+  CX23 class), **Helsinki**, **Ubuntu 26.04**, with backups. (CAX21 was the
+  first choice; Robert went with the smaller machine, 2026-11-23.) DDoS
+  filtering is included at no charge. Unattended security upgrades, 2 GB swap.
+  **The VM is also the development box** (Claude Code sessions run as the
+  unprivileged `claude` user through Remote Control). Bootstrap and
   instructions: `deploy/vm/cloud-init.yaml` and `deploy/vm/SETUP.md`.
-  - Arm64 means Docker images must be built for `linux/arm64`. GitHub offers
-    free Arm runners for public repos.
-  - About 2 GB RAM would be the minimum (one review at a time). 8 GB leaves
-    room for dev sessions and later for concurrent reviews. Keep IPv4:
-    GitHub has historically been reachable only over IPv4.
+  - 4 GB is enough for development plus one review at a time. Reviews run
+    one after another; rescale ("CPU and RAM only") if that becomes a bottleneck.
+  - IPv4 is required: GitHub can't be reached over IPv6.
 - **In front: Cloudflare free plan and Cloudflare Tunnel.** The `cloudflared`
   container makes outbound-only connections to Cloudflare. HTTPS certificates,
   DDoS protection and WAF basics come from Cloudflare. **The Hetzner Cloud
@@ -481,16 +480,29 @@ Each phase ends with something you can look at and review.
 - [ ] VM created and set up by Robert (SETUP.md steps 1–4), with Remote
       Control running
 
-### Phase 1 — First reviews, end to end
-- [ ] `fetch`: PR snapshot via the GitHub API, plus a git-only fallback
-      (commits and diff from `refs/pull/<n>/head`)
-- [ ] Flink checkout cache: shallow clone, then check out the PR head into a worktree
-- [ ] `claude-code` backend: headless run, read-only tools, JSON output, usage capture
-- [ ] Pipeline v1: context → single deep-review pass → anchor validation → verdict
-- [ ] `render`: Markdown report per PR (summary, verdict, comments with diff excerpts)
-- [ ] Ledger
-- [ ] Provenance: `review.json` records the variant hash (config, prompts, guidelines)
-- [ ] Run on about 10 hand-picked PRs (mixed sizes and modules). You judge the quality.
+### Phase 1 — First reviews, end to end (in progress, 2026-11-23)
+- [x] Shared HTTP client (`fetch/http.py`): on-disk cache with ETag /
+      Last-Modified revalidation, per-host spacing, daily budgets, request counter
+- [x] `fetch`: PR snapshot via the GitHub API into `data/prs/<n>/pr.json`;
+      skipped when `updated_at` is unchanged; stops at the first auth error
+- [x] Flink mirror: bare clone of `master` with full history (481 MB, one-time),
+      `master` refreshed at most every 30 min, PR heads fetched only if missing,
+      one reused worktree for checkouts
+- [x] `claude-code` backend: `--restricted`, tools `Read,Grep,Glob` only, no MCP,
+      minimal environment (no GitHub token), JSON-schema output, usage and cost capture
+- [x] Pipeline v1: context (metadata, description, commits, numbered diff) →
+      one deep-review pass → anchor validation → verdict. Human review comments
+      are not shown to the model (they're eval ground truth).
+- [x] `render`: Markdown report per PR (summary, verdict, comments with diff excerpts)
+- [x] Ledger (`runs/ledger.jsonl`) and provenance (variant hash in `review.json`)
+- [x] Prompt v1: `prompts/default/system.md`
+- [ ] First reviews: apache/flink #30060, #30062, #30022, #29831 (picked by
+      Robert). Blocked on the VM's GitHub token: the ASF enterprise rejects
+      fine-grained tokens with a lifetime over 366 days.
+- [ ] Robert judges the quality; adjust the prompt
+- [ ] Known gap: repo instruction files (`AGENTS.md`, `CLAUDE.md`) in the PR
+      checkout can be read by the agent; the prompt treats them as content.
+      Flag PRs that change them.
 
 ### Phase 2 — Quality (measure first, then improve)
 - [ ] Eval harness (section 4.4): variants, eval sets, truth extraction,

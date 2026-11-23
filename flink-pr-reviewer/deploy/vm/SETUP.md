@@ -9,9 +9,9 @@ One VM serves two purposes:
 2. **Later (phase 4): host for flink-pr-reviewer.** It runs under a separate
    service user that the `claude` user can't access.
 
-Chosen server (2026-11-22): **CAX21** (Arm64 Ampere, 4 vCPU, 8 GB RAM, 80 GB
-NVMe), **Helsinki**, **Ubuntu 26.04**. Price: €12.48 for the server plus €0.60
-for IPv4 = €13.08/month incl. VAT, plus about 20% for backups.
+Running server (2026-11-23): small x86 type (2 vCPU, 4 GB RAM, 40 GB disk;
+CX23 class), **Helsinki**, **Ubuntu 26.04**, IPv4 + IPv6, backups on. Any
+x86 or Arm type with at least 4 GB RAM works with these instructions.
 
 ## 1. Create the server (Hetzner console)
 
@@ -21,8 +21,8 @@ for IPv4 = €13.08/month incl. VAT, plus about 20% for backups.
      inbound ports.
    - Optional: restrict TCP 22 to your own IP.
 2. **Server** (Servers → Add server):
-   - Location **Helsinki**, image **Ubuntu 26.04**, type **CAX21**
-     (Arm64), networking **IPv4 + IPv6**. **IPv4 is required:** GitHub
+   - Location **Helsinki**, image **Ubuntu 26.04**, type **CX23** or
+     larger (x86 or Arm64), networking **IPv4 + IPv6**. **IPv4 is required:** GitHub
      (git, API and release downloads) can't be reached over IPv6. If the server
      already exists without IPv4, see "Troubleshooting" at the end.
    - **SSH key:** add and select your public key. Without one, Hetzner emails
@@ -57,7 +57,9 @@ ssh claude@<server-ip>
 - Repository access: **only `rmetzger/watch-me-ai`**
 - Permissions: **Contents: read and write**, **Pull requests: read and write**
   (Metadata: read is added automatically)
-- Expiration: 90 days
+- Expiration: 90 days. **Must be 366 days or less**: the ASF GitHub
+  enterprise rejects fine-grained tokens with a longer (or no) lifetime when
+  they read `apache/*` repos.
 
 The same token can also read public repos such as `apache/flink` through the
 API.
