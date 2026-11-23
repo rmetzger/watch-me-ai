@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "repo": "apache/flink",
+  "pr": 30062,
+  "title": "[FLINK-41601][historyserver] Share lazy fetch tasks between archive fetchers",
+  "base_sha": "e7f1b590d0dbb3e82a84a7b6f2b801e00103d347",
+  "head_sha": "09fa9d8f9025e929e6b5edd63a73ef5c3f7751fe",
+  "verdict": "COMMENT",
+  "summary": "The PR moves the lazy-fetch executors and the in-flight task maps out of `HistoryServerArchiveFetcher` into a new `LazyFetchTaskRegistry`. `HistoryServer` creates one registry and passes it to both fetchers. Before this, a common task scheduled by the application fetcher was invisible to the job fetcher that serves the handler. `needLazyLoadIndividually` therefore returned false, and `waitLazyFetchArchiveFinished` returned straight away. The result was a 404 for `/jobs/<appJobId>/...` while the detail write was still pending.\n\nThe fix is in the right place and is minimal. The job metadata cache was already shared between the two fetchers, so sharing the task maps as well is the consistent next step. I traced the handler path for a job that belongs to an application:\n- `needLazyLoadIndividually` now returns true.\n- `lazyFetchArchiveProactively` cancels the application-scheduled common task.\n- It then re-parses the job from the `archivePath` stored in `ArchiveMetaInfo`, which points at the application's `jobs/` dir, on the individual executor.\n\nThat is the same behaviour standalone jobs get. Both new tests would fail without the change.\n\nI found no blocking issues. My main suggestion concerns shutdown order in `HistoryServer#stop()`. The order already existed before this PR, but this PR touches those lines. Some smaller test nits are inline.",
+  "comments": [
+    {
+      "path": "flink-runtime-web/src/main/java/org/apache/flink/runtime/webmonitor/history/HistoryServer.java",
+      "line": 512,
+      "side": "RIGHT",
+      "severity": "suggestion",
+      "category": "correctness",
+      "body": "The fetch executors are shut down *after* `archiveStorage.close()` (line 506). Detail-write tasks can still be running at that point. With `RocksDBArchiveStorage` they would then call `putArchiveContent` on a closed DB, which can fail or, with JNI, hit native use-after-close.\n\nThis order already existed before the PR, but since these lines are being changed anyway, it would be cheap to close the registry first:\n\n```java\ntry {\n    lazyFetchTaskRegistry.close();\n} catch (Throwable t) {\n    LOG.warn(\"Error while closing lazy fetch task registry.\", t);\n}\n\ntry {\n    archiveStorage.close();\n} catch (Throwable t) {\n    LOG.warn(\"Error while closing archive storage.\", t);\n}\n```",
+      "confidence": 0.7,
+      "excerpt": "-\n-                try {\n-                    applicationArchiveFetcher.close();\n+                    lazyFetchTaskRegistry.close();\n                 } catch (Throwable t) {\n-                    LOG.warn(\"Error while closing application archive fetcher.\", t);\n+                    LOG.warn(\"Error while closing lazy fetch task registry.\", t);"
+    },
+    {
+      "path": "flink-runtime-web/src/test/java/org/apache/flink/runtime/webmonitor/history/AbstractHistoryServerHandlerTest.java",
+      "line": 148,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "tests",
+      "body": "Nothing ever closes this registry, so every `startServer(...)` call leaks up to 8 executor threads. This leak existed before too, because the fetchers were never closed. Now that one object owns the executors, it is easy to keep it in a field and close it in `stopServer()`/`tearDown()`, as `HistoryServerArchiveFetcherTest` and `HistoryServerApplicationArchiveFetcherTest` now do.",
+      "confidence": 0.75,
+      "excerpt": "         ConcurrentHashMap<String, ArchiveMetaInfo> jobMetaInfoCache = new ConcurrentHashMap<>();\n         ConcurrentHashMap<String, ArchiveMetaInfo> applicationMetaInfoCache =\n                 new ConcurrentHashMap<>();\n+        LazyFetchTaskRegistry lazyFetchTaskRegistry = new LazyFetchTaskRegistry(4, 4);\n \n         HistoryServerArchiveFetcher<T> archiveFetcher =\n                 new HistoryServerArchiveFetcher<>("
+    },
+    {
+      "path": "flink-runtime-web/src/test/java/org/apache/flink/runtime/webmonitor/history/AbstractHistoryServerHandlerTest.java",
+      "line": 413,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "tests",
+      "body": "The comment doesn't match what happens. The request doesn't wait for the task the application fetcher scheduled. With the shared registry, `needLazyLoadIndividually` now returns true, so the handler cancels that common task and schedules a new individual task, and the request waits for that one. Maybe reword it to something like \"must not return 404 while the detail is pending; it should reschedule the fetch on the individual executor and wait for it\". That way the next reader knows which path the test covers.",
+      "confidence": 0.6,
+      "excerpt": "+        assertThat(blockingArchiveStorage.exists(\"jobs/\" + jobId + \".json\")).isTrue();\n+        assertThat(blockingArchiveStorage.exists(\"jobs/\" + jobId + \"/config.json\")).isFalse();\n+\n+        // Phase 2: a request for /jobs/<jobId>/config must wait for the asynchronous task that\n+        // was scheduled by the application fetcher. Issue it on a separate thread, verify it is\n+        // still in flight, then release the latch.\n+        AtomicReference<Tuple2<Integer, String>> detailResponse = new AtomicReference<>();"
+    },
+    {
+      "path": "flink-runtime-web/src/test/java/org/apache/flink/runtime/webmonitor/history/AbstractHistoryServerHandlerTest.java",
+      "line": 429,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "tests",
+      "body": "`Thread.sleep(500)` followed by `isDone()` is a timing-based check. It copies the pattern of the existing LAZY test above, so I won't insist. A slightly sturdier version would assert `assertThatThrownBy(() -> detailFuture.get(500, MILLISECONDS)).isInstanceOf(TimeoutException.class)`. It still relies on timing, but it states the intent directly.",
+      "confidence": 0.4,
+      "excerpt": "+                            }\n+                        });\n+\n+        Thread.sleep(500);\n+        assertThat(detailFuture.isDone()).isFalse();\n+\n+        blockingArchiveStorage.releaseLatch.countDown();"
+    },
+    {
+      "path": "flink-runtime-web/src/test/java/org/apache/flink/runtime/webmonitor/history/HistoryServerTestUtils.java",
+      "line": 141,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "tests",
+      "body": "This repeats the private `createApplicationArchive(String, List<JobID>)` in `HistoryServerApplicationArchiveFetcherTest` (lines 144-188) almost line for line. Consider having that private helper call this one, e.g. `HistoryServerTestUtils.createApplicationArchive(remoteArchiveRootPath, DEFAULT_CLUSTER_ID, applicationId, jobIds)`, so there is only one copy.",
+      "confidence": 0.7,
+      "excerpt": "+     * @param jobIds job ids whose archives are to be placed under the {@code jobs/} subdir\n+     * @return the application archive directory {@link Path}\n+     */\n+    static Path createApplicationArchive(\n+            File baseDir, String clusterId, String applicationId, List<JobID> jobIds)\n+            throws Exception {\n+        File applicationDir ="
+    }
+  ],
+  "unanchored": [],
+  "meta": {
+    "tool_version": "0.1.0",
+    "variant_hash": "0951843f2ddf6cdf",
+    "backend": "claude-code",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "created_at": "2026-11-23T19:19:14+00:00",
+    "duration_s": 81.9,
+    "num_turns": 12,
+    "cost_usd_estimate": 0.5992376,
+    "usage": {
+      "total": {
+        "input_tokens": 20,
+        "cache_creation_input_tokens": 47774,
+        "cache_read_input_tokens": 387828,
+        "output_tokens": 6970,
+        "output_tokens_details": {
+          "thinking_tokens": 3173
+        },
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 47774,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "global",
+        "iterations": [
+          {
+            "input_tokens": 2,
+            "output_tokens": 2555,
+            "cache_read_input_tokens": 53277,
+            "cache_creation_input_tokens": 1054,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 1054
+            },
+            "type": "message"
+          }
+        ],
+        "speed": "standard",
+        "fallback_credit": null
+      },
+      "by_model": {
+        "claude-opus-5-5": {
+          "inputTokens": 20,
+          "outputTokens": 6970,
+          "cacheReadInputTokens": 387828,
+          "cacheCreationInputTokens": 47774,
+          "webSearchRequests": 0,
+          "costUSD": 0.5992376,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 3173,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 47774,
+          "canonicalModel": "claude-opus-5-5",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      }
+    }
+  }
+}

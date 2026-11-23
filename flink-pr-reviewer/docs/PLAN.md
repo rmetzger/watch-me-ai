@@ -496,9 +496,11 @@ Each phase ends with something you can look at and review.
 - [x] `render`: Markdown report per PR (summary, verdict, comments with diff excerpts)
 - [x] Ledger (`runs/ledger.jsonl`) and provenance (variant hash in `review.json`)
 - [x] Prompt v1: `prompts/default/system.md`
-- [ ] First reviews: apache/flink #30060, #30062, #30022, #29831 (picked by
-      Robert). Blocked on the VM's GitHub token: the ASF enterprise rejects
-      fine-grained tokens with a lifetime over 366 days.
+- [x] First reviews (2026-11-23): apache/flink #30060, #30062, #30022, #29831
+      (picked by Robert). Results in `reviews/`, usage in `runs/ledger.jsonl`:
+      20–150 s and about $0.20–0.95 each at API prices (run on the
+      subscription); verdicts APPROVE, COMMENT (5 comments), APPROVE, APPROVE
+      (1 nit). Note: reviewed at the current head, not the first revision.
 - [ ] Robert judges the quality; adjust the prompt
 - [ ] Known gap: repo instruction files (`AGENTS.md`, `CLAUDE.md`) in the PR
       checkout can be read by the agent; the prompt treats them as content.
