@@ -193,20 +193,27 @@ tools confined to the PR checkout.
 
 The first version of the website (`flink-reviewer site serve`) may still be
 running from the development checkout. Stop it, because the new website needs
-port 8080:
+port 8080. (The `[f]` keeps the pattern from matching the shell that runs it,
+for example when an agent runs it with `bash -c`.)
 
 ```bash
-pkill -f "flink-reviewer site serve"; rm -rf ~/watch-me-ai/flink-pr-reviewer/site
+pkill -f "[f]link-reviewer site serve"; rm -rf ~/watch-me-ai/flink-pr-reviewer/site
 ```
 
 As `ops`, once, allow the `claude` user's services to run without a login
-session:
+session. Without this, `claude` has no systemd user manager (`systemctl --user`
+fails with "Failed to connect to user scope bus"):
 
 ```bash
 sudo loginctl enable-linger claude
 ```
 
-Then, as `claude`:
+Then, as `claude`. Sessions without a login (Remote Control, `su`) first need
+the runtime directory:
+
+```bash
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+```
 
 ```bash
 mkdir -p ~/.config/systemd/user && cp ~/reviewer/flink-pr-reviewer/deploy/vm/reviewer-{web,worker}.service ~/.config/systemd/user/
@@ -228,6 +235,20 @@ cd ~/reviewer/flink-pr-reviewer && uv run flink-reviewer queue
 
 Then open `https://reviews.rmetzger.de/submit`, sign in through Access, and
 queue a PR.
+
+**Without systemd (interim).** Until lingering is enabled, the two processes
+can run detached, with a clean environment like systemd's. They don't restart
+after a crash or a reboot. Logs go to `~/reviewer-data/logs/`.
+
+```bash
+cd ~/reviewer/flink-pr-reviewer && for svc in web worker; do env -i HOME=$HOME USER=$USER LANG=C.UTF-8 PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin setsid nohup $HOME/.local/bin/uv run --frozen flink-reviewer $svc >> $HOME/reviewer-data/logs/$svc.log 2>&1 < /dev/null & done
+```
+
+Stop them before switching to the systemd services:
+
+```bash
+pkill -f "[f]link-reviewer (web|worker)$"
+```
 
 ### 6.5 Operating
 
