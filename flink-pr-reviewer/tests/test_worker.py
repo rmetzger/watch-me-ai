@@ -28,9 +28,15 @@ def queue(tmp_path) -> Queue:
     return Queue(tmp_path / "queue.sqlite3", clock=lambda: NOW)
 
 
-def make_worker(queue: Queue, process, budget=OK) -> Worker:
+def make_worker(queue: Queue, process, budget=OK, clock=lambda: NOW) -> Worker:
     return Worker(
-        queue, process, lambda: budget, max_attempts=3, poll_interval_s=0, clock=lambda: NOW
+        queue,
+        process,
+        lambda: budget,
+        max_attempts=3,
+        poll_interval_s=0,
+        retry_after=timedelta(minutes=30),
+        clock=clock,
     )
 
 
@@ -75,6 +81,34 @@ def test_step_pauses_when_budget_is_spent(queue: Queue) -> None:
     assert not make_worker(queue, lambda j: pytest.fail("must not run"), SPENT).step()
     assert queue.get(job.id).status == "queued"
     assert queue.get_meta(STATE_KEY) == "paused, daily limit of 10 reviews reached"
+
+
+def test_retry_requeues_at_the_front_and_pauses(queue: Queue) -> None:
+    now = [NOW]
+    calls: list[int] = []
+
+    def process(job: Job) -> Outcome:
+        calls.append(job.id)
+        if len(calls) == 1:
+            return Outcome("retry", "Waiting: model usage limit reached.", detail="429")
+        return Outcome("done", "Comments, 1 comment")
+
+    first, _ = queue.submit("apache/flink", 1, "x")
+    queue.submit("apache/flink", 2, "x")
+    worker = make_worker(queue, process, clock=lambda: now[0])
+
+    assert worker.step()
+    waiting = queue.get(first.id)
+    assert waiting.status == "queued" and waiting.attempts == 0
+    assert waiting.message == "Waiting: model usage limit reached."
+    assert queue.get_meta(STATE_KEY) == "paused until 12:30 UTC (model usage limit reached)"
+
+    now[0] += timedelta(minutes=29)
+    assert not worker.step() and calls == [first.id]
+
+    now[0] += timedelta(minutes=2)
+    assert worker.step() and calls == [first.id, first.id]  # same job, first in line
+    assert queue.get(first.id).status == "done"
 
 
 def test_run_recovers_beats_and_stops(queue: Queue) -> None:
@@ -203,3 +237,24 @@ def test_run_job_failures(config: Config, upstream, queue: Queue) -> None:
     )
     assert broken.status == "failed" and broken.message == "The review run failed."
     assert broken.detail == "secret detail" and broken.head_sha == head
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ("claude run failed (success, None): Claude AI usage limit reached|1764000000", "retry"),
+        ("claude exited 1 without JSON output: API Error: 429 rate_limit_error", "retry"),
+        ("claude run failed (error_max_turns, max_turns): " + "x" * 600 + " rate limit", "failed"),
+    ],
+)
+def test_run_job_retries_on_usage_limits(
+    config: Config, upstream, queue: Queue, error: str, status: str
+) -> None:
+    repo, base, head = upstream
+    mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
+
+    outcome = run_job(
+        config, job_for(queue, 5), FakeGitHub(base, head), mirror, FakeBackend(BackendError(error))
+    )
+
+    assert outcome.status == status

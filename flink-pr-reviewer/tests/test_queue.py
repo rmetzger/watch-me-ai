@@ -83,6 +83,17 @@ def test_recover_requeues_interrupted_jobs_until_max_attempts(queue: Queue) -> N
     assert failed.status == "failed" and failed.message == "Interrupted 2 times; not retried"
 
 
+def test_requeue_keeps_place_and_attempts(queue: Queue) -> None:
+    a, _ = queue.submit("apache/flink", 1, "x")
+    queue.submit("apache/flink", 2, "x")
+    queue.claim_next()
+
+    again = queue.requeue(a.id, "Waiting: limit.")
+
+    assert (again.status, again.attempts, again.started_at) == ("queued", 0, None)
+    assert queue.position(again) == 1 and queue.claim_next().id == a.id
+
+
 def test_meta(queue: Queue) -> None:
     assert queue.get_meta("k") is None
     queue.set_meta("k", "1")

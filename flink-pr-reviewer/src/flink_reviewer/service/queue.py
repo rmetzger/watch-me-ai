@@ -180,6 +180,17 @@ class Queue:
             )
             return self._get(db, job_id)
 
+    def requeue(self, job_id: int, message: str) -> Job:
+        """Put a running job back at its place in the queue (it keeps its id, so
+        it runs next). Doesn't count as an attempt."""
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE jobs SET status = 'queued', started_at = NULL, message = ?, "
+                "attempts = MAX(attempts - 1, 0) WHERE id = ?",
+                (message, job_id),
+            )
+            return self._get(db, job_id)
+
     def recover(self, max_attempts: int) -> int:
         """After a worker restart: requeue interrupted jobs, or fail them if they
         were interrupted too often. Returns the number of jobs touched."""

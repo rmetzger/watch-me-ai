@@ -183,7 +183,7 @@ def test_queue_page_shows_worker_and_budget(app: WebApp, queue: Queue, config: C
 
     _, html, _ = get(app, "/queue")
     assert "Worker: reviewing #42" in html
-    assert "Reviews started today: 1 of 10" in html
+    assert "Reviews started today: 1 of 100;" in html
     assert "/pr/42/cccccccccccc" in html
     assert "secret-submitter" not in html  # submitters aren't public
     assert_safe(html)
