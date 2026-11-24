@@ -1,7 +1,7 @@
 # Flink PR Reviewer — Plan
 
-Status: **Phases 1 and 3 in progress; phase 2 quality plan proposed in
-[`QUALITY.md`](QUALITY.md)** · Last updated: 2026-11-23
+Status: **Phase 3 (review website with submit form and worker) built and
+ready to deploy; phases 1 and 2 in progress** · Last updated: 2026-11-24
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -25,8 +25,10 @@ that reviews the way a senior Flink committer does:
 Copilot-style reviewers mostly cover the first bullet. The second bullet is
 where this project should stand out.
 
-**Constraint for now:** nothing gets posted to `apache/flink` until the community
-agrees. Reviews are produced and shown only inside our own infrastructure.
+**UI-based only (decided 2026-11-24, D15):** the bot never posts to GitHub.
+Like [Sashiko](https://github.com/sashiko-dev/sashiko), reviews live on our own
+website (`reviews.rmetzger.de`): people submit a Flink PR through a form, and
+read the comments and verdict there.
 
 ### Principles
 
@@ -45,7 +47,7 @@ agrees. Reviews are produced and shown only inside our own infrastructure.
 
 ### Non-goals (for now)
 
-- Posting to `apache/flink` (later phase, gated on community buy-in).
+- Posting to GitHub, on `apache/flink` or elsewhere (UI-based only, D15).
 - Auto-fixing PRs or pushing code.
 - Reviewing repos other than `apache/flink` (keep the design open for
   `flink-connector-*`, `flink-kubernetes-operator` and so on).
@@ -60,7 +62,9 @@ agrees. Reviews are produced and shown only inside our own infrastructure.
    disclaimer: experimental, not posted to the PR, and not the views of the
    Flink PMC. Because the repo is public, secrets must never be committed.
 
-2. **"Like a human review" should still be clearly a bot.** A machine account
+2. **"Like a human review" should still be clearly a bot.** (Posting is off the
+   table since D15; the labelling and wording advice applies to the website.)
+   A machine account
    is fine under GitHub's terms, but the account name, bio and a footer on each
    comment should say it's an AI reviewer run by you. Flink contributors (and
    ASF) will react far worse to an undisclosed AI than to a labelled one. Also,
@@ -119,16 +123,21 @@ repo, so it doesn't matter which machine runs which step.
 ## 4. Architecture
 
 ```
-            ┌────────────┐   pr.json + diff   ┌──────────────┐  review.json  ┌──────────┐
- apache/    │ 1. fetch   │ ─────────────────▶ │ 2. review    │ ────────────▶ │ 3. render│──▶ Markdown / static site
- flink  ──▶ │ (GH API,   │   (committed to    │ (agent with  │  (committed)  │          │
- + JIRA     │  git, JIRA)│    the repo)       │  read-only   │               └──────────┘
-            └────────────┘                    │  Flink repo) │                ┌──────────┐
-                                              └──────────────┘ ────────────▶  │ 4. post  │──▶ (later) GitHub review
-                                                     │                        └──────────┘
-                                                     ▼
-                                              runs/ledger.jsonl (tokens, cost, duration)
+ browser ──▶ Cloudflare (Tunnel; Access on /submit) ──▶ web  (localhost:8080, `flink-reviewer web`)
+                                                         │ reviews, queue, submit form
+                                                         ▼
+                                                   queue (SQLite)
+                                                         │ one job at a time
+                                                         ▼
+ apache/flink ──▶ worker (`flink-reviewer worker`): 1. fetch ──▶ 2. review ──▶ reviews/<pr>/<sha>.json
+ (GH API, git)                                      (GH API,      (agent with     + runs/ledger.jsonl
+                                                     git mirror)   read-only        │
+                                                                   Flink checkout)  ▼
+                                                                          shown by the web pages
 ```
+
+The same steps also run by hand: `flink-reviewer fetch`, `review` and `render`
+(development, evaluation). Since D15 there is no "post to GitHub" step.
 
 ### 4.1 Review pipeline (inside step 2)
 
@@ -167,7 +176,8 @@ ReviewBench, Sashiko, Bugbot and others:
 ### 4.2 Output contract
 
 `review.json`, validated with pydantic, close to the shape of GitHub's
-"create review" API, so posting later is trivial:
+"create review" API (comments anchored to diff lines), although nothing is
+posted (D15):
 
 ```jsonc
 {
@@ -210,7 +220,8 @@ sections. Proposal ([`QUALITY.md`](QUALITY.md) R2):
   rules.
 - Keep `guidelines/` as a thin layer for what they don't cover: a Flink
   severity rubric and a false-positive guide.
-- Propose improvements upstream where they fit.
+- Propose improvements upstream where they fit. **Decided (2026-11-24, Q10):**
+  yes, review knowledge goes into Flink's own `AGENTS.md` where it fits.
 
 ### 4.4 Evaluation (prompts, guidelines, models)
 
@@ -284,7 +295,7 @@ What makes the architecture eval-ready from phase 1:
 ### 5.1 Language and tooling
 Python 3.12+, `uv`, `ruff`, `pytest`, `pydantic`, `typer` for the CLI. One
 package, `flink_reviewer`, with the CLI `flink-reviewer` (`fetch`, `review`,
-`render`, `select`, `backtest`, and later `post`).
+`render`, `submit`, `queue`, `web`, `worker`, later `select` and `backtest`).
 
 ### 5.2 Model backends (configurable)
 The reviewer talks to models only through a small `Backend` interface:
@@ -315,7 +326,10 @@ come only from environment variables.
   are incremental and reuse earlier findings.
 - Skip filters: draft PRs, oversized diffs (configurable line limit), pure
   dependency bumps, docs-only changes (optionally a cheaper "docs" path).
-- Daily and monthly caps on the number of reviews.
+- Daily and monthly caps on the number of reviews (`[budget]`). The worker
+  pauses when they're used up; waiting PRs start when the limit resets.
+- **Decided (2026-11-24, Q7):** quality work may raise the usage per review
+  (verifier, specialist passes, repeated runs).
 - Every run appends to `runs/ledger.jsonl`: tokens in/out, cache hits, model,
   backend, duration, and an estimated cost at API prices, even on the
   subscription, so we know what a provider switch would cost.
@@ -336,7 +350,8 @@ watch-me-ai/
     │   ├── fetch/                  # GitHub API, git, JIRA
     │   ├── backends/               # base.py, claude_code.py, (anthropic_api.py, …)
     │   ├── review/                 # pipeline stages, schema, anchor validation
-    │   ├── render/                 # Markdown and static site
+    │   ├── render/                 # Markdown report
+    │   ├── service/                # web UI, submit auth, queue, worker
     │   └── eval/                   # backtest and metrics
     ├── prompts/                    # stage prompts (versioned)
     ├── guidelines/                 # Flink review knowledge (community-editable)
@@ -344,21 +359,24 @@ watch-me-ai/
     ├── reviews/<n>/<sha>.json|.md  # review outputs
     ├── eval/                       # sets, truth, variants, labels, runs, LEADERBOARD.md
     ├── runs/ledger.jsonl           # usage ledger
+    ├── deploy/vm/                  # cloud-init, systemd units, SETUP.md
     └── tests/
 ```
-Git-ignored: `.cache/` (Flink checkout), `.env`.
+Git-ignored: `.cache/` (Flink checkout), `.state/` (queue database), `.env`,
+`config/local.toml`. On the VM, the production checkout keeps its data in
+`~/reviewer-data` instead (section 5.7).
 
 **Branching:** this cloud session pushes to `claude/blissful-allen-6xq10k`.
 Proposal: everything lands on `main` through PRs, which you merge. On the
 laptop you work from `main`. → Q3.
 
 ### 5.6 Where the reviews run
-- **Manual (phases 1–2):** `flink-reviewer review <pr>` on the laptop, or here
-  in a cloud session for the review step.
-- **Automated (phase 4):** on the VM (section 5.7). A scheduler and a worker
-  queue handle fetch, review and render, then export the results to the repo.
-  GitHub Actions is used only for CI (lint, tests, image builds) and the Pages
-  deploy.
+- **On the VM, through the website (phase 3, 2026-11-24):** a PR submitted
+  through the form goes into the queue; the worker fetches and reviews it.
+  Later a scheduler can queue PRs automatically (phase 4).
+- **By hand:** `flink-reviewer review <pr>` for development and evaluation. A
+  lock keeps it from overlapping with the worker when both share a cache.
+- GitHub Actions is used only for CI (lint, tests).
 
 ### 5.7 Hosting and access control (decided: single VM)
 
@@ -379,6 +397,21 @@ the default one. PR authors can request up to 3 follow-up reviews.
 | C. Single VM (Hetzner, about €5/mo) | Small web app and SQLite | Same VM | about €5/mo | Simplest to debug. You own patching, TLS, backups and hardening, and one box holds every secret. |
 
 **Decided (2026-11-22): C, a single VM, on Hetzner Cloud.**
+
+**What runs now (2026-11-24, D16 and D17).** The list below is the full
+target. What's built is smaller:
+- Two systemd user services of the `claude` user: `reviewer-web`
+  (`flink-reviewer web` on `127.0.0.1:8080`) and `reviewer-worker`. They share
+  a SQLite queue (WAL mode).
+- They run from a production checkout `~/reviewer` on `main`, separate from
+  the development checkout. Data lives in `~/reviewer-data` (reviews,
+  snapshots, ledger, queue, Flink mirror).
+- The Cloudflare Tunnel routes `reviews.rmetzger.de` to the web service.
+- Cloudflare Access protects `/submit`. The app verifies the Access token
+  itself and fails closed. Reading is public unless Access also covers the
+  whole host.
+- Not yet: Docker Compose, GitHub OAuth in the app, roles, Litestream.
+- Setup: `deploy/vm/SETUP.md` section 6.
 
 - **VM: Hetzner Cloud, a small x86 server** (2 vCPU, 4 GB RAM, 40 GB disk;
   CX23 class), **Helsinki**, **Ubuntu 26.04**, with backups. (CAX21 was the
@@ -487,8 +520,17 @@ has to be justified.
 ### 5.9 Security
 PR content is untrusted input (prompt injection is possible). The review agent
 gets **read-only** tools on a local checkout, no network access, and no GitHub
-write token. Posting (later) is a separate step that only reads the validated
-`review.json`.
+write token. Claude Code's restricted mode confines its file tools to the
+checkout.
+
+The website shows untrusted text (PR titles, model output) and is public:
+- Markdown is rendered without raw HTML, everything else is escaped, and the
+  pages contain no scripts (CSP).
+- Submitting needs a verified Cloudflare Access token, a CSRF token and a
+  same-origin request. The queue has a size limit and reviews have daily
+  caps.
+- The web process holds no GitHub or model credentials.
+- Error details stay out of the pages (`flink-reviewer queue` shows them).
 
 ---
 
@@ -535,9 +577,9 @@ Each phase ends with something you can look at and review.
 
 ### Phase 2 — Quality (measure first, then improve)
 Plan and sources: [`QUALITY.md`](QUALITY.md) (evaluation for issue #2,
-2026-11-23). The order below is the proposal in its section 6, waiting for
-Robert's decisions (Q7–Q12). Every step is a variant measured against the
-smoke set.
+2026-11-23). The order below is the proposal in its section 6. Decided on
+2026-11-24: Q7, Q10 and Q12 (section 7). Still open: Q8, Q9 and Q11. Every
+step is a variant measured against the smoke set.
 - [x] Evaluate how to improve review quality (issue #2): ReviewBench, Apache
       Magpie, Cursor pstack and Bugbot, Sashiko, Mason's review-prompts,
       Anthropic's code-review plugin, industry papers
@@ -565,36 +607,73 @@ smoke set.
       check whether later commits fixed what the bot flagged
 - [ ] Record headline numbers in this file
 
-### Phase 3 — Publishing (on the VM, not GitHub Pages; decided 2026-11-23)
-- [x] Static site generator (`flink-reviewer site build`): index of reviewed
-      PRs, one page per review with diff excerpts and inline comments, links
-      to older reviews of the same PR. Markdown rendered with raw HTML off,
-      everything else escaped, no scripts.
-- [x] `flink-reviewer site serve`: localhost-only static server (CSP without
-      scripts, nosniff, no directory listings, GET/HEAD only). Rebuilt after
-      every review run. systemd user unit in `deploy/vm/review-site.service`.
-- [ ] Cloudflare Tunnel public hostname → `http://localhost:8080` (Robert is
-      setting this up)
-- [ ] Decide on access: public, or behind Cloudflare Access (GitHub login)
-      until the community has seen it
+### Phase 3 — Review website on the VM (UI-based only; D14, D15, D16)
+- [x] First version (2026-11-23): static site generated from `reviews/`,
+      served by a localhost-only static server. Replaced by:
+- [x] `flink-reviewer web` (2026-11-24): the website renders from the stored
+      reviews on each request.
+      - Index of reviewed PRs, one page per review (diff excerpts, inline
+        comments, links to reviews of other commits).
+      - Queue page with worker status and budget; status pages refresh
+        themselves.
+      - Markdown rendered without raw HTML, everything else escaped, no
+        scripts, strict CSP.
+- [x] Submit form and review queue (SQLite).
+      - Accepts a PR number or URL (only `apache/flink`).
+      - Optional "review again" and "allow large diff".
+      - A PR that is already waiting isn't queued twice; the queue size is
+        limited.
+- [x] `flink-reviewer worker`: one job at a time.
+      - Fetch, review, then store the review and a ledger entry.
+      - Pauses when the daily or monthly cap is reached.
+      - Interrupted jobs are queued again; a heartbeat shows on the website.
+      - CLI: `flink-reviewer submit` and `flink-reviewer queue`.
+- [x] Submit protection (D17).
+      - Cloudflare Access on `/submit`, with the token verified in the app
+        (fails closed).
+      - CSRF token and origin check.
+- [x] Deployment files: production checkout `~/reviewer`, data in
+      `~/reviewer-data`, systemd user units, `deploy/vm/SETUP.md` section 6.
+- [x] Smoke test on the VM (2026-11-24), on port 8099 with scratch data.
+      - Form → queue → worker → GitHub (conditional requests) → skip at an
+        already reviewed commit.
+      - Then a forced real review of #30062 through the worker, shown on its
+        page.
+- [ ] Robert (SETUP.md section 6):
+      - tunnel route `reviews.rmetzger.de` → `http://localhost:8080`;
+      - Access application for `/submit`;
+      - `config/local.toml`;
+      - start the services.
+- [ ] Decide on read access: public, or behind Cloudflare Access until the
+      community has seen it
+- [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
+      so they stay part of the public record
 
-### Phase 4 — Automation and hosting (VM)
-- [ ] `deploy/`: cloud-init, Docker Compose (web, worker, cloudflared), Litestream config
-- [ ] Web app: GitHub OAuth login, roles, policy model (section 5.7), audit log
-- [ ] `select` plus a scheduler on the VM: pick new or updated PRs within budget
-- [ ] Worker queue: fetch → review → render → export to the repo
-- [ ] Dashboard: reviews, token usage, budget; maintainer approvals; author follow-up requests
-- [ ] Production setup on the VM: service user, Docker, Cloudflare Tunnel, Litestream, uptime check
+### Phase 4 — Automation and access control (VM)
+- [ ] GitHub login (a GitHub login method in Cloudflare Access, or OAuth in the
+      app) and the policy model (section 5.7).
+      - Committers queue reviews; authors request follow-ups on their own PRs.
+      - Who-asked log on the website.
+- [ ] `select` plus a scheduler: queue new or updated PRs automatically within
+      the budget
+- [ ] Dashboard: token usage and budget over time
+- [ ] Hardening.
+      - The worker runs as a separate service user.
+      - Litestream backup of the queue database.
+      - Uptime check; alerts for failed reviews and budget thresholds.
 
 ### Phase 5 — Community rollout
-- [ ] Showcase and backtest numbers shared on dev@flink.apache.org
-- [ ] Create a bot account (clearly labelled) and decide between user and GitHub App
-- [ ] `post` command: dry run → post to a test fork → opt-in on `apache/flink`
-      (for example only when the PR author asks with a label or comment)
+- [ ] Showcase and backtest numbers shared on dev@flink.apache.org, with a
+      link to the website
+- [ ] Open the submit form to Flink committers, and to PR authors for their
+      own PRs
+- ~~Bot account and `post` command~~: dropped, the system is UI-based only
+  (D15)
 
 ### Phase 6 — Model independence
 - [ ] Second backend, chosen by whatever access is actually available then;
-      check it against the backtest benchmark
+      check it against the backtest benchmark. Google (Gemini) is the likely
+      candidate (Q12).
 
 ---
 
@@ -615,14 +694,13 @@ smoke set.
 
 From the quality evaluation ([`QUALITY.md`](QUALITY.md) section 8, 2026-11-23):
 
-- **Q7 — Budget for quality:** may reviews and eval runs use 3–8× today's
-  usage per review (verifier, specialists, repeated runs)?
+- ~~**Q7 — Budget for quality**~~ → **Decided (2026-11-24):** yes, usage per
+  review may go up.
 - **Q8 — Pre-existing issues:** report only closely related ones, listed
   separately and never affecting the verdict? (proposed)
 - **Q9 — Headline metric:** F0.5 plus high-severity recall (proposed), or F1?
-- **Q10 — Upstream `AGENTS.md`:** propose Flink review knowledge to
-  `apache/flink`'s `AGENTS.md` instead of only keeping it in `guidelines/`?
+- ~~**Q10 — Upstream `AGENTS.md`**~~ → **Decided (2026-11-24):** yes, use and
+  improve Flink's own `AGENTS.md`.
 - **Q11 — Sashiko baseline:** run Sashiko itself on the smoke set for
   comparison?
-- **Q12 — Second vendor:** is a non-Claude model available for adversarial
-  runs?
+- **Q12 — Second vendor:** maybe Google; to be decided later (2026-11-24).

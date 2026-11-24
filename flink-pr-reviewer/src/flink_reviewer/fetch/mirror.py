@@ -12,6 +12,10 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from flink_reviewer.config import Config
 
 
 class GitError(RuntimeError):
@@ -25,6 +29,15 @@ class Mirror:
         self.base_branch = base_branch
         self.fetch_interval_s = fetch_interval_min * 60
         self._state_file = path.parent / "mirror-state.json"
+
+    @classmethod
+    def from_config(cls, config: Config) -> Mirror:
+        return cls(
+            config.paths.cache_dir / "flink.git",
+            config.upstream.git_url,
+            config.upstream.base_branch,
+            config.fair_use.git_fetch_interval_min,
+        )
 
     # -- setup and sync ----------------------------------------------------
 

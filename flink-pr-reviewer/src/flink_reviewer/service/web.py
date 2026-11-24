@@ -1,0 +1,373 @@
+"""The review website: reviews, queue status and the submit form.
+
+Runs as `flink-reviewer web`, bound to localhost; the Cloudflare Tunnel is the
+public entry point. The web process never calls GitHub or a model. It reads
+stored reviews and the queue, and adds jobs to the queue. Its only outbound
+request fetches the Cloudflare Access signing keys.
+
+Routes (anything else is 404):
+  GET  /                  latest review per PR, work in progress
+  GET  /pr/<n>/           latest review of a PR, or its queue status
+  GET  /pr/<n>/<sha12>    the review of one commit
+  GET  /queue             queue, worker status, budget
+  GET  /submit            submit form (signed in through Cloudflare Access)
+  POST /submit            queue a review (Access token and CSRF token required)
+  GET  /style.css, /healthz
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import re
+import secrets
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from pydantic import ValidationError
+
+from flink_reviewer.budget import review_budget
+from flink_reviewer.config import Config
+from flink_reviewer.prs import parse_pr_ref
+from flink_reviewer.review.schema import Review
+from flink_reviewer.service import pages
+from flink_reviewer.service.auth import AuthError, DisabledAuth, Identity, SubmitAuth, make_auth
+from flink_reviewer.service.queue import Queue, QueueFullError, open_queue
+from flink_reviewer.service.worker import worker_status
+
+log = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 8 * 1024
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; img-src 'self'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    # same-origin, not no-referrer: with no-referrer, browsers send "Origin: null"
+    # on form posts, and the origin check below would refuse them.
+    "Referrer-Policy": "same-origin",
+    "X-Robots-Tag": "noindex",
+}
+
+_PR_PATH = re.compile(r"^/pr/(\d{1,7})/?(?:([0-9a-f]{7,40})|index\.html)?$")
+_HTML = "text/html; charset=utf-8"
+
+
+@dataclass(frozen=True)
+class Request:
+    method: str
+    target: str  # raw request target: path and query
+    headers: Mapping[str, str]  # lower-case names
+    body: bytes = b""
+
+
+@dataclass
+class Response:
+    status: int
+    body: bytes = b""
+    content_type: str = _HTML
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+class ReviewStore:
+    """The stored reviews (``reviews/<pr>/<sha>.json``), re-read only when a
+    file changes."""
+
+    def __init__(self, reviews_dir: Path) -> None:
+        self._dir = reviews_dir
+        self._cache: dict[Path, tuple[tuple[int, int], Review]] = {}
+        self._lock = threading.Lock()
+
+    def all(self) -> list[Review]:
+        with self._lock:
+            current: dict[Path, tuple[tuple[int, int], Review]] = {}
+            for path in self._dir.glob("*/*.json"):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                stamp = (stat.st_mtime_ns, stat.st_size)
+                cached = self._cache.get(path)
+                if cached and cached[0] == stamp:
+                    current[path] = cached
+                    continue
+                try:
+                    current[path] = (stamp, Review.model_validate_json(path.read_text()))
+                except (OSError, ValidationError) as e:
+                    log.warning("skipping unreadable review %s: %s", path, e)
+            self._cache = current
+            return [review for _, review in current.values()]
+
+    def for_pr(self, pr: int) -> list[Review]:
+        """Reviews of one PR, newest first."""
+        reviews = [r for r in self.all() if r.pr == pr]
+        return sorted(reviews, key=lambda r: r.meta.created_at, reverse=True)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class WebApp:
+    def __init__(
+        self,
+        config: Config,
+        queue: Queue,
+        store: ReviewStore,
+        auth: SubmitAuth,
+        *,
+        clock: Callable[[], datetime] = _now,
+        secret: bytes | None = None,
+    ) -> None:
+        self._config = config
+        self._repo = config.upstream.repo
+        self._queue = queue
+        self._store = store
+        self._auth = auth
+        self._clock = clock
+        self._secret = secret or secrets.token_bytes(32)
+
+    def handle(self, request: Request) -> Response:
+        try:
+            return self._route(request)
+        except Exception:
+            log.exception("error handling %s %s", request.method, request.target)
+            return self._page(
+                500, pages.error_page("Server error", "Something went wrong. Try again later.")
+            )
+
+    # -- routing -----------------------------------------------------------
+
+    def _route(self, req: Request) -> Response:
+        target = urlsplit(req.target)
+        path = target.path
+        if req.method == "POST":
+            if path == "/submit":
+                return self._submit(req)
+            return Response(405, b"Method not allowed\n", "text/plain", {"Allow": "GET, HEAD"})
+        if req.method not in ("GET", "HEAD"):
+            return Response(405, b"Method not allowed\n", "text/plain", {"Allow": "GET, HEAD"})
+
+        if path in ("/", "/index.html"):
+            return self._index()
+        if path == "/queue":
+            return self._queue_page()
+        if path == "/submit":
+            return self._submit_form(req, parse_qs(target.query))
+        if path == "/style.css":
+            return Response(200, pages.CSS.encode(), "text/css; charset=utf-8")
+        if path == "/healthz":
+            return Response(200, b"ok\n", "text/plain; charset=utf-8")
+        match = _PR_PATH.match(path)
+        if match:
+            return self._pr(int(match.group(1)), match.group(2))
+        return self._not_found("There is no page at this address.")
+
+    # -- pages -------------------------------------------------------------
+
+    def _index(self) -> Response:
+        now = self._clock()
+        return self._page(200, pages.index_page(self._store.all(), self._queue.active(), now))
+
+    def _pr(self, number: int, sha: str | None) -> Response:
+        now = self._clock()
+        versions = self._store.for_pr(number)
+        job = self._queue.latest_for_pr(self._repo, number)
+        position = self._queue.position(job) if job else 0
+        if sha:
+            review = next((v for v in versions if v.head_sha.startswith(sha)), None)
+            if review is None:
+                return self._not_found(f"No review of #{number} at commit {sha}.")
+            return self._page(200, pages.review_page(review, versions, job, position, now))
+        if versions:
+            return self._page(200, pages.review_page(versions[0], versions, job, position, now))
+        if job:
+            return self._page(200, pages.pending_page(self._repo, job, position, now))
+        return self._not_found(f"#{number} hasn't been reviewed yet.")
+
+    def _queue_page(self) -> Response:
+        now = self._clock()
+        budget = review_budget(
+            self._config.paths.runs_dir / "ledger.jsonl", self._config.budget, now
+        )
+        status = worker_status(self._queue, now)
+        return self._page(200, pages.queue_page(self._queue.recent(50), budget, status, now))
+
+    def _submit_form(self, req: Request, query: dict[str, list[str]]) -> Response:
+        try:
+            identity = self._auth.identify(req.headers)
+        except AuthError as e:
+            return self._page(e.status, pages.error_page("Cannot submit", str(e)))
+        value = (query.get("pr") or [""])[0][:200]
+        return self._form(200, identity, value=value)
+
+    def _submit(self, req: Request) -> Response:
+        try:
+            identity = self._auth.identify(req.headers)
+        except AuthError as e:
+            return self._page(e.status, pages.error_page("Cannot submit", str(e)))
+        if not _same_origin(req.headers):
+            return self._page(403, pages.error_page("Cannot submit", "Cross-site request refused."))
+        content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/x-www-form-urlencoded":
+            return Response(415, b"Unsupported form encoding\n", "text/plain")
+        try:
+            form = parse_qs(req.body.decode("utf-8"), max_num_fields=10)
+        except (UnicodeDecodeError, ValueError):
+            return Response(400, b"Malformed form\n", "text/plain")
+
+        value = (form.get("pr") or [""])[0][:200]
+        token = (form.get("csrf") or [""])[0]
+        if not hmac.compare_digest(token, self._csrf_token(identity)):
+            return self._form(
+                403, identity, value=value, error="The form expired. Please submit it again."
+            )
+        try:
+            number = parse_pr_ref(value, self._repo)
+        except ValueError as e:
+            return self._form(400, identity, value=value, error=str(e))
+        try:
+            job, created = self._queue.submit(
+                self._repo,
+                number,
+                identity.name,
+                force=form.get("force") == ["1"],
+                allow_large=form.get("allow_large") == ["1"],
+                max_queued=self._config.web.max_queued,
+            )
+        except QueueFullError as e:
+            return self._form(503, identity, value=value, error=f"{e}. Try again later.")
+        log.info(
+            "job %s: #%s %s by %s", job.id, number, "queued" if created else "already queued",
+            identity.name,
+        )  # fmt: skip
+        return Response(303, headers={"Location": f"/pr/{number}/"})
+
+    # -- helpers -----------------------------------------------------------
+
+    def _form(self, status: int, identity: Identity, *, value: str, error: str | None = None):
+        html = pages.submit_page(
+            identity=identity.name,
+            csrf_token=self._csrf_token(identity),
+            repo=self._repo,
+            max_diff_lines=self._config.budget.max_diff_lines,
+            value=value,
+            error=error,
+        )
+        response = self._page(status, html)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def _csrf_token(self, identity: Identity) -> str:
+        return hmac.new(self._secret, identity.name.encode(), hashlib.sha256).hexdigest()
+
+    def _not_found(self, message: str) -> Response:
+        return self._page(404, pages.error_page("Not found", message))
+
+    @staticmethod
+    def _page(status: int, html: str) -> Response:
+        return Response(status, html.encode(), _HTML, {"Cache-Control": "no-cache"})
+
+
+def _same_origin(headers: Mapping[str, str]) -> bool:
+    """Refuse cross-site form posts (defence in depth next to the CSRF token).
+
+    Current browsers send ``Sec-Fetch-Site``, which no proxy rewrites, so it is
+    checked first. Older ones are checked by comparing ``Origin`` with ``Host``.
+    """
+    site = headers.get("sec-fetch-site")
+    if site is not None:
+        return site in ("same-origin", "none")
+    origin = headers.get("origin")
+    if origin is None:
+        return True  # very old client: the CSRF token still protects
+    parts = urlsplit(origin)
+    host = headers.get("host", "").lower()
+    return parts.scheme in ("http", "https") and bool(host) and parts.netloc.lower() == host
+
+
+# -- HTTP server -----------------------------------------------------------
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "flink-pr-reviewer"
+    timeout = 30
+    app: WebApp  # set by make_server
+
+    def version_string(self) -> str:
+        return self.server_version
+
+    def do_GET(self) -> None:
+        self._serve()
+
+    def do_HEAD(self) -> None:
+        self._serve()
+
+    def do_POST(self) -> None:
+        self._serve()
+
+    def _serve(self) -> None:
+        headers = {name.lower(): value for name, value in self.headers.items()}
+        body = b""
+        if self.command == "POST":
+            if "transfer-encoding" in headers:
+                self._send(Response(411, b"Length required\n", "text/plain"))
+                return
+            try:
+                length = int(headers.get("content-length", "0"))
+            except ValueError:
+                length = -1
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self._send(Response(413, b"Request too large\n", "text/plain"))
+                return
+            body = self.rfile.read(length)
+        self._send(self.app.handle(Request(self.command, self.path, headers, body)))
+
+    def _send(self, response: Response) -> None:
+        self.send_response(response.status)
+        all_headers = {
+            **SECURITY_HEADERS,
+            "Content-Type": response.content_type,
+            "Content-Length": str(len(response.body)),
+            **response.headers,
+        }
+        for name, value in all_headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(response.body)
+
+
+def make_server(app: WebApp, host: str, port: int) -> ThreadingHTTPServer:
+    handler = type("Handler", (_Handler,), {"app": app})
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def serve(config: Config) -> None:
+    from flink_reviewer.fetch.http import HttpClient
+
+    auth = make_auth(config.web, lambda: HttpClient(config.fair_use, config.paths.cache_dir))
+    if config.web.submit_auth == "open":
+        log.warning("submit_auth = open: anyone who can reach this server can queue reviews")
+    if isinstance(auth, DisabledAuth):
+        log.warning(auth.reason)
+    app = WebApp(config, open_queue(config), ReviewStore(config.paths.reviews_dir), auth)
+    server = make_server(app, config.web.host, config.web.port)
+    log.info("serving on http://%s:%s", config.web.host, config.web.port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
