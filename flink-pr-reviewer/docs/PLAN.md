@@ -1,6 +1,7 @@
 # Flink PR Reviewer — Plan
 
-Status: **Plan accepted; phase 0 in progress** · Last updated: 2026-11-22
+Status: **Phases 1 and 3 in progress; phase 2 quality plan proposed in
+[`QUALITY.md`](QUALITY.md)** · Last updated: 2026-11-23
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -154,6 +155,15 @@ repo, so it doesn't matter which machine runs which step.
 6. **Verdict and summary:** what the PR does, overall assessment, blocking
    issues, suggestions, nits, and the verdict.
 
+Pipeline v1 (phase 1) is steps 1, 3 (one pass that both finds and filters),
+5 and 6. [`QUALITY.md`](QUALITY.md) (issue #2) proposes the build-out, based on
+ReviewBench, Sashiko, Bugbot and others:
+- Split the deep review into an aggressive finder and a sceptical verifier.
+  Both claims and dismissals need code evidence.
+- Run single-focus specialist passes, picked by triage.
+- Optionally repeat runs, or add a second model.
+- Compute the verdict in code from the verified findings.
+
 ### 4.2 Output contract
 
 `review.json`, validated with pydantic, close to the shape of GitHub's
@@ -192,6 +202,16 @@ surface you're looking for.
   licence changes (NOTICE files).
 - Notes per module: what lives where, and what belongs in which layer.
 
+**Update (2026-11-23):** `apache/flink` now has its own `AGENTS.md` at the root
+and in `flink-table-planner` and `flink-table-runtime`. They include
+"Architecture Boundaries", "Common Change Patterns" and "Coding Standards"
+sections. Proposal ([`QUALITY.md`](QUALITY.md) R2):
+- Read them from the PR's *base* commit and use them as quoted, scoped review
+  rules.
+- Keep `guidelines/` as a thin layer for what they don't cover: a Flink
+  severity rubric and a false-positive guide.
+- Propose improvements upstream where they fit.
+
 ### 4.4 Evaluation (prompts, guidelines, models)
 
 Any change to prompts, guidelines, pipeline stages or model choice is a
@@ -213,6 +233,12 @@ the default.
     (about 50–100 PRs, run before changing a default).
   - A `dev` split to iterate on, and a `holdout` split used only for final
     comparisons, so prompts aren't overfitted to the examples.
+  - Proposed additions ([`QUALITY.md`](QUALITY.md) R1):
+    - an **escaped bugs** set (Sashiko-style): merged changes whose bug was
+      fixed later, found with git blame on fix commits and then validated;
+    - a **clean** set of PRs that needed no follow-up fix, to measure noise;
+    - the judge adapted from ReviewBench's published classifier;
+    - a passive **shadow resolution rate** on PRs we reviewed at revision 1.
 - **Ground truth is kept apart from the inputs.** Human review comments,
   the later commits that addressed them, and the final outcome are stored in
   `eval/truth/<pr>.json` and never enter the reviewer's context. The reviewer
@@ -504,16 +530,39 @@ Each phase ends with something you can look at and review.
 - [ ] Robert judges the quality; adjust the prompt
 - [ ] Known gap: repo instruction files (`AGENTS.md`, `CLAUDE.md`) in the PR
       checkout can be read by the agent; the prompt treats them as content.
-      Flag PRs that change them.
+      Flag PRs that change them. (Proposed fix: use `AGENTS.md` from the base
+      commit as rules, [`QUALITY.md`](QUALITY.md) R2.)
 
 ### Phase 2 — Quality (measure first, then improve)
-- [ ] Eval harness (section 4.4): variants, eval sets, truth extraction,
-      judge, metrics, `LEADERBOARD.md`. Baseline the phase 1 pipeline.
-- [ ] Labelling helper for bot comments (`useful` / `wrong` / `noise`)
-- [ ] Guidelines pack v1 (code style guide plus area checklists)
-- [ ] Triage stage, separate design pass, verification pass, each measured
-      against the smoke set
+Plan and sources: [`QUALITY.md`](QUALITY.md) (evaluation for issue #2,
+2026-11-23). The order below is the proposal in its section 6, waiting for
+Robert's decisions (Q7–Q12). Every step is a variant measured against the
+smoke set.
+- [x] Evaluate how to improve review quality (issue #2): ReviewBench, Apache
+      Magpie, Cursor pstack and Bugbot, Sashiko, Mason's review-prompts,
+      Anthropic's code-review plugin, industry papers
+- [ ] Output schema v2 (R7): every finding structured (also outside the
+      diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
+      `high`/`medium`/`low`
+- [ ] Eval harness (section 4.4, R1): three sets (committer comments at first
+      revision; escaped bugs mined via git blame from fix commits; clean
+      PRs), ReviewBench-style judge and matcher, grounded/augmented metrics by
+      severity, F0.5, 3 runs per variant, `LEADERBOARD.md`
+- [ ] Labelling helper on the review site (`useful` / `wrong` / `noise`);
+      Robert labels about 50 findings to measure judge agreement
+- [ ] Baseline: pipeline v1 on the smoke set
+- [ ] Quick wins, each measured: Flink `AGENTS.md` from the base commit as
+      rules (R2); git history, blame and JIRA context (R6); effort `high` vs
+      `xhigh`
+- [ ] Pipeline v2: finder → verifier with symmetric proof, verdict computed
+      in code (R3)
+- [ ] Specialist passes picked by triage, with an ablation per pass (R4)
+- [ ] Repeated runs with voting; second model vendor if available (R5)
+- [ ] Flink severity rubric and false-positive guide in `guidelines/`, grown
+      from labels (R8)
 - [ ] Model comparison: at least two models per stage on the full set
+- [ ] Shadow resolution rate: once PRs reviewed at revision 1 are merged,
+      check whether later commits fixed what the bot flagged
 - [ ] Record headline numbers in this file
 
 ### Phase 3 — Publishing (on the VM, not GitHub Pages; decided 2026-11-23)
@@ -563,3 +612,17 @@ Each phase ends with something you can look at and review.
 - ~~**Q6 — Hosting**~~ → **Decided:** a single VM (option C). This also
   answers Q2. Provider proposal: Hetzner and Cloudflare Tunnel (section 5.7),
   waiting for confirmation.
+
+From the quality evaluation ([`QUALITY.md`](QUALITY.md) section 8, 2026-11-23):
+
+- **Q7 — Budget for quality:** may reviews and eval runs use 3–8× today's
+  usage per review (verifier, specialists, repeated runs)?
+- **Q8 — Pre-existing issues:** report only closely related ones, listed
+  separately and never affecting the verdict? (proposed)
+- **Q9 — Headline metric:** F0.5 plus high-severity recall (proposed), or F1?
+- **Q10 — Upstream `AGENTS.md`:** propose Flink review knowledge to
+  `apache/flink`'s `AGENTS.md` instead of only keeping it in `guidelines/`?
+- **Q11 — Sashiko baseline:** run Sashiko itself on the smoke set for
+  comparison?
+- **Q12 — Second vendor:** is a non-Claude model available for adversarial
+  runs?
