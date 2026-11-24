@@ -133,11 +133,8 @@ def review_pr(
         )
 
     mirror.ensure_pr(number, head_sha)
-    base_sha = (
-        mirror.merge_base(pr["base_sha"], head_sha)
-        if mirror.has_commit(pr["base_sha"])
-        else mirror.merge_base(f"refs/heads/{mirror.base_branch}", head_sha)
-    )
+    base = mirror.ensure_base(pr.get("base_ref") or mirror.base_branch, pr["base_sha"])
+    base_sha = mirror.merge_base(base, head_sha)
     diff_text = mirror.diff(base_sha, head_sha, config.review.diff_context_lines)
     files = parse_diff(diff_text)
 

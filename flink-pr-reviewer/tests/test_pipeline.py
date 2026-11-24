@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from conftest import git
 
 from flink_reviewer.backends import AgentResult, AgentTask
 from flink_reviewer.config import Config
@@ -94,3 +95,53 @@ def test_review_end_to_end(config: Config, upstream) -> None:
 
     with pytest.raises(ReviewSkippedError, match="already reviewed"):
         review_pr(config, snapshot, mirror, backend)
+
+
+def test_release_branch_pr_is_diffed_against_its_own_base(config: Config, upstream) -> None:
+    """The mirror only keeps master. A backport's base commit must be fetched with
+    its branch; diffing against master would add the whole release branch."""
+    repo, base, _ = upstream
+    git(repo, "checkout", "-qb", "release-1", base)
+    (repo / "Release.java").write_text("class Release {}\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "release-only work")
+    git(repo, "checkout", "-qb", "backport")
+    (repo / "B.txt").write_bytes("caf\xe9\n".encode("latin-1"))  # not UTF-8
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "[BP-1][FLINK-2] backport")
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/pull/6/head", head)
+    git(repo, "checkout", "-q", "release-1")
+    (repo / "Later.java").write_text("class Later {}\n")  # the branch moved on
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "later release work")
+    release_tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "master")
+
+    # file:// makes git transfer only reachable objects, like a network clone
+    # (a plain local clone would copy the release branch's objects too).
+    mirror = Mirror(config.paths.cache_dir / "flink.git", f"file://{repo}", "master", 30)
+    mirror.ensure()
+    assert not mirror.has_commit(release_tip)
+    snapshot = {
+        "repo": "apache/flink",
+        "pr": {
+            "number": 6,
+            "title": "[BP-1][FLINK-2] backport",
+            "body": "",
+            "author": "alice",
+            "labels": [],
+            "base_ref": "release-1",
+            "base_sha": release_tip,
+            "head_sha": head,
+        },
+        "commits": [{"sha": head, "message": "[BP-1][FLINK-2] backport"}],
+    }
+    backend = FakeBackend()
+
+    review_pr(config, snapshot, mirror, backend)
+
+    prompt = backend.tasks[0].prompt
+    assert "B.txt" in prompt and "caf\ufffd" in prompt
+    assert "Release.java" not in prompt and "Later.java" not in prompt
+    assert mirror.has_commit(release_tip)

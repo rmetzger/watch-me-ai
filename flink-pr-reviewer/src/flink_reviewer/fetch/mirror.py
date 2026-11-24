@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -16,6 +17,9 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from flink_reviewer.config import Config
+
+
+_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
 
 class GitError(RuntimeError):
@@ -88,6 +92,19 @@ class Mirror:
             )
         return True
 
+    def ensure_base(self, base_ref: str, base_sha: str) -> str:
+        """The commit to diff a PR against: its base commit, fetched with the base
+        branch if it's missing (PRs against release branches; the mirror only
+        keeps ``master``). Falls back to the fetched branch tip if the base
+        commit is gone (force-push)."""
+        if not _BRANCH.match(base_ref) or ".." in base_ref:
+            raise GitError(f"unexpected base branch name: {base_ref!r}")
+        if self.has_commit(base_sha):
+            return base_sha
+        self.ensure()
+        self.git("fetch", "--quiet", self.url, f"+refs/heads/{base_ref}:refs/heads/{base_ref}")
+        return base_sha if self.has_commit(base_sha) else f"refs/heads/{base_ref}"
+
     # -- queries -----------------------------------------------------------
 
     def has_commit(self, sha: str) -> bool:
@@ -148,7 +165,11 @@ class Mirror:
 
 
 def _run(cmd: list[str]) -> str:
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # Diffs may contain files that aren't UTF-8 (Latin-1 test data, binaries
+    # git doesn't detect): never fail on decoding.
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
     if result.returncode != 0:
         raise GitError(f"{' '.join(cmd[:4])}...: {result.stderr.strip()}")
     return result.stdout
