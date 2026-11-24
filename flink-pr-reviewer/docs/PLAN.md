@@ -1,7 +1,8 @@
 # Flink PR Reviewer — Plan
 
-Status: **Phase 3 (review website with submit form and worker) built and
-ready to deploy; phases 1 and 2 in progress** · Last updated: 2026-11-24
+Status: **Phase 3: review website live at `reviews.rmetzger.de` (submit
+form waiting for Cloudflare Access); phases 1 and 2 in progress** · Last
+updated: 2026-11-24
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -639,11 +640,21 @@ step is a variant measured against the smoke set.
         already reviewed commit.
       - Then a forced real review of #30062 through the worker, shown on its
         page.
+- [x] Tunnel route `reviews.rmetzger.de` → `http://localhost:8080` (Robert,
+      2026-11-24)
+- [x] Deployed on the VM (2026-11-24).
+      - Production checkout `~/reviewer` and data in `~/reviewer-data`, with
+        the reviews and the Flink mirror copied over.
+      - The old static site is stopped.
+      - Web and worker run as detached processes for now (SETUP.md section
+        6.4, "Without systemd"). The systemd units are installed in
+        `~/.config/systemd/user`.
+      - The submit form refuses until Access is configured.
 - [ ] Robert (SETUP.md section 6):
-      - tunnel route `reviews.rmetzger.de` → `http://localhost:8080`;
-      - Access application for `/submit`;
-      - `config/local.toml`;
-      - start the services.
+      - `sudo loginctl enable-linger claude` as `ops`, then switch to the
+        systemd services;
+      - Access application for `/submit`, with its AUD tag and the team
+        domain in `~/reviewer/flink-pr-reviewer/config/local.toml`.
 - [ ] Decide on read access: public, or behind Cloudflare Access until the
       community has seen it
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
