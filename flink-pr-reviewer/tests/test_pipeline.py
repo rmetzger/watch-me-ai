@@ -1,43 +1,14 @@
 """End-to-end pipeline against a local git "upstream" and a fake backend."""
 
 import json
-import subprocess
-from pathlib import Path
 
 import pytest
 
 from flink_reviewer.backends import AgentResult, AgentTask
-from flink_reviewer.config import load_config
+from flink_reviewer.config import Config
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.render.markdown import render
 from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(cwd), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
-@pytest.fixture
-def upstream(tmp_path: Path) -> tuple[Path, str, str]:
-    repo = tmp_path / "upstream"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "master")
-    (repo / "A.java").write_text("class A {\n    int a;\n}\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-qm", "base")
-    base = git(repo, "rev-parse", "HEAD")
-    git(repo, "checkout", "-qb", "pr")
-    (repo / "A.java").write_text("class A {\n    long a;\n    long b;\n}\n")
-    git(repo, "commit", "-qam", "[FLINK-1] change")
-    head = git(repo, "rev-parse", "HEAD")
-    git(repo, "update-ref", "refs/pull/5/head", head)
-    git(repo, "checkout", "-q", "master")
-    return repo, base, head
 
 
 class FakeBackend:
@@ -81,17 +52,8 @@ class FakeBackend:
         )
 
 
-def test_review_end_to_end(tmp_path: Path, upstream, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_review_end_to_end(config: Config, upstream) -> None:
     repo, base, head = upstream
-    monkeypatch.setenv("FLINK_REVIEWER_HOME", str(tmp_path / "home"))
-    home = tmp_path / "home"
-    (home / "config").mkdir(parents=True)
-    root = Path(__file__).resolve().parents[1]
-    (home / "config" / "default.toml").write_text((root / "config/default.toml").read_text())
-    (home / "prompts" / "default").mkdir(parents=True)
-    (home / "prompts" / "default" / "system.md").write_text("system prompt")
-    config = load_config(include_local=False)
-
     mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
     mirror.ensure()
     snapshot = {

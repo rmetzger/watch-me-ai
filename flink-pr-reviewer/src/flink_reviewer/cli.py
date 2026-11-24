@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import re
+import getpass
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -82,7 +84,7 @@ def fetch(prs: PrArgs, config: ConfigOption = None) -> None:
     failed = False
     try:
         github = GitHubClient(http, github_token())
-        for number in _pr_numbers(prs):
+        for number in _pr_numbers(prs, cfg):
             try:
                 snapshot, changed = fetch_pr_snapshot(
                     github, cfg.upstream.repo, number, cfg.paths.data_dir
@@ -127,7 +129,7 @@ def review(
     mirror = _mirror(cfg)
     backend = make_backend(cfg)
     failed = False
-    for number in _pr_numbers(prs):
+    for number in _pr_numbers(prs, cfg):
         snapshot = load_snapshot(cfg.paths.data_dir, number)
         if snapshot is None:
             typer.echo(f"#{number}: no snapshot; run `flink-reviewer fetch {number}` first")
@@ -139,7 +141,8 @@ def review(
                 cfg, snapshot, mirror, backend, force=force, allow_large=allow_large
             )
         except ReviewSkippedError as e:
-            typer.echo(f"#{number}: skipped: {e}")
+            hint = {"reviewed": "--force", "too-large": "--allow-large"}[e.reason]
+            typer.echo(f"#{number}: skipped: {e} (use {hint})")
             continue
         except BackendError as e:
             typer.echo(f"#{number}: backend failed: {e}")
@@ -153,43 +156,78 @@ def review(
             + (f", ~${cost:.2f}" if cost else "")
             + f" -> {path.with_suffix('.md')}"
         )
-    from flink_reviewer.render.site import build_site
-
-    build_site(cfg.paths.reviews_dir, cfg.paths.site_dir)  # keep the website current
     if failed:
         raise typer.Exit(1)
 
 
-site_app = typer.Typer(help="The review website.", no_args_is_help=True)
-app.add_typer(site_app, name="site")
+@app.command("web")
+def web(config: ConfigOption = None) -> None:
+    """Run the review website with the submit form (localhost only)."""
+    from flink_reviewer.service.web import serve
+
+    _setup_logging()
+    serve(load_config(config))
 
 
-@site_app.command("build")
-def site_build(config: ConfigOption = None) -> None:
-    """Regenerate the website from all stored reviews."""
-    from flink_reviewer.render.site import build_site
+@app.command("worker")
+def worker(config: ConfigOption = None) -> None:
+    """Run the review worker: review queued PRs, one at a time."""
+    from flink_reviewer.service.worker import run_worker
+
+    _setup_logging()
+    run_worker(load_config(config))
+
+
+@app.command("submit")
+def submit(
+    prs: PrArgs,
+    force: Annotated[bool, typer.Option(help="Review again at the same commit.")] = False,
+    allow_large: Annotated[bool, typer.Option(help="Ignore the diff size limit.")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """Queue PRs for the worker, like the website's submit form."""
+    from flink_reviewer.service.queue import QueueFullError, open_queue
 
     cfg = load_config(config)
-    count = build_site(cfg.paths.reviews_dir, cfg.paths.site_dir)
-    typer.echo(f"built {count} review pages into {cfg.paths.site_dir}")
+    queue = open_queue(cfg)
+    for number in _pr_numbers(prs, cfg):
+        try:
+            job, created = queue.submit(
+                cfg.upstream.repo,
+                number,
+                f"cli:{getpass.getuser()}",
+                force=force,
+                allow_large=allow_large,
+                max_queued=cfg.web.max_queued,
+            )
+        except QueueFullError as e:
+            typer.echo(f"#{number}: {e}")
+            raise typer.Exit(1) from e
+        position = queue.position(job)
+        typer.echo(
+            f"#{number}: {'queued' if created else 'already queued'} as job {job.id} "
+            f"(position {position})"
+        )
 
 
-@site_app.command("serve")
-def site_serve(config: ConfigOption = None) -> None:
-    """Build the website, then serve it on the configured localhost port."""
-    from flink_reviewer.render.serve import make_server
-    from flink_reviewer.render.site import build_site
+@app.command("queue")
+def queue_list(
+    limit: Annotated[int, typer.Option(help="How many recent jobs to show.")] = 20,
+    config: ConfigOption = None,
+) -> None:
+    """Show recent queue jobs, including error details."""
+    from flink_reviewer.service.queue import open_queue
+    from flink_reviewer.service.worker import worker_status
 
-    cfg = load_config(config)
-    build_site(cfg.paths.reviews_dir, cfg.paths.site_dir)
-    server = make_server(cfg.paths.site_dir, cfg.site.host, cfg.site.port)
-    typer.echo(f"serving {cfg.paths.site_dir} on http://{cfg.site.host}:{cfg.site.port}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    queue = open_queue(load_config(config))
+    typer.echo(f"worker: {worker_status(queue, datetime.now(UTC))}")
+    for job in queue.recent(limit):
+        typer.echo(
+            f"{job.id:>5} #{job.pr:<6} {job.status:<8} {job.submitted_at} "
+            f"{job.requested_by}: {job.message or ''}"
+        )
+        if job.detail:
+            typer.echo("        " + job.detail.strip().replace("\n", "\n        ")[:2000])
 
 
 @app.command("render")
@@ -199,7 +237,7 @@ def render_cmd(prs: PrArgs, config: ConfigOption = None) -> None:
     from flink_reviewer.review.schema import Review
 
     cfg = load_config(config)
-    for number in _pr_numbers(prs):
+    for number in _pr_numbers(prs, cfg):
         for path in sorted((cfg.paths.reviews_dir / str(number)).glob("*.json")):
             review = Review.model_validate_json(path.read_text())
             path.with_suffix(".md").write_text(render(review))
@@ -209,19 +247,17 @@ def render_cmd(prs: PrArgs, config: ConfigOption = None) -> None:
 def _mirror(cfg: Config):
     from flink_reviewer.fetch.mirror import Mirror
 
-    return Mirror(
-        cfg.paths.cache_dir / "flink.git",
-        cfg.upstream.git_url,
-        cfg.upstream.base_branch,
-        cfg.fair_use.git_fetch_interval_min,
-    )
+    return Mirror.from_config(cfg)
 
 
-def _pr_numbers(values: list[str]) -> list[int]:
-    numbers = []
-    for value in values:
-        match = re.search(r"(\d+)/?$", value.strip())
-        if not match:
-            raise typer.BadParameter(f"not a PR number or URL: {value}")
-        numbers.append(int(match.group(1)))
-    return numbers
+def _pr_numbers(values: list[str], cfg: Config) -> list[int]:
+    from flink_reviewer.prs import parse_pr_ref
+
+    try:
+        return [parse_pr_ref(value, cfg.upstream.repo) for value in values]
+    except ValueError as e:
+        raise typer.BadParameter(str(e)) from e
+
+
+def _setup_logging() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

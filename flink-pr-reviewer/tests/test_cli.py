@@ -28,6 +28,7 @@ def test_config_prints_effective_config_as_json() -> None:
         "review",
         "budget",
         "fair_use",
-        "site",
+        "web",
+        "worker",
         "paths",
     }

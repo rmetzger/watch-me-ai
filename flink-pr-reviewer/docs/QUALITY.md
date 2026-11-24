@@ -559,24 +559,28 @@ the copyright notice or attribution.
 
 ## 8. Decisions needed from Robert
 
-Also listed in PLAN.md section 7.
+Also listed in PLAN.md section 7. Answered on 2026-11-24 (DECISIONS.md D18):
+Q7, Q10 and Q12.
 
 - **Q7 — Budget:** may eval runs and production reviews use 3–8× today's usage
   per review (repeated runs, verifier, specialists)? Eval runs are planned at
-  3 repetitions × about 25 smoke entries per variant.
+  3 repetitions × about 25 smoke entries per variant. **Answer:** yes, usage
+  may go up.
 - **Q8 — Pre-existing issues:** report only closely related ones, listed
   separately and never affecting the verdict? (proposed)
 - **Q9 — Headline metric:** F0.5 plus high-severity recall (proposed), or F1 as
   on the ReviewBench leaderboard?
 - **Q10 — Upstream `AGENTS.md`:** propose Flink review knowledge upstream to
   `apache/flink`'s `AGENTS.md` instead of keeping it only in our `guidelines/`?
+  **Answer:** yes.
 - **Q11 — Sashiko:** try running Sashiko itself on the smoke set as an external
   baseline? It has a Claude Code CLI provider, so it can run on the
   subscription. It is a Rust tool, and Flink would need a new project profile.
 - **Q12 — Second vendor:** is there access to a non-Claude model (Gemini, GPT,
-  ...) for adversarial runs?
+  ...) for adversarial runs? **Answer:** maybe Google; to be decided.
 - **Labelling:** about 50 judge-calibration labels by Robert, through a small
-  helper on the review site.
+  helper on the review site (now a dynamic app with Cloudflare Access, D16 and
+  D17, so label buttons can reuse the submit form's sign-in).
 
 ---
 

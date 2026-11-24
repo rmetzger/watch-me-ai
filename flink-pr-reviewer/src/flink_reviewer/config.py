@@ -55,9 +55,19 @@ class ReviewConfig(_Strict):
     diff_context_lines: int
 
 
-class SiteConfig(_Strict):
+class WebConfig(_Strict):
     host: str
     port: int
+    submit_auth: Literal["cloudflare-access", "open"]
+    access_team_domain: str
+    access_audiences: list[str]
+    submitters: list[str]
+    max_queued: int
+
+
+class WorkerConfig(_Strict):
+    poll_interval_s: float
+    max_attempts: int
 
 
 class HostPolicy(_Strict):
@@ -83,11 +93,14 @@ class PathsConfig(_Strict):
     reviews_dir: Path
     runs_dir: Path
     prompts_dir: Path
-    site_dir: Path
+    state_dir: Path
 
     def resolved(self, root: Path) -> PathsConfig:
         return PathsConfig(
-            **{name: (root / value).resolve() for name, value in self.model_dump().items()}
+            **{
+                name: (root / value.expanduser()).resolve()
+                for name, value in self.model_dump().items()
+            }
         )
 
 
@@ -98,7 +111,8 @@ class Config(_Strict):
     review: ReviewConfig
     budget: BudgetConfig
     fair_use: FairUseConfig
-    site: SiteConfig
+    web: WebConfig
+    worker: WorkerConfig
     paths: PathsConfig
 
 

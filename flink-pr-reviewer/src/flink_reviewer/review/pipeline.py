@@ -8,12 +8,15 @@ for evaluation, and the bot should form its own opinion.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from flink_reviewer import __version__
 from flink_reviewer.backends import AgentTask, Backend
@@ -33,7 +36,25 @@ _JIRA_KEY = re.compile(r"\bFLINK-\d+\b")
 
 
 class ReviewSkippedError(RuntimeError):
-    """The PR is not reviewed (already reviewed at this commit, too large, ...)."""
+    """The PR is not reviewed. ``reason``: "reviewed" (this commit already was)
+    or "too-large" (the diff exceeds the size limit)."""
+
+    def __init__(self, message: str, reason: Literal["reviewed", "too-large"]) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+@contextmanager
+def review_lock(cache_dir: Path) -> Iterator[None]:
+    """One review at a time per cache directory: reviews share one worktree, so
+    the worker and a manual `flink-reviewer review` must not overlap."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with (cache_dir / "review.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def review_path(config: Config, number: int, head_sha: str) -> Path:
@@ -108,7 +129,7 @@ def review_pr(
     out_path = review_path(config, number, head_sha)
     if out_path.exists() and not force:
         raise ReviewSkippedError(
-            f"PR {number} was already reviewed at {head_sha[:12]} ({out_path}); use --force"
+            f"#{number} was already reviewed at its current commit {head_sha[:12]}.", "reviewed"
         )
 
     mirror.ensure_pr(number, head_sha)
@@ -123,23 +144,25 @@ def review_pr(
     changed = sum(f.changed_lines for f in files)
     if changed > config.budget.max_diff_lines and not allow_large:
         raise ReviewSkippedError(
-            f"PR {number} changes {changed} lines (limit {config.budget.max_diff_lines}); "
-            "use --allow-large"
+            f"#{number} changes {changed} lines, more than the limit of "
+            f"{config.budget.max_diff_lines}.",
+            "too-large",
         )
 
     prompt_dir = config.paths.prompts_dir / config.review.prompt_set
-    worktree = mirror.checkout(head_sha, config.paths.cache_dir / "worktrees" / "review")
-    task = AgentTask(
-        system_prompt=(prompt_dir / "system.md").read_text(),
-        prompt=build_prompt(snapshot, files, base_sha),
-        workdir=worktree,
-        schema=output_json_schema(),
-        model=config.models.review,
-        effort=config.review.effort,
-        timeout_s=config.review.timeout_min * 60,
-    )
-    started_at = datetime.now(UTC)
-    result = backend.run(task)
+    with review_lock(config.paths.cache_dir):
+        worktree = mirror.checkout(head_sha, config.paths.cache_dir / "worktrees" / "review")
+        task = AgentTask(
+            system_prompt=(prompt_dir / "system.md").read_text(),
+            prompt=build_prompt(snapshot, files, base_sha),
+            workdir=worktree,
+            schema=output_json_schema(),
+            model=config.models.review,
+            effort=config.review.effort,
+            timeout_s=config.review.timeout_min * 60,
+        )
+        started_at = datetime.now(UTC)
+        result = backend.run(task)
     output = ModelOutput.model_validate(result.output)
 
     anchors = {f.path: f.anchors for f in files}
@@ -179,7 +202,9 @@ def review_pr(
         ),
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(review.model_dump_json(indent=2) + "\n")
+    tmp_path = out_path.with_suffix(".tmp")  # the website must never see a partial file
+    tmp_path.write_text(review.model_dump_json(indent=2) + "\n")
+    tmp_path.replace(out_path)
     append_ledger(config, review, changed_lines=changed)
     return review, out_path
 
