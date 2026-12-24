@@ -18,12 +18,13 @@ def test_default_config_is_complete_and_valid() -> None:
 def test_default_reviewer_is_the_evaluated_variant() -> None:
     """The website presents the variant's eval results as the quality of its reviews."""
     config = load_config(include_local=False)
-    variant = load_variant("custom-flink-sonnet-5-6", root=project_root())
+    variant = load_variant("multi-flink-opus-judge", root=project_root())
 
     assert config.review.skill == variant.skill_path
     assert config.models.review == variant.model
+    assert config.models.verify == variant.judge_model
     assert config.review.effort == (variant.effort or "")
-    assert (project_root() / config.review.skill).is_file()
+    assert (project_root() / config.review.skill / "judge.md").is_file()
 
 
 def test_paths_are_resolved_against_project_root() -> None:

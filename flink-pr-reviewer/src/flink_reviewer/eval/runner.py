@@ -30,6 +30,7 @@ from flink_reviewer.eval.models import (
 from flink_reviewer.eval.multi_agent import MultiAgentReviewer
 from flink_reviewer.eval.pricing import estimate_cost_usd, load_pricing
 from flink_reviewer.eval.report import load_run_results, render_report
+from flink_reviewer.eval.worker_review import run_worker_review
 from flink_reviewer.git_worktree import CommitInfo, isolated_checkout, read_commit_info
 
 HARNESS_PROMPT_VERSION = "v1"
@@ -265,7 +266,7 @@ def run_eval(
         # The skill files of a multi-agent variant are covered by v_hash.
         review_prompt = (
             build_commit_prompt(sample, commit)
-            if multi_agent
+            if variant.pipeline != "single"
             else build_review_prompt(sample, commit, skill_path.read_text(encoding="utf-8"))
         )
         r_hash = review_input_identity(v_hash, sample, review_prompt)
@@ -311,6 +312,15 @@ def run_eval(
                         commit_prompt=review_prompt,
                         skill_dir=skill_path,
                         variant=variant,
+                        workdir=checkout_dir,
+                        repeat=r,
+                    )
+                elif variant.pipeline == "worker":
+                    res = run_worker_review(
+                        root=root,
+                        skill_path=skill_path,
+                        variant=variant,
+                        commit=commit,
                         workdir=checkout_dir,
                         repeat=r,
                     )

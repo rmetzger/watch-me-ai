@@ -47,7 +47,7 @@ def test_all_variants_and_skills_exist_and_hash() -> None:
         v = load_variant(name, root=root)
         assert v.name == name
         skill = v.resolved_skill_path(root)
-        if v.pipeline == "multi-agent":
+        if v.pipeline != "single":
             assert (skill / "shared.md").is_file()
             assert (skill / "judge.md").is_file()
             available = {p.stem for p in (skill / "specialists").glob("*.md")}

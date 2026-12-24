@@ -1,0 +1,90 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-19281",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "cbd1ab1364f658f0362139e6e1e8d9cb0b568ba8",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR wires `CREATE TABLE ... LIKE` into the Blink planner through a new `SqlCreateTableConverter`, and moves most DDL validation from the shared parser node to the point after the schemas are merged.\n\nValidating the merged schema is the right design, but several checks were lost in the move. Some of these affect plain `CREATE TABLE` statements that don't use `LIKE`:\n\n- **Constraints:** column-level `UNIQUE` and `ENFORCED` primary keys are now silently accepted.\n- **Duplicate columns:** duplicate column names are silently collapsed into one column.\n- **Legacy planner:** it no longer rejects unknown partition columns.\n\nThe `LIKE` feature itself has these problems:\n\n- **Qualified names:** source tables such as `db.table` cannot be resolved.\n- **Partitions:** `EXCLUDING PARTITIONS` still inherits the source partitioning.\n- **Watermarks:** they cannot be declared on inherited computed columns, and a merge can leave two watermarks of which only one is used.\n\nThe last three come from `MergeTableLikeUtil` code that predates this commit, but this PR is what first exposes it to users. Tests for each case would help, since the current ones cover only unqualified source names and table-level constraints.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/operations/SqlCreateTableConverter.java:75`\n\n`getTableConstraints()` returns only table-level constraints, whereas the removed code validated `getFullConstraints()`, which also includes column-level ones.\n\nAs a result, `CREATE TABLE t (a BIGINT UNIQUE)` now succeeds and the constraint is silently dropped. `a BIGINT PRIMARY KEY` (enforced by default) is stored as an ordinary primary key, because line 113 still reads the key from `getFullConstraints()`. Both statements used to be rejected.\n\n**Fix:** `sqlCreateTable.getFullConstraints().forEach(validateTableConstraint);`, plus a test with column-level constraints.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/operations/SqlCreateTableConverter.java:143`\n\n`SqlIdentifier.toString()` joins the name parts with dots, and `UnresolvedIdentifier.of(...)` treats a single string as just the object name.\n\nSo `LIKE db1.src` or `LIKE cat.db1.src` looks for a table literally named `db1.src` in the current catalog and database. It fails with \"Source table ... not found\" even though the table exists.\n\n**Fix:** pass the parts instead: `UnresolvedIdentifier.of(sqlTableLike.getSourceTable().names)`. A test with a qualified source table would cover this.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/operations/SqlCreateTableConverter.java:117`\n\nDuplicate column names within one DDL statement are now silently collapsed. For `CREATE TABLE t (a INT, b INT, a STRING)`, `collectPhysicalFieldsTypes` checks `columns`, which holds only source-table columns at that point. `appendDerivedColumns` then overwrites the first `a` through `columns.put`.\n\nThe table is created with a single `a STRING`, and `TableSchema` never sees the duplicate. A computed column declared before a physical column of the same name is lost the same way. Previously `SqlCreateTable.validate()` threw \"Duplicate column name\".\n\n**Fix:** reject names already declared in the same statement, for both physical and computed columns, e.g. by tracking the derived names in a `Set` in `MergeTableLikeUtil`.\n\n## [suggestion] `flink-table/flink-sql-parser/src/main/java/org/apache/flink/sql/parser/ddl/SqlCreateTable.java:207`\n\nThe legacy planner also relied on this partition check. Its `SqlToOperationConverter.convertCreateTable` copies the partition keys into `CatalogTableImpl` without validating them, and only the Blink converter gained `verifyPartitioningColumnsExist`.\n\nWith the old planner, `CREATE TABLE t (a INT) PARTITIONED BY (nope) WITH (...)` now stores a table whose partition key is not in its schema.\n\n**Fix:** add the equivalent check to the legacy converter.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/operations/SqlCreateTableConverter.java:178`\n\n`EXCLUDING PARTITIONS` is ignored when the derived table has no `PARTITIONED BY` clause. `MergeTableLikeUtil.mergePartitions` returns `sourcePartitions` whenever the derived list is empty, whatever the strategy.\n\nSo `CREATE TABLE d WITH (...) LIKE src (EXCLUDING PARTITIONS)`, or `EXCLUDING ALL`, silently creates a table that is still partitioned like `src`. `SqlTableLike` documents `EXCLUDING` as not including the source feature. The helper predates this PR, but this call makes it reachable from SQL.\n\n**Fix:** in `mergePartitions`, return the derived partitions when the strategy is `EXCLUDING`, even if they are empty.\n\n## [suggestion] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/operations/SqlCreateTableConverter.java:121`\n\nA watermark cannot be declared on a computed column inherited through `LIKE`. If `src` has `ts AS TO_TIMESTAMP(s)`, then `CREATE TABLE d (WATERMARK FOR ts AS ts - INTERVAL '5' SECOND) LIKE src` fails with \"The rowtime attribute field 'ts' is not defined in the table schema\", although `ts` is in the merged schema.\n\n`populateColumnsFromSourceTable` adds generated source columns only to `columns`, while `appendDerivedWatermarks` resolves names from `physicalFieldNamesToTypes` and `computedFieldNamesToTypes`.\n\n**Fix:** also add the inherited generated columns' types to `computedFieldNamesToTypes`.\n\n## [suggestion] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/operations/SqlCreateTableConverter.java:118`\n\nThe merge can produce a table with two watermarks, one of which is silently ignored. If the source has a watermark on `f1` and the derived table declares `WATERMARK FOR f2 ...`, both specs are kept, because `MergeTableLikeUtil` only detects a clash on the same column. This happens with the default `INCLUDING` and also with `OVERWRITING WATERMARKS`.\n\nThe planner supports a single watermark and takes `getWatermarkSpecs.headOption` (`CatalogSourceTable.scala:95`). The list comes from a `HashMap`, so the inherited watermark may be used instead of the one the user declared.\n\n**Fix:** treat the watermark as a single table property. With `INCLUDING`, fail if both tables define one; with `OVERWRITING`, let the derived watermark replace the source one.",
+  "review_usage": {
+    "input_tokens": 42,
+    "output_tokens": 46478,
+    "cache_read_input_tokens": 1275324,
+    "cache_creation_input_tokens": 390288,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 32,
+        "outputTokens": 37772,
+        "cacheReadInputTokens": 1025495,
+        "cacheCreationInputTokens": 296953,
+        "webSearchRequests": 0,
+        "costUSD": 1.6681455,
+        "thinkingTokens": 16405,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 296953
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 11545,
+        "cacheReadInputTokens": 249829,
+        "cacheCreationInputTokens": 93335,
+        "webSearchRequests": 0,
+        "costUSD": 1.0275858000000002,
+        "thinkingTokens": 1755,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 93335
+      }
+    },
+    "reported_cost_usd": 2.6957313000000003,
+    "estimated_cost_usd": null,
+    "duration_s": 360.0885305001866
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`SqlIdentifier.toString()` joins the name parts with dots, and `UnresolvedIdentifier.of(...)` treats a single string as just the object name.",
+    "reasoning": "The review's second finding, in SqlCreateTableConverter.java, identifies the exact root cause. The dotted string is passed as a single object name, so qualified sources such as `db1.src` or `cat.db1.src` fail with \"Source table ... not found\". It also proposes the correct fix, passing `getSourceTable().names`.\n\nThe review raises seven distinct findings:\n1. Column-level constraints are no longer validated.\n2. Qualified LIKE source names cannot be resolved (the ground-truth bug).\n3. Duplicate columns are silently collapsed.\n4. The legacy planner no longer checks partition columns.\n5. EXCLUDING PARTITIONS is ignored.\n6. Watermarks cannot be declared on inherited computed columns.\n7. A merge can leave two watermarks.\n\nAll seven describe concrete behavioural defects with a specific mechanism and reproduction, so none reads as pedantic, stylistic or speculative. The other six were not verified against the code.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 556,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3664,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 556,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3664,
+          "webSearchRequests": 0,
+          "costUSD": 0.0204981,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3664,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0204981,
+      "estimated_cost_usd": null,
+      "duration_s": 4.069
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "9de281e0366c",
+  "scoring_hash": "f74d3509f6d0",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T20:37:00.885267+00:00"
+}

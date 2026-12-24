@@ -1,0 +1,139 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18372",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "df9a88229b75d9e1adfa9dad6916cd65c3c7d409",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "When a pending slot request is fulfilled by a slot that was allocated for another request, this PR hands the orphaned allocation to that other request, or cancels it if nobody needs it. This lets the remaining request fail fast when its allocation fails. The approach is sound, and the re-insertion into `DualKeyLinkedMap` keeps the FIFO order and the secondary index consistent.\n\nThe new `maybeRemapOrphanedAllocation` does not handle a missing ResourceManager connection. There are two separate `NullPointerException`s:\n\n- **Stashed request:** the fulfilled request was still waiting for the RM, so it has no allocation id.\n- **Disconnected RM:** the orphaned allocation is cancelled through a gateway that is `null`.\n\nBoth are reachable during an RM failover or before the first RM connection, on paths that worked before. They should be fixed before merging, ideally with a test for each case. There is also a minor gap in how late `requestSlot` failures are attributed after a remap.\n\n## [blocking] `flink-runtime/src/main/java/org/apache/flink/runtime/jobmaster/slotpool/SlotPoolImpl.java:599`\n\nThis throws a `NullPointerException` when the fulfilled request was still waiting for the ResourceManager.\n\n`findMatchingPendingRequest` also returns requests from `waitingForResourceManager`. Those are never in `pendingRequests`, so `pendingRequests.getKeyBByKeyA(...)` returns `null` and `allocationIdOfRequest.equals(...)` fails. This happens whenever no RM is connected (before the first connection or after `disconnectResourceManager()`) and a TaskManager offers a matching slot or a slot is released.\n\nThe request has already been completed by then, but the exception escapes from `offerSlots`/`releaseSlot`. The offer RPC fails, the remaining offers of the batch are skipped, and the TaskManager gets no acknowledgement for a slot that is already in use. This path worked before the change.\n\nSuggested fix: only remap if the request had an allocation, e.g. in `tryFulfillSlotRequestOrMakeAvailable`:\n\n```java\nif (allocationIdOfRequest != null) {\n\tmaybeRemapOrphanedAllocation(allocationIdOfRequest, allocatedSlot.getAllocationId());\n}\n```\n\nPlease also add a test that offers a slot while the request is stashed without an RM connection.\n\n## [blocking] `flink-runtime/src/main/java/org/apache/flink/runtime/jobmaster/slotpool/SlotPoolImpl.java:611`\n\n`resourceManagerGateway` can be `null` here. `disconnectResourceManager()` only nulls the field and keeps `pendingRequests`, so requests already sent to the RM stay pending after the connection is lost.\n\nIf such a request is then fulfilled by a slot whose allocation belongs to no pending request (for example one returned through `releaseSlot`), this line throws a `NullPointerException` into the releasing or offering caller, after the request has already been completed. The removed code did not have this problem because it cancelled through the non-null gateway captured in `requestSlotFromResourceManager`.\n\nSuggested fix: guard the call with `if (resourceManagerGateway != null)`, as `cancelPendingSlotRequests()` does. A test that disconnects the RM before the slot is released or offered would cover this.\n\n## [nit] `flink-runtime/src/main/java/org/apache/flink/runtime/jobmaster/slotpool/SlotPoolImpl.java:606`\n\nThe remap does not carry over to the `requestSlot` response handler, which still calls `slotRequestToResourceManagerFailed(pendingRequest.getSlotRequestId(), failure)` with the original request id.\n\nSuppose R1 (A1) and R2 (A2) are pending, and A2's slot fulfills R1, so R2 takes over A1:\n\n- If the RPC for A1 fails afterwards, the failure is looked up under R1, which is gone, and is ignored. R2 then waits for its timeout instead of failing fast.\n- If the RPC for A2 fails late (e.g. an RPC timeout), R2 is failed and A1 is cancelled, although A2 was already delivered.\n\nThe window is small because the RM normally answers before the slot is offered. Resolving the affected request by `allocationId` in that callback (e.g. `pendingRequests.getKeyAByKeyB(allocationId)`) would cover both cases.",
+  "review_usage": {
+    "input_tokens": 28,
+    "output_tokens": 31420,
+    "cache_read_input_tokens": 356655,
+    "cache_creation_input_tokens": 170197,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 22,
+        "outputTokens": 25695,
+        "cacheReadInputTokens": 287189,
+        "cacheCreationInputTokens": 131846,
+        "webSearchRequests": 0,
+        "costUSD": 0.8130969000000001,
+        "thinkingTokens": 15444,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 131846
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 5725,
+        "cacheReadInputTokens": 69466,
+        "cacheCreationInputTokens": 38351,
+        "webSearchRequests": 0,
+        "costUSD": 0.4352252000000001,
+        "thinkingTokens": 1587,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 38351
+      }
+    },
+    "reported_cost_usd": 1.2483221000000002,
+    "estimated_cost_usd": null,
+    "duration_s": 103.86920324992388
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`findMatchingPendingRequest` also returns requests from `waitingForResourceManager`. Those are never in `pendingRequests`, so `pendingRequests.getKeyBByKeyA(...)` returns `null` and `allocationIdOfRequest.equals(...)` fails.",
+    "reasoning": "The first blocking finding matches the ground-truth bug. A request still waiting for the ResourceManager has no allocation ID, so getKeyBByKeyA returns null and maybeRemapOrphanedAllocation throws a NullPointerException on equals. The review also describes the trigger (a slot offered while no RM is connected), the consequence (the offer fails) and a null-check fix.\n\nThere are three findings in total:\n1. The null allocation ID NPE, which is the target bug.\n2. An NPE from a null resourceManagerGateway during cancellation. It is concrete and plausible, so it is not counted as noise.\n3. A nit about late requestSlot failures being attributed to the wrong request after a remap. It describes a specific logical scenario, though the review admits the window is small. It is treated as a real, if minor, concern rather than noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 547,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2689,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 547,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2689,
+          "webSearchRequests": 0,
+          "costUSD": 0.016508099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2689,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.016508099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 3.882
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "4ab0cc1c22b6",
+  "scoring_hash": "88c8b60224f8",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "NPE in maybeRemapOrphanedAllocation when the fulfilled request was stashed waiting for the ResourceManager (SlotPoolImpl.java:599)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "findMatchingPendingRequest also returns requests from waitingForResourceManager (SlotPoolImpl.java:581-586). Stashed requests are only put in that map (line 386), never in pendingRequests, so getKeyBByKeyA at line 557 returns null (DualKeyLinkedMap returns null for a missing key). Line 564 passes that null on unguarded, and line 599 dereferences it with allocationIdOfRequest.equals(...). It is reachable whenever no RM is connected and a TaskManager offers a matching slot or releaseSingleSlot returns one (line 502). The exception escapes offerSlots after the request was already completed at line 562. The parent commit had no such dereference, so this is a regression."
+      },
+      {
+        "title": "NPE when cancelling an orphaned allocation while the ResourceManager is disconnected (SlotPoolImpl.java:611)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "disconnectResourceManager() only sets resourceManagerGateway to null and keeps pendingRequests (SlotPoolImpl.java:293-295). JobMaster calls it when the RM connection is lost (JobMaster.java:1061). If a slot whose allocation id matches no pending request, such as one released via releaseSingleSlot (line 502), then fulfills an already sent request, the else branch calls resourceManagerGateway.cancelSlotRequest at line 611 with no null check. cancelPendingSlotRequests does guard this at line 248. The parent commit cancelled through the non-null gateway captured in requestSlotFromResourceManager, so this is a regression."
+      },
+      {
+        "title": "requestSlot failure callback still uses the original slot request id after a remap (SlotPoolImpl.java:606)",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The callback at SlotPoolImpl.java:353-361 does look up by the original request id, but this commit did not change it, and both misattributions already existed. In the parent, a late failure of A1's RPC was also ignored once R1 was fulfilled, and a late failure of A2's RPC also failed R2, which was still pending. The new remap only means that A1 is the allocation cancelled in the second case. The trigger also needs the RPC response to be lost or time out after the slot was already offered, a negligible window that the review itself calls small."
+      }
+    ],
+    "usage": {
+      "input_tokens": 4,
+      "output_tokens": 1758,
+      "cache_read_input_tokens": 51265,
+      "cache_creation_input_tokens": 26784,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 4,
+          "outputTokens": 1758,
+          "cacheReadInputTokens": 51265,
+          "cacheCreationInputTokens": 26784,
+          "webSearchRequests": 0,
+          "costUSD": 0.259701,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 506,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 26784,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.259701,
+      "estimated_cost_usd": null,
+      "duration_s": 16.193
+    }
+  },
+  "timestamp": "2026-12-24T20:35:15.878031+00:00"
+}

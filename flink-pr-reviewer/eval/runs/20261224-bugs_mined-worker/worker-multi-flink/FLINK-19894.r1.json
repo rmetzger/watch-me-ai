@@ -1,0 +1,169 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-19894",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "c54293ba385ffc8b6f7a873932da6fa1dee99b8b",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR adds `TableEnvironment.from_pandas`. It serializes a DataFrame to Arrow batches on the client and replays them through a new checkpointed Arrow source for both planners.\n\nThe Java source is sound on checkpointing: the emit and offset updates share the checkpoint lock, and restore resumes at the right row. The problems are mostly in the Python entry point:\n\n- **Silent data problems:** label-based slicing can lose or duplicate rows for float-indexed DataFrames, and a schema with too few entries silently drops columns.\n- **Common inputs that fail:** DataFrames with datetime columns cannot be converted without a full type list, and empty DataFrames crash.\n- **Coverage gap:** the method is exposed on the legacy `BatchTableEnvironment` but cannot be planned there.\n\nThe tests always use a default index and an explicit schema for temporal and decimal columns, so they miss these cases. I reviewed by reading the code only and did not run anything.\n\n## [blocking] `flink-python/pyflink/table/table_environment.py:1183`\n\n`pdf[start:start + step]` is not always positional. With the pandas versions pinned in `setup.py` (`<=0.25.3`), integer slices on a `Float64Index` are resolved by **label**, with an inclusive end.\n\n- A frame indexed `[10.0, 11.0]` gives `pdf[0:2]`, which is empty, so all rows are silently lost.\n- A frame indexed `[0.0, 1.0, 2.0]` with `splits_num=3` gives overlapping slices, so rows are duplicated.\n\nA float index is easy to get, for example from `set_index` on a float column.\n\nPlease slice by position: `pdf.iloc[start:start + step]`. A test with a float index would cover this.\n\n## [blocking] `flink-python/pyflink/table/table_environment.py:1172`\n\nThe inferred schema often contains types that `_to_java_type` rejects a few lines later:\n\n- `datetime64[ns]` becomes `TimestampType(9)`, but only precision 3 is accepted.\n- `datetime.time` becomes `TimeType(6)`, but only precision 0 is accepted.\n- Decimals become `DecimalType(p, s)`, but only `(38, 18)` is accepted.\n\nSo `from_pandas(pdf)` and `from_pandas(pdf, ['a', 'b'])` raise a `TypeError` for any DataFrame with an ordinary pandas timestamp column, unless the user spells out every column type. `test_from_pandas_with_names` avoids this by dropping those columns.\n\nPlease map inferred types to the supported ones (`TIMESTAMP(3)`, `TIME(0)`, `DECIMAL(38, 18)`), or build the Java `DataType` without going through the legacy type info. If values are narrowed, sub-millisecond timestamps need an explicit decision, because Arrow's safe cast rejects lossy conversions.\n\n## [suggestion] `flink-python/pyflink/table/table_environment.py:1182`\n\nFor an empty DataFrame, such as a filter that matched nothing, `step` is 0. The next line then raises `ValueError: range() arg 3 must not be zero` instead of returning an empty table. The temp file created above is also left behind, because this runs before the `try`.\n\nUsing `step = max(1, -(-len(pdf) // splits_num))` avoids the error. `dump_to_stream` then writes nothing, so please check that `readArrowBatches` returns zero batches for an empty file, and add a test. Moving this setup inside the `try` would also fix the leftover file.\n\n## [suggestion] `flink-python/pyflink/table/table_environment.py:1163`\n\nThere is no check that the schema length matches the number of DataFrame columns. With columns `a, b, c`, calling `from_pandas(pdf, ['x', 'y'])` returns a two-column table and silently discards `c`. `zip` truncates here and in the `DataType` branch, and `pandas_to_arrow` only reads `len(schema)` series, so a shorter `RowType` behaves the same way. Extra names or types in a list are also ignored without an error.\n\nPlease raise a `ValueError` when the number of names, types or row fields differs from `len(pdf.columns)`.\n\n## [suggestion] `flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowTableSource.java:31`\n\nThis source only implements `StreamTableSource`, but `from_pandas` is defined on the base `TableEnvironment` and is therefore also available on the legacy-planner `BatchTableEnvironment`. There, `fromTableSource` accepts the source, and `BatchTableSourceScan.translateToPlan` later throws \"Only BatchTableSource and InputFormatTableSource are supported in BatchTableEnvironment\". `from_elements` works in the same environment, the docs mention no restriction, and the new tests skip this case.\n\nPlease either add batch support (a `BatchTableSource` or `InputFormatTableSource` variant), or fail early in `from_pandas` with a clear message and document the limitation.\n\n## [suggestion] `flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java:192`\n\nThe row loop never checks `running`, so after `cancel()` the source keeps emitting until the current batch is finished. With the default `splits_num=1`, that batch is the whole DataFrame. The interrupt from `SourceStreamTask.cancelTask()` only helps if `collect` is blocked at that moment. The same path is used by `finishTask()` for stop-with-savepoint, so rows can still be emitted after the savepoint and appear again on resume.\n\nPlease use `while (running && nextRowId < rowCount)`, and only `pop()` the index when `nextRowId` has reached `rowCount`, so an unfinished batch is not dropped from the state.\n\n## [nit] `flink-python/pyflink/table/types.py:2341`\n\n`dt` is not the parameter of this function. It resolves to a leftover module-level variable from the array typecode loops above, so an unsupported column (categorical, unsigned int, all-`None`) gives an error naming an unrelated value such as `None` instead of the actual Arrow type.\n\nPlease use `str(arrow_type)`. The text should also say \"convert **from** Arrow type\".\n\n## [nit] `flink-python/pyflink/table/table_environment.py:1181`\n\n`get_local_timezone()` returns a Java `ZoneId` string, and `TableConfig` documents custom GMT offsets as valid. `pytz.timezone('GMT-08:00')` raises `UnknownTimeZoneError`, so with such a session time zone `from_pandas` fails for every DataFrame, even one without timestamp columns.\n\nPlease resolve the time zone only when the schema has a `LocalZonedTimestampType` column, and ideally convert offset-style ids to `pytz.FixedOffset`.",
+  "review_usage": {
+    "input_tokens": 60,
+    "output_tokens": 64075,
+    "cache_read_input_tokens": 2449843,
+    "cache_creation_input_tokens": 413256,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 52,
+        "outputTokens": 52584,
+        "cacheReadInputTokens": 2189484,
+        "cacheCreationInputTokens": 302883,
+        "webSearchRequests": 0,
+        "costUSD": 1.9564244,
+        "thinkingTokens": 28285,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 302883
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 12016,
+        "cacheReadInputTokens": 260359,
+        "cacheCreationInputTokens": 110373,
+        "webSearchRequests": 0,
+        "costUSD": 1.1754078000000001,
+        "thinkingTokens": 3717,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 110373
+      }
+    },
+    "reported_cost_usd": 3.1318322,
+    "estimated_cost_usd": null,
+    "duration_s": 408.65463612484746
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`pdf[start:start + step]` is not always positional. With the pandas versions pinned in `setup.py` (`<=0.25.3`), integer slices on a `Float64Index` are resolved by **label**, with an inclusive end.",
+    "reasoning": "The first blocking finding names the same line and root cause as the ground truth: on a float index, the slice is label-based rather than positional. It describes rows being lost (empty slices) and duplicated (overlapping slices), and proposes `pdf.iloc[start:start + step]` as the fix.\n\nThere are eight findings in total. The other seven are concrete and plausible:\n- inferred types rejected by the Java type conversion\n- empty DataFrame crash\n- schema length mismatch silently dropping columns\n- missing batch support in the legacy planner\n- source loop ignoring cancel\n- wrong variable in an error message\n- GMT-offset time zone failure\n\nOnly the error-message nit is minor, and it is still a real defect, so none is counted as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 496,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3473,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 496,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3473,
+          "webSearchRequests": 0,
+          "costUSD": 0.0191341,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3473,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0191341,
+      "estimated_cost_usd": null,
+      "duration_s": 3.845
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "74aefbe95703",
+  "scoring_hash": "8b602a460b93",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Label-based slicing pdf[start:start+step] loses/duplicates rows for float-indexed DataFrames",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "table_environment.py:1183 slices with pdf[start:start + step] and never resets the index. setup.py:268 pins pandas to <=0.25.3, where integer slices on a Float64Index resolve by label with an inclusive end. Rows are therefore silently dropped or duplicated, with no guard. Switching to .iloc is a one-word fix. The pandas behaviour is from knowledge of the library; I did not run it."
+      },
+      {
+        "title": "Inferred schema yields timestamp/time/decimal types that _to_java_type rejects",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "from_arrow_type (types.py:2284ff) maps timestamp[ns] to TimestampType(9), time64[us] to TimeType(6) and decimals to their own precision/scale. from_pandas then calls _to_java_type(result_type), which raises TypeError unless the types are TIMESTAMP(3), TIME(0) and DECIMAL(38,18). Any datetime64 column therefore fails with no schema or a names-only schema. test_from_pandas_with_names drops these columns to avoid it."
+      },
+      {
+        "title": "Empty DataFrame crashes with range() step 0 and leaves the temp file behind",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "table_environment.py:1182 computes step = -(-0 // splits_num) = 0, so range(0, 0, 0) on the next line raises ValueError. There is no earlier emptiness check. The temp file is created with delete=False before the try/finally that unlinks it, so it leaks. An empty frame is a normal input and the fix is trivial."
+      },
+      {
+        "title": "No check that schema length matches the DataFrame column count; columns silently dropped",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The names and DataType branches in from_pandas (table_environment.py, around 1160-1168) use zip, which truncates to the shorter side. pandas_to_arrow in table/utils.py iterates only range(len(schema)), so extra series are ignored, including for a shorter RowType. No length validation exists, so a user mistake silently loses data."
+      },
+      {
+        "title": "from_pandas is exposed on legacy BatchTableEnvironment but the source is stream-only",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "AbstractArrowTableSource implements only StreamTableSource. TableEnvImpl.scala:357 fromTableSource does not call validateTableSource, so the failure comes at BatchTableSourceScan.scala:116. That is an explicit TableException naming the supported source types, with no wrong results. Legacy batch support is a missing feature rather than a defect to fix here."
+      },
+      {
+        "title": "Row loop ignores running, so the source keeps emitting after cancel/stop-with-savepoint",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In AbstractArrowSourceFunction.run, the inner while (nextRowId < rowCount) never checks running, and the default splits_num=1 puts the whole DataFrame in one batch. SourceStreamTask.finishTask() (line 158) only calls cancelTask(), which sets the flag and interrupts the thread. Rows can still be emitted after a synchronous savepoint and are replayed on resume, contradicting the documented exactly-once guarantee. The fix is small, provided pop() is also guarded."
+      },
+      {
+        "title": "from_arrow_type error message references undefined-parameter dt instead of arrow_type",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "types.py:2341 uses str(dt), but the parameter is arrow_type. dt resolves to the module-level variable left over from the loops at types.py:1377 and 1386, so the TypeError for an unsupported column reports an unrelated value. This is a reachable copy-paste bug with a one-token fix."
+      },
+      {
+        "title": "pytz.timezone fails for GMT-offset session time zones, even without timestamp columns",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "table_environment.py:1181 unconditionally passes the Java ZoneId string to pytz.timezone, which does not know offset ids such as GMT-08:00, although table_config.py:53-67 documents custom offsets. The existing Arrow UDF coders have the same limitation (coders.py:486 and 547). It is a loud failure in an uncommon configuration, better handled by a separate general fix."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 4786,
+      "cache_read_input_tokens": 260490,
+      "cache_creation_input_tokens": 79500,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 4786,
+          "cacheReadInputTokens": 260490,
+          "cacheCreationInputTokens": 79500,
+          "webSearchRequests": 0,
+          "costUSD": 0.78385,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1313,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 79500,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.78385,
+      "estimated_cost_usd": null,
+      "duration_s": 38.488
+    }
+  },
+  "timestamp": "2026-12-24T20:37:11.549021+00:00"
+}

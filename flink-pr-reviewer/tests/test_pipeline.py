@@ -1,11 +1,12 @@
 """End-to-end pipeline against a local git "upstream" and a fake backend."""
 
 import json
+from dataclasses import replace
 
 import pytest
 from conftest import git
 
-from flink_reviewer.backends import AgentResult, AgentTask
+from flink_reviewer.backends import AgentResult, AgentTask, BackendError, UsageLimitError
 from flink_reviewer.config import Config
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.render.markdown import render
@@ -185,3 +186,85 @@ def test_skill_is_inserted_into_the_skill_prompt(config: Config, upstream) -> No
     assert review.meta.skill == "skills/flink.md"
     assert review.meta.skill_hash == skill_hash(home / "skills" / "flink.md")
     assert review.meta.variant_hash != plain_hash
+
+
+class FakeAgents(FakeBackend):
+    """Specialists raise one concern each; the judge returns the review above."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[Exception] = []  # raised by the next judge calls
+
+    def run(self, task: AgentTask) -> AgentResult:
+        if "decisions" in task.schema["properties"]:
+            if self.failures:
+                self.tasks.append(task)
+                raise self.failures.pop(0)
+            result = super().run(task)
+            output = {**result.output, "decisions": []}
+        else:
+            result = super().run(task)
+            name = "runtime" if "FOCUS-RUNTIME" in task.system_prompt else "contracts"
+            concern = {"title": f"concern from {name}"}
+            output = {"coverage": [], "concerns": [concern], "dismissed": []}
+        return replace(result, output=output, model=task.model)
+
+
+def test_skill_directory_runs_specialists_and_judge(config: Config, upstream) -> None:
+    repo, base, head = upstream
+    prompts = config.paths.prompts_dir / "default"
+    (prompts / "skill.md").write_text("judge env\n{{SKILL}}")
+    (prompts / "specialist.md").write_text("specialist env\n{{SKILL}}")
+    skill = config.paths.prompts_dir.parent / "skills" / "multi"
+    (skill / "specialists").mkdir(parents=True)
+    (skill / "shared.md").write_text("SHARED")
+    (skill / "judge.md").write_text("JUDGE")
+    (skill / "specialists" / "contracts.md").write_text("FOCUS-CONTRACTS")
+    (skill / "specialists" / "runtime.md").write_text("FOCUS-RUNTIME")
+    review_config = config.review.model_copy(update={"skill": "skills/multi"})
+    models = config.models.model_copy(update={"review": "m-spec", "verify": "m-judge"})
+    config = config.model_copy(update={"review": review_config, "models": models})
+    mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
+    mirror.ensure()
+    snapshot = {
+        "repo": "apache/flink",
+        "pr": {
+            "number": 5,
+            "title": "[FLINK-1] change",
+            "body": "PR-TEXT",
+            "author": "alice",
+            "labels": [],
+            "base_ref": "master",
+            "base_sha": base,
+            "head_sha": head,
+        },
+        "commits": [{"sha": head, "message": "[FLINK-1] change"}],
+    }
+    backend = FakeAgents()
+    backend.failures = [UsageLimitError("limit")]
+
+    with pytest.raises(UsageLimitError):
+        review_pr(config, snapshot, mirror, backend)
+    assert len(backend.tasks) == 3
+
+    # The next attempt reuses the specialists' reports; one bad answer is retried.
+    backend.failures = [BackendError("no structured output")]
+    review, _ = review_pr(config, snapshot, mirror, backend)
+    assert len(backend.tasks) == 5
+    judge = backend.tasks[-1]
+    assert judge.model == "m-judge" and judge.system_prompt == "judge env\nJUDGE"
+    assert "concern from contracts" in judge.prompt and "concern from runtime" in judge.prompt
+    specialists = backend.tasks[:2]
+    assert {t.model for t in specialists} == {"m-spec"}
+    assert all(t.system_prompt.startswith("specialist env\nSHARED") for t in specialists)
+    # The PR's text is untrusted and must stay out of the system prompt.
+    assert all("PR-TEXT" in t.prompt and "PR-TEXT" not in t.system_prompt for t in backend.tasks)
+
+    assert [c.line for c in review.comments] == [2]
+    assert review.meta.model == "m-spec,m-judge"
+    assert review.meta.skill_hash == skill_hash(skill)
+    assert review.meta.cost_usd_estimate == pytest.approx(0.3)
+    assert review.meta.usage["total"] == {"input_tokens": 15, "output_tokens": 18}
+
+    review_pr(config, snapshot, mirror, backend, force=True)
+    assert len(backend.tasks) == 8  # a finished review leaves nothing to reuse

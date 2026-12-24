@@ -129,14 +129,14 @@ def review(
     skill: Annotated[
         Path | None,
         typer.Option(
-            help="Review skill (Markdown), e.g. eval/skills/custom-flink-review.md. "
+            help="Review skill: a Markdown file, or a directory for a multi-agent review. "
             "Sets review.skill.",
             exists=True,
-            dir_okay=False,
         ),
     ] = None,
     model: Annotated[
-        str | None, typer.Option(help="Model of the review pass. Sets models.review.")
+        str | None,
+        typer.Option(help="Model of the review pass, or of the specialists. Sets models.review."),
     ] = None,
     config: ConfigOption = None,
 ) -> None:

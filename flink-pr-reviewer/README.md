@@ -17,6 +17,10 @@ For local use, set `[web] submit_auth = "open"` in `config/local.toml`; by
 default the submit form is disabled. The website uses a GitHub sign-in
 (`submit_auth = "github"`); SETUP.md sections 6.2 and 6.3 show how to set it up.
 
+Reviews use the multi-agent skill by default (about $2.20 at list prices). For the cheaper
+single-agent one (about $0.40), set `[review] skill = "eval/skills/custom-flink-review.md"`
+in `config/local.toml`.
+
 One-off review with an eval skill, posted to the PR by hand (D22). `post`
 without `--yes` only prints what it would send:
 

@@ -21,12 +21,25 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from flink_reviewer.backends.base import AgentResult, AgentTask, BackendError, UsageLimitError
+from flink_reviewer.backends.base import (
+    AgentResult,
+    AgentTask,
+    BackendError,
+    BackendTimeoutError,
+    UsageLimitError,
+)
 
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 
-_ENV_KEEP = ("HOME", "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "SHELL", "XDG_CONFIG_HOME")
-_ENV_KEEP_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_")
+_ENV_KEEP = (
+    "HOME", "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "SHELL", "XDG_CONFIG_HOME",
+    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+)  # fmt: skip
+# No blanket CLAUDE_ prefix: a review started from inside a Claude Code session would
+# inherit that session's effort level and messaging token.
+_ENV_KEEP_PREFIXES = (
+    "ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_",
+)  # fmt: skip
 
 _LIMIT_STATUSES = (429, 529)
 # Limit messages the CLI prints itself, for runs without an api_error_status.
@@ -83,7 +96,7 @@ class ClaudeCodeBackend:
                 check=False,
             )
         except subprocess.TimeoutExpired as e:
-            raise BackendError(f"claude timed out after {task.timeout_s}s") from e
+            raise BackendTimeoutError(f"claude timed out after {task.timeout_s}s") from e
         duration = time.monotonic() - started
         return parse_result(completed.stdout, completed.stderr, completed.returncode, duration)
 

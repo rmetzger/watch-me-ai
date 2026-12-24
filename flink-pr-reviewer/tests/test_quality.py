@@ -9,12 +9,25 @@ from flink_reviewer.config import Config, project_root
 from flink_reviewer.eval.models import SampleRunResult, load_variant
 from flink_reviewer.review.pipeline import skill_hash
 from flink_reviewer.service.auth import OpenAuth
-from flink_reviewer.service.quality import CUSTOM_SKILL, CUSTOM_SKILL_NAME, load_quality
+from flink_reviewer.service.quality import (
+    CUSTOM_SKILL,
+    CUSTOM_SKILL_NAME,
+    EARLIER_SKILLS,
+    load_quality,
+)
 from flink_reviewer.service.quality_pages import review_note
 from flink_reviewer.service.queue import Queue
 from flink_reviewer.service.web import Request, ReviewStore, WebApp
 
 BUGS = ("FLINK-1", "FLINK-2", "FLINK-3")
+
+
+def write_skill(root: Path, judge: str) -> None:
+    skill = root / CUSTOM_SKILL
+    (skill / "specialists").mkdir(parents=True, exist_ok=True)
+    (skill / "shared.md").write_text("Shared rules")
+    (skill / "specialists" / "runtime.md").write_text("Look at threads")
+    (skill / "judge.md").write_text(judge)
 
 
 def write_result(root: Path, run: str, variant: str, bug: str, verdict: str, **changes) -> None:
@@ -53,7 +66,7 @@ def root(config: Config) -> Path:
     root = project_root()
     for name in ("sets", "truth", "variants", "skills"):
         (root / "eval" / name).mkdir(parents=True)
-    (root / CUSTOM_SKILL).write_text(f"Check checkpoints {EVIL}")
+    write_skill(root, f"Check checkpoints {EVIL}")
     (root / "eval/skills/other.md").write_text("Other skill")
     for name, skill, path in (
         ("custom", CUSTOM_SKILL_NAME, CUSTOM_SKILL),
@@ -61,6 +74,7 @@ def root(config: Config) -> Path:
     ):
         (root / f"eval/variants/{name}.toml").write_text(
             f'name = "{name}"\nskill = "{skill}"\nskill_path = "{path}"\nmodel = "model-1"\n'
+            + ('pipeline = "multi-agent"\njudge_model = "judge-1"\n' if name == "custom" else "")
         )
     samples = "".join(
         f'[[samples]]\nid = "{b}"\nsubsystem = "runtime"\nintroducing_sha = "a"\nparent_sha = "b"\n'
@@ -100,6 +114,7 @@ def test_quality_page_shows_scores_skill_and_every_bug(app: WebApp) -> None:
     assert "<strong>2 of 3</strong>bugs caught" in html
     assert "Which bugs count" not in html  # no label check and no holdout run
     assert "Check checkpoints &lt;script&gt;" in html
+    assert "=== specialists/runtime.md ===\n\nLook at threads" in html
     assert all(f"/quality/{bug}" in html for bug in BUGS)
     assert "currently use a different setup" in html  # the config has no skill set
     assert_safe(html)
@@ -131,7 +146,7 @@ def test_scores_of_the_current_skill_win(root: Path) -> None:
         )  # fmt: skip
     assert load_quality(root).headline.run == "run-1"
 
-    (root / CUSTOM_SKILL).write_text("Changed")
+    write_skill(root, "Changed")
     headline = load_quality(root).headline
     assert headline.run == "run-2" and not headline.current
 
@@ -174,7 +189,7 @@ def test_review_note_only_claims_the_tested_setup(root: Path) -> None:
     tested = {
         "skill": CUSTOM_SKILL,
         "skill_hash": skill_hash(root / CUSTOM_SKILL),
-        "model": "model-1,helper",
+        "model": "model-1,judge-1",
         "effort": "default",
     }
 
@@ -183,24 +198,33 @@ def test_review_note_only_claims_the_tested_setup(root: Path) -> None:
         return review_note(review.model_copy(update={"meta": meta}), load_quality(root).headline)
 
     assert "caught 2 of 3 known bugs" in note()
-    for changes in ({"model": "model-2"}, {"effort": "high"}, {"skill_hash": ""}):
+    for changes in (
+        {"model": "model-2,judge-1"},
+        {"model": "model-1"},  # another judge
+        {"effort": "high"},
+        {"skill_hash": ""},
+    ):
         assert "not with the exact version" in note(**changes)
     assert "don't cover" in note(skill="", skill_hash="")
+    assert "earlier version" in note(skill=EARLIER_SKILLS[0], skill_hash="other")
 
-    (root / CUSTOM_SKILL).write_text("Changed")
+    write_skill(root, "Changed")
     assert "not with the exact version" in note()
 
 
 def test_setup_match_needs_current_skill_model_and_effort(config: Config, root: Path) -> None:
-    def matches(skill: str = CUSTOM_SKILL, model: str = "model-1", effort: str = "") -> bool:
+    def matches(
+        skill: str = CUSTOM_SKILL, model: str = "model-1", judge: str = "judge-1", effort: str = ""
+    ) -> bool:
         review = config.review.model_copy(update={"skill": skill, "effort": effort})
-        models = config.models.model_copy(update={"review": model})
+        models = config.models.model_copy(update={"review": model, "verify": judge})
         changed = config.model_copy(update={"review": review, "models": models})
         return load_quality(root).headline.matches(changed)
 
     assert matches()
     assert not matches(skill="") and not matches(model="") and not matches(effort="high")
-    (root / CUSTOM_SKILL).write_text("Changed")
+    assert not matches(judge="")
+    write_skill(root, "Changed")
     assert not matches()
 
 
@@ -248,5 +272,5 @@ def test_committed_eval_results_load() -> None:
     assert len({s.skill for s in quality.comparison}) == 3
     # The numbers in eval/MULTI_AGENT.md.
     confirmed = quality.confirmed()
-    assert (confirmed.count("caught"), confirmed.size()) == (59, 69)
-    assert (quality.holdout.count("caught"), quality.holdout.size()) == (40, 53)
+    assert (confirmed.count("caught"), confirmed.size()) == (62, 69)
+    assert (quality.holdout.count("caught"), quality.holdout.size()) == (46, 53)

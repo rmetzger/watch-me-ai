@@ -1,0 +1,139 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-20145",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "2aacb62c292bb9e642e792ae99b6c2e6aac9e495",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR lets unaligned checkpoints persist partially received records that were spilled to disk. It replaces the previous `UnsupportedOperationException` with an iterator over the length, the spill file content and any leftover bytes.\n\nThe approach is sound: the ref-counted file and the byte count fixed at snapshot time protect the async read from concurrent `clear()` calls and appends. Two problems need fixing before merge:\n\n- **Multi-chunk reads fail.** `FileBasedBufferIterator` only works when the spilled data fits in one buffer and is returned by a single read. With the default sizes, larger spilled records break the channel state write.\n- **The iterator is never closed on success.** Each successful checkpoint that includes a spilled record leaks a file descriptor and the spill file. The fix belongs in `ChannelStateWriteRequest.write`, which is outside this diff.\n\nThe new test misses both: its file buffer is larger than the spilled data, and it never closes the iterator. A test with a file buffer smaller than the spilled part, which also checks that the spill file is deleted after close, would cover them.\n\n## [blocking] `flink-runtime/src/main/java/org/apache/flink/runtime/io/disk/FileBasedBufferIterator.java:80`\n\n`offset` is the cumulative position in the file, but the second argument of `InputStream.read(byte[], int, int)` is the position in the destination array. `next()` allocates a new array on every call.\n\nWith the defaults (5 MiB spilling threshold, 2 MiB file buffer), a checkpoint taken after more than 2 MiB of a spilled record has arrived calls `stream.read(buffer, 2 MiB, limit)` on a 2 MiB array in the second `next()`. This throws `IndexOutOfBoundsException` on the channel state writer thread, which fails the checkpoint and stops that thread. If a read returns fewer bytes than requested, the next chunk can instead land at `buffer[offset..]` while the `NetworkBuffer` exposes `[0, bytesRead)`, so wrong bytes are silently persisted.\n\n**Fix:** `FileInputStream` already tracks the file position, so read to the start of the array:\n\n```java\nreturn stream.read(buffer, 0, limit);\n```\n\n`offset` can stay for the error message. Please also add a test where `fileBufferSize` is smaller than the spilled part. The current one reads everything in a single call.\n\n## [blocking] `flink-runtime/src/main/java/org/apache/flink/runtime/io/network/api/serialization/SpanningWrapper.java:203`\n\nThis iterator opens a `FileInputStream` and retains `spillFile`, but nothing closes it when the checkpoint write succeeds. `ChannelStateWriteRequest.write(...)` drains the iterator and calls `iterator.close()` only in the discard action, which `cancel()` runs only from the `NEW` or `FAILED` state.\n\nSo every successful unaligned checkpoint taken while a spilled record is pending leaves the stream open. The reference count also never reaches 0: `SpanningWrapper.clear()` releases only its own reference, so the `.inputchannel` file (over 5 MiB) is never deleted. On long-running jobs with large records this accumulates temp files and file descriptors. The earlier iterators held only memory, so the missing `close()` did not matter before.\n\n**Fix:** close the iterator after it has been consumed in `ChannelStateWriteRequest.write`. If you close it in a `finally` there, `FileBasedBufferIterator.close()` must be idempotent (or the discard action must skip it), because a failed request is closed again through `cancel()` and would release the file twice.\n\n## [nit] `flink-runtime/src/main/java/org/apache/flink/runtime/io/network/api/serialization/SpanningWrapper.java:199`\n\n`force(false)` is an fsync, and it runs on the task thread (`StreamTaskNetworkInput.prepareSnapshot` → `getUnconsumedBuffer`), once for each channel with an incomplete spilled record. On a slow or busy temp disk, this blocks record processing and the synchronous part of the checkpoint while several MiB are flushed.\n\nIt does not look necessary for correctness. `writeCompletely` has already written the bytes through the `FileChannel`, so a `FileInputStream` on the same file in the same process sees them. The spill file also doesn't need to survive a crash.\n\n**Fix:** remove the `force` call, unless there is a reason for it that I'm missing.",
+  "review_usage": {
+    "input_tokens": 44,
+    "output_tokens": 33875,
+    "cache_read_input_tokens": 758379,
+    "cache_creation_input_tokens": 216874,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 38,
+        "outputTokens": 27835,
+        "cacheReadInputTokens": 682971,
+        "cacheCreationInputTokens": 174142,
+        "webSearchRequests": 0,
+        "costUSD": 1.0432911,
+        "thinkingTokens": 10494,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 174142
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 6040,
+        "cacheReadInputTokens": 75408,
+        "cacheCreationInputTokens": 42732,
+        "webSearchRequests": 0,
+        "costUSD": 0.4777616,
+        "thinkingTokens": 1367,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 42732
+      }
+    },
+    "reported_cost_usd": 1.5210527,
+    "estimated_cost_usd": null,
+    "duration_s": 114.44792162487283
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`offset` is the cumulative position in the file, but the second argument of `InputStream.read(byte[], int, int)` is the position in the destination array. `next()` allocates a new array on every call.",
+    "reasoning": "The first blocking finding, at FileBasedBufferIterator.java:80, states the exact root cause in the ground truth: the cumulative file offset is used as the destination array offset in stream.read, while a fresh array is allocated on each call. It also describes both consequences, IndexOutOfBoundsException and data written at the wrong position and therefore corrupted, and proposes the correct fix, stream.read(buffer, 0, limit).\n\nThere are three findings in total. The iterator-not-closed leak is a substantive, concrete resource-leak claim with a clear mechanism, so it is not counted as noise. The fsync (force) removal nit is a performance suggestion unrelated to a correctness defect, so it is counted as noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 476,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2700,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 476,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2700,
+          "webSearchRequests": 0,
+          "costUSD": 0.0158421,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2700,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0158421,
+      "estimated_cost_usd": null,
+      "duration_s": 3.163
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "03a1274abdf9",
+  "scoring_hash": "cd4ea27b77d9",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "FileBasedBufferIterator passes the cumulative file offset as the destination array offset, so multi-chunk reads fail",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "FileBasedBufferIterator.next() allocates a new byte[bufferSize] on each call and does `offset += bytesRead`. read() then calls `stream.read(buffer, offset, limit)`, where offset is an index into the array, not the file. With SpanningWrapper's defaults (5 MiB threshold, 2 MiB file buffer), any partially received spilled record with more than 2 MiB accumulated reaches a second next() with offset = 2 MiB on a 2 MiB array. That throws IndexOutOfBoundsException. ChannelStateWriteRequest.write drains the iterator on the writer thread, and ChannelStateWriteRequestExecutorImpl.run() ends on any exception, so the thread stops. No guard exists, and SpanningWrapperTest uses fileBufferSize = recordLen, so only one read happens."
+      },
+      {
+        "title": "Iterator is never closed after a successful write, leaking the file descriptor and the spill file",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "FileBasedBufferIterator's constructor opens a FileInputStream and calls file.retain(); only close() releases them. In ChannelStateWriteRequest.write(), iterator.close() appears only in the discard action. CheckpointInProgressRequest.cancel() runs that action only from NEW or FAILED, while a successful execute() sets COMPLETED. The write action drains the iterator without closing it, and hasNext()/next() do not close at the end of the data. SpanningWrapper.clear() releases only its own reference, so RefCountedFile.release() never reaches 0 and the spill file is not deleted. This commit introduces the first iterator on this path that holds a file, so the leak is new and occurs on every successful checkpoint with a pending spilled record."
+      },
+      {
+        "title": "spillingChannel.force(false) does an unnecessary fsync on the task thread",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "SpanningWrapper.createSpilledDataIterator() calls spillingChannel.force(false) whenever the channel is open. It is reached synchronously from StreamTaskNetworkInput (line 219) through deserializer.getUnconsumedBuffer(). FileUtils.writeCompletely (lines 95-99) has already written the bytes through the FileChannel, so a FileInputStream on the same file sees them without a sync, and the temp file needs no crash durability. The claim is correct, but the cost is limited to channels with a partially received record over 5 MiB at checkpoint time. It is a harmless, optional performance cleanup with no correctness impact and no measured slowdown."
+      }
+    ],
+    "usage": {
+      "input_tokens": 4,
+      "output_tokens": 1822,
+      "cache_read_input_tokens": 55630,
+      "cache_creation_input_tokens": 32292,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 4,
+          "outputTokens": 1822,
+          "cacheReadInputTokens": 55630,
+          "cacheCreationInputTokens": 32292,
+          "webSearchRequests": 0,
+          "costUSD": 0.305918,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 294,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 32292,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.305918,
+      "estimated_cost_usd": null,
+      "duration_s": 14.96
+    }
+  },
+  "timestamp": "2026-12-24T20:35:17.371798+00:00"
+}

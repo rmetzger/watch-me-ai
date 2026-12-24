@@ -1,0 +1,90 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-22982",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "febce3597bc927a839bcd7dae679c531401b6ad7",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR adds `PythonMapMergeRule`, which fuses chained Python `map()` calls (map, flatten, map) into one Python Calc. It also changes `wrap_inputs_as_row` so that a nested row result is passed straight to the outer function.\n\nThe optimization is useful, but the rule's `matches()` is too permissive. It runs on every stack of three Calcs in both the batch and stream `LOGICAL_REWRITE` sets.\n\n**Main concerns**\n- **Planning crashes:** queries that planned before can now fail, either with a `ClassCastException` on a non-call top projection or by reading struct fields of a non-row column.\n- **Mixed function kinds:** general and pandas functions are merged into one Arrow operator, which undoes `SPLIT_PANDAS_IN_PROJECT`.\n- **Python runtime semantics:** a single ROW column is no longer wrapped, and merged chains skip the conversion to the inner function's declared result type.\n\nThe new tests only cover the happy path. Useful additions are a general/pandas mix, `map().map().select(<one column>)`, a scalar Python UDF followed by `map`, and a table with a single ROW column.\n\nThis review is based on reading the code; no tests were run.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:66`\n\n`isNonPythonCall` returns `false` for anything that is not a `RexCall`, because `FunctionFinder.visitNode` returns `false`. A top projection that is a `RexInputRef`, `RexFieldAccess` or literal therefore passes this guard, and the `(RexCall)` cast on the next line throws `ClassCastException`.\n\nThis is easy to reach. `t.map(f).map(g)` followed by selecting one column, or a `g` that returns a one-field ROW, gives a top Calc `[f0.a]` over `[g(..)]` over another Calc. `SELECT a FROM T WHERE pyFunc(b + 1) > 0` also splits into three Calcs with a single `RexInputRef` on top. Both planned fine before this rule.\n\nPlease use the positive check `!PythonUtil.isPythonCall(topProjects.get(0), null)` here, and the same for the bottom projection on line 76.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:89`\n\nThis assumes that the first input column of the middle Calc is a ROW, but nothing checked so far guarantees it.\n\nFor `t.select((py_int_udf(t.a) + 1).alias('x')).map(f)`, `SPLIT_PROJECT` produces `[f(f0)]` over `[f0 + 1]` over `[py_int_udf(a)]`. The top and bottom checks pass, and `getFieldList()` is then called on an INT type. That fails Calcite's `isStruct()` assertion, or gives an NPE on `.size()` when assertions are disabled, so a valid query no longer plans.\n\nPlease return `false` when the field type is not a struct (`!type.isStruct()`) before reading its fields.\n\n## [blocking] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:95`\n\nThe rule never checks that the top and bottom functions have the same `PythonFunctionKind`. For `t.map(general_udf).map(pandas_udf)`, or the reverse order, it builds `pandas(general(...))` in a single Calc. `SPLIT_PANDAS_IN_PROJECT` has already run at this point and does not run again.\n\n`CommonExecPythonCalc` selects the Arrow operator as soon as any expression contains a PANDAS call. The general function is then called with pandas Series/DataFrames instead of one row at a time, which fails or gives wrong results. Without the merge, the two functions run in separate operators.\n\nPlease only match when both calls have the same kind, e.g. both `isPythonCall(.., GENERAL)` or both `isPythonCall(.., PANDAS)`, and add a test for the mixed case.\n\n## [suggestion] `flink-python/pyflink/fn_execution/operation_utils.py:51`\n\nThis branch applies to every `takes_row_as_input` call, not only to calls merged by the new rule. Take a table with exactly one column `r ROW<x, y>` and an unchained `t.map(f)`, `t.flat_map(f)` or row-based aggregate. `f` used to receive `Row(r)`; it now receives `r` itself.\n\nSo `row[0]` silently returns `x` instead of `r`, which is also inconsistent with tables that have two or more columns.\n\nThe unwrapping should only happen for calls that `PythonMapMergeRule` merged. Checking whether the input is a nested `udf` is not quite enough: `t.select(py_row_udf(t.a).alias('r')).map(g)` also yields a nested call, and there the row is a genuine single column. An explicit marker set by the rule would be unambiguous.\n\n## [suggestion] `flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:158`\n\nNesting the calls directly means the outer function gets the inner function's raw Python object. Before, the result was converted to the declared result type and then flattened. This changes results in some cases:\n\n- **Pandas dtypes and labels:** in the new `test_map_with_pandas_udf`, `func` returns `x.a` (TINYINT, so `int8`) but declares BIGINT. After merging, `func2` computes `x * 2` on `int8`, so `a = 100` silently overflows, whereas the Arrow round trip used to give `int64`. The DataFrame also keeps the labels `a` and `0` rather than the declared `c` and `d`, so `x.c` fails in the second map.\n- **General functions returning `None`:** the null ROW used to be flattened into N null columns, so `g` got `Row(None, None)`. Now `wrap_inputs_as_row(None)` gives `Row(None)`, and `row[1]` raises `IndexError`.\n\nPlease normalize the inner result to its declared type before passing it on: column names and dtypes for DataFrames, and a row of N nulls for `None`.",
+  "review_usage": {
+    "input_tokens": 42,
+    "output_tokens": 48720,
+    "cache_read_input_tokens": 840861,
+    "cache_creation_input_tokens": 276202,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 36,
+        "outputTokens": 38201,
+        "cacheReadInputTokens": 741885,
+        "cacheCreationInputTokens": 203460,
+        "webSearchRequests": 0,
+        "costUSD": 1.2701105,
+        "thinkingTokens": 20609,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 203460
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 10519,
+        "cacheReadInputTokens": 98976,
+        "cacheCreationInputTokens": 72742,
+        "webSearchRequests": 0,
+        "costUSD": 0.8121352000000001,
+        "thinkingTokens": 4441,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 72742
+      }
+    },
+    "reported_cost_usd": 2.0822457,
+    "estimated_cost_usd": null,
+    "duration_s": 176.84106791694649
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.8,
+    "matched_excerpt": "A top projection that is a `RexInputRef`, `RexFieldAccess` or literal therefore passes this guard, and the `(RexCall)` cast on the next line throws `ClassCastException`.",
+    "reasoning": "The review precisely identifies the first half of the ground-truth bug: !isNonPythonCall lets a RexInputRef through, so the (RexCall) cast throws ClassCastException, and it proposes the positive isPythonCall check for both top and bottom projections.\n\nIt does not identify the second half. The rule checks only the middle Calc for a filter condition, so conditions on the top and bottom Calcs are ignored, and onMatch discards a top filter by building the program with a null condition. That can give wrong results or an invalid plan. The review never mentions filter conditions; its WHERE example concerns only the cast crash.\n\nThe crash mechanism is fully caught, and it is the primary failure described. Because the dropped-filter defect, a distinct silent wrong-result problem, is missed, a strict grading could call this either caught or partial. The description treats both as part of one bug about the matches() guards, and only one of the two is covered, so the verdict is partial.\n\nThe review raises 5 findings: the cast crash, the non-struct field type, mixed function kinds, the unwrapping of a single ROW column, and the skipped result-type conversion. All are concrete, with plausible reproduction scenarios, so none is counted as noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 637,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3373,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 637,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3373,
+          "webSearchRequests": 0,
+          "costUSD": 0.020144099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3373,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.020144099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 4.876
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ca8a87ccb12b",
+  "scoring_hash": "fa83fe1b21b1",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T20:31:55.599969+00:00"
+}

@@ -31,8 +31,11 @@ from flink_reviewer.review.schema import Review
 
 log = logging.getLogger(__name__)
 
-CUSTOM_SKILL = "eval/skills/custom-flink-review.md"
-CUSTOM_SKILL_NAME = "custom-flink-review"  # as in the variants and eval results
+# The skill new reviews use by default: a file, or a directory for a multi-agent review.
+CUSTOM_SKILL = "eval/skills/custom-flink-review-multi"
+CUSTOM_SKILL_NAME = "custom-flink-review-multi"  # as in the variants and eval results
+# Our skills that older stored reviews were made with.
+EARLIER_SKILLS = ("eval/skills/custom-flink-review.md",)
 
 
 class LabelCheck(BaseModel):
@@ -64,6 +67,7 @@ class Score:
     # Only known while the variant and skill files are still what the run used:
     skill_hash: str = ""
     effort: str = ""
+    final_model: str = ""  # the judge of a multi-agent review
 
     @property
     def current(self) -> bool:
@@ -107,6 +111,7 @@ class Score:
             self.current
             and meta.skill_hash == self.skill_hash
             and self.same_model(meta.model, meta.effort)
+            and (not self.final_model or self.final_model in meta.model.split(","))
         )
 
     def matches(self, config: Config) -> bool:
@@ -115,6 +120,7 @@ class Score:
             self.current
             and config.review.skill == CUSTOM_SKILL
             and self.same_model(config.models.review, config.review.effort)
+            and (not self.final_model or self.final_model == config.models.verify)
         )
 
     def same_model(self, model: str, effort: str) -> bool:
@@ -163,7 +169,7 @@ class QualityStore:
 
 def load_quality(root: Path) -> Quality:
     skill = root / CUSTOM_SKILL
-    if not skill.is_file():
+    if not skill.exists():
         return Quality()
     by_run: dict[str, list[Score]] = {}
     for run_dir in sorted((root / "eval" / "runs").glob("*/")):
@@ -201,12 +207,24 @@ def load_quality(root: Path) -> Quality:
     )
     comparison = sorted(comparison, key=lambda s: (-s.count("caught"), s.noise))
     return Quality(
-        skill_text=skill.read_text(encoding="utf-8"),
+        skill_text=_skill_text(skill),
         headline=headline,
         holdout=holdout,
         comparison=tuple(comparison),
         truth=truth,
         labels=_load_labels(root, headline.eval_set) if headline else {},
+    )
+
+
+def _skill_text(skill: Path) -> str:
+    """The skill file, or every file of a skill directory under its name."""
+    if not skill.is_dir():
+        return skill.read_text(encoding="utf-8")
+    # In reading order: what all specialists get, each specialist, then the judge.
+    files = [skill / "shared.md", *sorted(skill.glob("specialists/*.md")), skill / "judge.md"]
+    return "\n\n".join(
+        f"=== {file.relative_to(skill)} ===\n\n{file.read_text(encoding='utf-8').strip()}"
+        for file in files
     )
 
 
@@ -273,4 +291,9 @@ def _with_current_setup(score: Score, root: Path) -> Score:
         used = skill_hash(variant.resolved_skill_path(root))
     except (OSError, ValueError):  # the variant is gone; its results still count
         return score
-    return replace(score, skill_hash=used, effort=_effort(variant.effort))
+    return replace(
+        score,
+        skill_hash=used,
+        effort=_effort(variant.effort),
+        final_model=variant.judge_model or "",
+    )
