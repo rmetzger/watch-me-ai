@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-40016",
+  "subsystem": "checkpoint",
+  "split": "holdout",
+  "introducing_sha": "d1914c63c95715086884fee20cfe08fe8388547b",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found three verified issues, but none can trigger at `HEAD`. `stateConsumedFuture` completes only when the task polls `EndOfInputChannelStateEvent`, which is the last buffer enqueued (`RecoveredInputChannel.java:198`). `toInputChannel()` requires that future to be done, so `remainingBuffers` is always empty today. The issues below take effect once a follow-up lets conversion happen with buffers still queued, which is the purpose of this commit. I reviewed by reading code only and ran no tests.\n\n### MAJOR: Migrated buffers on a local channel can be written to a checkpoint twice\n**Location:** `LocalInputChannel.java:118-141` (the migration), with `checkpointStarted` at line 148 and `getBufferAndAvailability` at line 414\n\n**Failure mechanism:**\n1. Local channel A holds migrated buffers `[b1, b2]` in `toBeConsumedBuffers`.\n2. An unaligned checkpoint starts because of a barrier on another channel, before A has seen its own barrier.\n3. `checkpointStarted()` persists both `b1` and `b2`. `startPersisting()` then sets the status to `BARRIER_PENDING`.\n4. The task consumes `b1` and `b2` before A's barrier arrives. `getNextRecoveredBuffer()` calls `getBufferAndAvailability()`, which calls `channelStatePersister.maybePersist(buffer)`.\n5. The status is still `BARRIER_PENDING`, so both buffers are written to the same checkpoint again.\n\nRestoring from that checkpoint replays the buffers twice. This produces duplicate records, or a corrupted stream if a buffer holds part of a record that spans buffers.\n\n`RemoteInputChannel` is not affected, because it calls `maybePersist` only when a buffer arrives in `onBuffer`. The persist logic itself predates this commit, but this commit is what puts recovered buffers into that queue.\n\n**Suggested fix:** Don't call `maybePersist` for a buffer that `checkpointStarted()` already captured. For example, skip it for anything polled from `toBeConsumedBuffers`. Partial buffers from a `FullyFilledBuffer` need care: the first is returned directly and still needs persisting, while the rest should be persisted only if they were not in the snapshot. Add a test that migrates buffers, starts a checkpoint, consumes them before the barrier, and asserts each is persisted once.\n\n### MINOR: Migrated buffers leak if `RemoteInputChannel.setup()` fails\n**Location:** `RecoveredInputChannel.java:118-123` and `RemoteRecoveredInputChannel.toInputChannelInternal`\n\n**Failure mechanism:**\n1. `toInputChannel()` clears `receivedBuffers` and passes the buffers to a new `RemoteInputChannel`.\n2. `remoteInputChannel.setup()` then requests exclusive segments from the global pool, which can throw an `IOException` when network memory is short.\n3. `convertRecoveredInputChannels()` catches the exception and leaves the old channel registered, but that channel's queue is now empty.\n4. The new channel owns the buffers but was never registered, so `SingleInputGate.close()` never releases it. Its pooled network segments are not returned.\n\nShortage is also more likely here, because the migrated buffers may still hold the old channel's exclusive segments while the new channel requests its own set.\n\n**Suggested fix:** Wrap `setup()` in a try/catch that calls `remoteInputChannel.releaseAllResources()` before rethrowing.\n\n### MINOR: Hardcoding `subpartitionId = 0` for migrated remote buffers is incorrect\n**Location:** `RemoteInputChannel.java:169-174`\n\n**Failure mechanism:** Both justifications in the code comment fail:\n- **Single-subpartition channels:** The consumed index is whatever is in `consumedSubpartitionIndexSet`, which can be 3, for example. `peekNextBufferSubpartitionIdInternal()` would still report 0.\n- **Multi-subpartition channels:** `getInflightBuffersUnsafe()` skips the embedded `RECOVERY_METADATA` event, because it is not a data buffer. It then builds a new `RecoveryMetadata` from `SequenceBuffer.subpartitionId`.\n\nAs an example of the second case, suppose the queue is `[data from subpartition 3, RecoveryMetadata(3)]` and a new checkpoint is taken. The checkpoint records `RecoveryMetadata(0)`. After restore, `SingleInputGate` stores 0 in `lastBufferStatusMapInTieredStore`. With tiered storage, it can then try to continue a partial record from the wrong subpartition.\n\n**Suggested fix:** For a single-subpartition channel, use the actual index from `consumedSubpartitionIndexSet`. For multi-subpartition channels, take the ID from the `RecoveryMetadata` event that follows the data, or keep the original metadata event when snapshotting. Correct the comment as well.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 8938,
+    "cache_read_input_tokens": 187737,
+    "cache_creation_input_tokens": 84207,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8938,
+        "cacheReadInputTokens": 187737,
+        "cacheCreationInputTokens": 84207,
+        "webSearchRequests": 0,
+        "costUSD": 0.8899954000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 4859,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 84207,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.8899954000000001,
+    "estimated_cost_usd": null,
+    "duration_s": 76.058
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "`checkpointStarted()` persists both `b1` and `b2`. `startPersisting()` then sets the status to `BARRIER_PENDING`. ... The status is still `BARRIER_PENDING`, so both buffers are written to the same checkpoint again.",
+    "reasoning": "The MAJOR finding describes the ground-truth mechanism. In LocalInputChannel, checkpointStarted() persists the recovered buffers in toBeConsumedBuffers and moves the persister to BARRIER_PENDING. Consuming those buffers through getBufferAndAvailability() before the barrier arrives then calls maybePersist() again. The review also states that restore would replay duplicates or corrupt the stream. It says the bug is latent at HEAD until a follow-up allows conversion with buffers still queued, but the root cause is clearly identified.\n\nThe two MINOR findings (a leak if setup() fails, and a hardcoded subpartitionId of 0) are separate from the target bug. Each gives a concrete mechanism, so neither is counted as noise, although they were not verified here and the review says they are also latent.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 853,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 4998,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 853,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 4998,
+          "webSearchRequests": 0,
+          "costUSD": 0.0306845,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 316,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4998,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0306845,
+      "estimated_cost_usd": null,
+      "duration_s": 6.148
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:04:23.830451+00:00"
+}

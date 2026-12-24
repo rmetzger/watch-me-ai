@@ -1,0 +1,68 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-40016",
+  "subsystem": "checkpoint",
+  "split": "holdout",
+  "introducing_sha": "d1914c63c95715086884fee20cfe08fe8388547b",
+  "variant_name": "claude-review-gemini-helium-high",
+  "variant_hash": "af27b480f835",
+  "skill": "claude-code-review",
+  "model": "gemini-helium-high",
+  "repeat": 1,
+  "review_text": "Waiting for the deep code review subagent to finish inspecting the modified classes and their invariants before validating any findings.\nWaiting for the validation subagents to verify each candidate issue against the repository before finalizing the review.\nWaiting for the remaining two validation subagents to report back on Issues 1, 3, 4, and 5.\nWaiting for the final validation subagent to finish checking Issue 1 (lost wakeup in `SingleInputGate.convertRecoveredInputChannels()`).\n## Code Review Summary\n\nCommit: `d1914c63c95715086884fee20cfe08fe8388547b` (`[FLINK-39018][network] Buffer migration from RecoveredInputChannel to physical channels`)\nParent: `4f192b3323891adb3b9b8dda7de62d14b901c570`\n\nNo `CLAUDE.md` files were found in the repository. No unupdated callers of `LocalInputChannel`, `RemoteInputChannel`, or `toInputChannelInternal` remain.\n\n### Validated High-Signal Issues\n\n1. **Buffer leak on exception during channel conversion** — `RecoveredInputChannel.java`, `RemoteRecoveredInputChannel.java`, `SingleInputGate.java`\n   - **Locations:**\n     - [RecoveredInputChannel.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d1914c63c957/flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/RecoveredInputChannel.java#L117-L123)\n     - [RemoteRecoveredInputChannel.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d1914c63c957/flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/RemoteRecoveredInputChannel.java#L71-L90)\n     - [SingleInputGate.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d1914c63c957/flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java#L400-L425)\n   - **Description:** `RecoveredInputChannel.toInputChannel()` copies `receivedBuffers` into `remainingBuffers` and immediately calls `receivedBuffers.clear()` before invoking `toInputChannelInternal(remainingBuffers)`. In `RemoteRecoveredInputChannel.toInputChannelInternal()`, `remainingBuffers` is transferred into `new RemoteInputChannel(...)` and then `remoteInputChannel.setup()` is called, which calls `bufferManager.requestExclusiveBuffers(initialCredit)` → `NetworkBufferPool.requestUnpooledMemorySegments(...)` and can throw `IOException` (insufficient buffers / timeout) or `IllegalStateException` (pool destroyed). Neither `RemoteRecoveredInputChannel.toInputChannelInternal()`, `RecoveredInputChannel.toInputChannel()`, nor `SingleInputGate.convertRecoveredInputChannels()` catches the failure to call `remoteInputChannel.releaseAllResources()` or recycle `remainingBuffers`. When `SingleInputGate.convertRecoveredInputChannels()` catches `Throwable`, it only calls `inputChannel.setError(t)` on the old `RecoveredInputChannel` (whose `receivedBuffers` is already empty) and returns without registering `realInputChannel`, so `SingleInputGate.close()` never releases it. Since `RecoveredInputChannel.requestBufferBlocking()` allocates exclusive/floating `NetworkBuffer`s (heap fallback is only used when `bufferManager.requestBuffer()` returns `null`), those pooled/exclusive buffers are permanently leaked.\n   - **Introduced by this commit:** In the parent commit, `receivedBuffers` stayed in `RecoveredInputChannel` and was released when `SingleInputGate.close()` called `releaseAllResources()`.\n\n2. **Lost wakeup / suppressed availability notification when enqueueing migrated channels** — `SingleInputGate.java`\n   - **Location:** [SingleInputGate.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d1914c63c957/flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java#L417-L420)\n   - **Description:**\n     ```java\n     if (buffersInUseCount > 0) {\n         inputChannelsWithData.add(realInputChannel);\n         enqueuedInputChannelsWithData.set(realInputChannel.getChannelIndex());\n     }\n     ```\n     This directly mutates `inputChannelsWithData` and `enqueuedInputChannelsWithData` without using `GateNotificationHelper` / `queueChannelUnsafe()`, so neither `inputChannelsWithData.notifyAll()` nor `availabilityHelper.getUnavailableToResetAvailable().complete(null)` is called when `inputChannelsWithData` transitions from empty to non-empty. Worse, setting the bit in `enqueuedInputChannelsWithData` suppresses subsequent non-priority notifications: `LocalInputChannel.requestSubpartitions()` → `notifyDataAvailable()` → `queueChannel()` sees `alreadyEnqueued == true` and returns early without notifying, and `RemoteInputChannel.onBuffer()` does not call `notifyChannelNonEmpty()` while `receivedBuffers` is non-empty (`wasEmpty == false`). If `inputChannelsWithData` was empty and `availabilityHelper` was unavailable when `convertRecoveredInputChannels()` ran (e.g., after `EndOfInputChannelStateEvent` was polled and returned `Optional.empty()`), `inputGate.getAvailableFuture()` stays incomplete until a priority event, another channel, or close wakes it.\n   - **Reachability note:** On this commit in isolation, `buffersInUseCount > 0` after `stateConsumedFuture.isDone()` is not yet triggered in production paths because `EndOfInputChannelStateEvent` is currently always the last buffer enqueued before recovery completes; the bug will trigger as soon as the migration path added here is exercised with remaining buffers.\n   - **Fix:** Use `GateNotificationHelper` around `synchronized (inputChannelsWithData)` and enqueue via `queueChannelUnsafe(realInputChannel, false)`, calling `notification.notifyDataAvailable()` when `inputChannelsWithData.size() == 1`.\n\n### Filtered Out During Validation\n\nThe following candidates were investigated and excluded as low-impact, pre-existing, or unreachable in this codebase:\n- `RemoteInputChannel` hardcoding `subpartitionId = 0` for migrated buffers (single-subpartition channels short-circuit in `InputChannel.peekNextBufferSubpartitionId()`; `InputChannel.peekNextBufferSubpartitionId()` is only called by tiered storage; `RecoveryMetadata(0)` emitted by `getInflightBuffersUnsafe()` on multi-subpartition channels is only read inside tiered storage when `isPartialRecord()` is `true`, which is `false` for `RECOVERY_METADATA`).\n- `SingleInputGate.readRecoveredOrNormalBuffer()` bypassing `realInputChannel.getNextBuffer()` when `enabledTieredStorage()` is `true` (pre-existing and unreachable for unaligned checkpoint recovery in streaming mode).\n- `LocalInputChannel.peekNextBufferSubpartitionIdInternal()` ignoring `toBeConsumedBuffers` (pre-existing and only called by tiered storage).\n- Window between clearing `receivedBuffers` in `RecoveredInputChannel.toInputChannel()` and calling `inputChannel.releaseAllResources()` (unreachable after `stateConsumedFuture.isDone()` in current single-threaded recovery).\n",
+  "review_usage": {
+    "input_tokens": 104203,
+    "output_tokens": 29095,
+    "cache_read_input_tokens": 1068184,
+    "cache_creation_input_tokens": 0,
+    "model_usage": {
+      "gemini-helium-high": {
+        "inputTokens": 104203,
+        "outputTokens": 29095,
+        "thinkingTokens": 13535,
+        "cacheReadInputTokens": 1068184
+      }
+    },
+    "reported_cost_usd": null,
+    "estimated_cost_usd": null,
+    "duration_s": 595.445365
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.97,
+    "matched_excerpt": "",
+    "reasoning": "The ground-truth bug is that LocalInputChannel persists recovered buffers twice during an unaligned checkpoint. checkpointStarted() persists them, then getBufferAndAvailability() calls maybePersist() on them again, which corrupts channel state.\n\nThe review reports only two issues: a buffer leak when channel conversion throws, and a lost availability notification in SingleInputGate. Neither concerns checkpoint persistence, maybePersist, startPersisting or duplicated channel state. The filtered-out list mentions LocalInputChannel only for peekNextBufferSubpartitionIdInternal ignoring toBeConsumedBuffers, which is unrelated to the failure mechanism.\n\nFor the noise count, the lost-wakeup finding is counted as speculative because the review itself says it is not triggered in production paths on this commit. The leak finding is a plausible defect on an error path.",
+    "total_findings": 2,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 653,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 6203,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 653,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 6203,
+          "webSearchRequests": 0,
+          "costUSD": 0.0335045,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 179,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 6203,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0335045,
+      "estimated_cost_usd": null,
+      "duration_s": 4.639
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:03:17.932944+00:00"
+}

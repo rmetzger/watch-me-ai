@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-41863",
+  "subsystem": "state-processor-api",
+  "split": "holdout",
+  "introducing_sha": "6d87fcc958a1def740991523f44c715e8e69cc0d",
+  "variant_name": "mattpocock-opus-5-6",
+  "variant_hash": "effdc3d77587",
+  "skill": "mattpocock-code-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I reviewed `b25e303d535..6d87fcc958a` (one commit, 5 files) by reading the code only; I did not build it or run any tests. I ran both axes myself instead of in separate sub-agents.\n\n## Standards\n\nSources: `AGENTS.md`, `.github/CONTRIBUTING.md`, plus the smell baseline.\n\n**Documented-standard breaches**\n\n1. **The partitioning change has no test** (`StateBootstrapTransformation.java:183-195`).\n   - `AGENTS.md`, Testing Standards: \"Add tests for new behavior, covering success, failure, and edge cases.\"\n   - The new `SavepointEnvironmentTest` only checks that the environment returns the task's managers. Nothing asserts that the bootstrap runner is no longer keyed, or that it claims no managed memory.\n   - The existing RocksDB writer tests would exercise this path, but they don't check either property.\n\n**Judgement calls**\n\n2. **Possible Duplicated Code** (`StateBootstrapTransformation.java:188-194`). The hunk rebuilds the `PartitionTransformation` + `KeyGroupStreamPartitioner` setup from the `KeyedStream` constructor, but leaves out its key-type validation (see Spec 3). A small named helper would make the difference explicit.\n3. **Late type check** (`SavepointEnvironment.java:151-156`). The builder accepts any `RuntimeContext`, then the constructor rejects everything except `StreamingRuntimeContext`. Narrowing the type through the callers may not be practical, but the requirement should at least be in the `Builder` Javadoc. The sentence \"This should never happen during normal execution\" adds nothing to the error.\n\nThe new `StreamingRuntimeContext` getters need no stability annotations, because the class is `@Internal`.\n\n## Spec\n\n**No spec was available.** The commit references FLINK-40751, but I couldn't query the tracker and the commit message has no body. I therefore checked the diff against its subject line and code comments. The core goal is met: the IO manager, memory manager, shared resources and TaskManager info all now come from the enclosing task.\n\n**Looks implemented, but with a problem**\n\n1. **RocksDB reads can fail when they share a slot with another managed-memory operator** (`SavepointEnvironment.java:158`).\n   - **Cause:** `StreamOperatorContextBuilder` still requests a managed-memory fraction of `1.0`. That used to apply to a private 64 MB manager, but now means the whole slot. The source never declares this use, so the planner gives the same memory to other operators.\n   - **Example:** a batch SQL `GROUP BY` over a RocksDB state table, with a local hash aggregate chained to the source. The aggregate allocates pages in `open()`, before the source opens its input format. RocksDB's 100% reservation should then fail with \"Not enough memory left to reserve from the slot's managed memory\".\n   - **Coverage:** I found no test that aggregates over a RocksDB state table.\n   - **Fix:** declare state-backend managed memory on the reader source and pass the resulting fraction, instead of hard-coding `1.0`. The writer also hard-codes `1.0` (`StateBootstrapTransformation.java:246`), so it has the same risk if its slot is shared.\n\n**Behaviour changes the subject doesn't mention**\n\n2. **Keyed bootstrap input is no longer sorted in BATCH mode** (`StateBootstrapTransformation.java:186-195`).\n   - **Cause:** `OneInputTransformationTranslator` only adds the `SORTED` requirement when a state key selector is set, and this change removes it. The docs say `SavepointWriter` must run in BATCH, so this is the main path.\n   - **Order:** the sort grouped records by key, then by timestamp. Bootstrap functions that rely on this, such as \"last value wins\" on timestamped input, can now write different state without any error.\n   - **Performance:** RocksDB also loses key-grouped writes, which may slow large bootstraps.\n   - **Fix:** if this is intended, state it in the commit message and release notes. Otherwise, keep the sort and split the memory between it and the nested backend.\n\n3. **Unsupported key types are no longer rejected** (`StateBootstrapTransformation.java:188-194`).\n   - **Cause:** `stream.keyBy(...)` ran `KeyedStream.validateKeyType`, which throws `InvalidProgramException` for arrays, enums and POJOs without `hashCode()`. `OneInputStateTransformation.keyBy` has no such check.\n   - **Effect:** these keys now get through. Their hash codes are not stable across JVMs, so records can land in the wrong key groups and produce a bad savepoint.\n   - **Fix:** run the same validation before building the partition.\n\n## Summary\n\n- **Standards:** 3 findings (1 breach, 2 judgement calls). The worst is the untested partitioning change.\n- **Spec:** 3 findings, with no issue text to check against. The worst is the full-slot memory reservation, which can make RocksDB state reads fail.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 13742,
+    "cache_read_input_tokens": 534585,
+    "cache_creation_input_tokens": 119310,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 13742,
+        "cacheReadInputTokens": 534585,
+        "cacheCreationInputTokens": 119310,
+        "webSearchRequests": 0,
+        "costUSD": 1.336293,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5499,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 119310,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.336293,
+    "estimated_cost_usd": null,
+    "duration_s": 112.008
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.96,
+    "matched_excerpt": "`StreamOperatorContextBuilder` still requests a managed-memory fraction of `1.0`. That used to apply to a private 64 MB manager, but now means the whole slot. The source never declares this use, so the planner gives the same memory to other operators.",
+    "reasoning": "Spec finding 1 names the same root cause as the ground truth. The hard-coded 1.0 fraction now applies to the task's slot MemoryManager, and the source never declares managed memory, so other operators are given the same memory and the RocksDB reservation fails with \"Not enough memory left to reserve\". It also notes that the writer hard-codes 1.0 (StateBootstrapTransformation) and carries the same risk in a shared slot. It does not mention that a writer failure stays inside the nested task and can hang the job or produce a savepoint missing state. That is a consequence detail, not the root cause. Of the six findings, the two smell-based judgement calls (possible duplicated code, late type check and Javadoc) are stylistic. The missing-test, lost-sort and lost-key-validation findings are substantive enough not to count as noise.",
+    "total_findings": 6,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 742,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 4967,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 742,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 4967,
+          "webSearchRequests": 0,
+          "costUSD": 0.0294505,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 207,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4967,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0294505,
+      "estimated_cost_usd": null,
+      "duration_s": 5.374
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:21:39.532248+00:00"
+}

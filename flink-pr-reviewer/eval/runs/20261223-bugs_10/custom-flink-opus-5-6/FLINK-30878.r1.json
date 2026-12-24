@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-30878",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "fd4f918bbaa6f3fb1876dc90d9528d190b98a2f7",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found three issues, all caused by the new `synchronized (lock)` block. This is from reading the code; I did not run any tests or reproduce the failures.\n\nAll three are in `DefaultMultipleComponentLeaderElectionService#sendLeaderInformationChange`, lines 250-257. I call that class the \"outer\" service and `DefaultLeaderElectionService` the \"inner\" one.\n\n### 1. BLOCKING: lock-order inversion can deadlock leader election\n\nThe handler callback now runs while holding the outer `lock`. In production the handler is a `DefaultLeaderElectionService`, which has its own lock. The two locks are taken in opposite orders:\n\n- **`leadershipOperationExecutor` thread (outer, then inner):** the new block takes the outer lock. It then calls `DefaultLeaderElectionService#onLeaderInformationChange`, which takes the inner lock (line 256).\n- **Contender thread (inner, then outer):** `DefaultLeaderElectionService#confirmLeadership` takes the inner lock (line 125). It then calls `hasLeadership`, which goes through `MultipleComponentLeaderElectionDriverAdapter#hasLeadership` to the outer `hasLeadership(componentId)`. That call takes the outer lock (line 179).\n\n**Failure:**\n1. A leader-information event for a component is processed on the executor, which holds the outer lock.\n2. Meanwhile that component's contender confirms leadership on another thread. For example, `ResourceManagerServiceImpl` calls `confirmLeadership` on `ioExecutor` (lines 267-274).\n3. The contender holds the inner lock and waits for the outer one, while the executor holds the outer lock and waits for the inner one.\n\nNeither thread can proceed. `isLeader()`, `notLeader()`, `close()` and every other component's `hasLeadership()` then block on the outer lock as well.\n\n`DefaultLeaderElectionService#hasLeadership` and `#start` (via handler registration) use the same inner-then-outer order. On Kubernetes the race window is wider, because the executor makes an API request between taking the two locks (see finding 2).\n\nBefore this commit, the callback ran without the outer lock, so this cycle did not exist.\n\n**Fix:** never call the handler while holding the outer `lock`. Decide under the lock, release it, then call:\n\n```java\nfinal boolean shouldNotify;\nsynchronized (lock) {\n    shouldNotify = running && currentLeaderSessionId != null;\n}\nif (shouldNotify) {\n    leaderElectionEventHandler.onLeaderInformationChange(leaderInformation);\n}\n```\n\nLeadership can still be lost between the check and the call. That is tolerable because both drivers re-check leadership before writing leader information.\n\n### 2. MAJOR: on Kubernetes, each notification makes a blocking API request under the lock, and a failed request can kill the JobManager\n\nThe new check treats `multipleComponentLeaderElectionDriver.hasLeadership()` as a cheap local call. That holds for ZooKeeper, but `KubernetesMultipleComponentLeaderElectionDriver#hasLeadership` (lines 123-138) calls `kubeClient.getConfigMap(...)`. `Fabric8FlinkKubeClient#getConfigMap` is a synchronous API-server GET.\n\n`onModified` calls `notifyAllKnownLeaderInformation`, which queues one task per registered component. Lease renewals update the leader annotation on this same ConfigMap, so this also happens regularly in steady state.\n\n**Consequences:**\n- **Extra load:** each ConfigMap modification now causes one additional GET per component.\n- **Delayed revocation:** a slow API server holds up `notLeader()`, because the GET runs under the outer lock.\n- **Process exit:** a client exception from `getConfigMap` is not caught in the task. The production executor uses `ExecutorThreadFactory`, whose default handler is `FatalExitExceptionHandler`. A transient API failure during a routine notification can therefore terminate the JobManager.\n\n**Fix:** use the locally tracked state, `currentLeaderSessionId != null`, as in the snippet above. It is set and cleared by `isLeader()` and `notLeader()`, so it also covers the queued-event race this commit targets.\n\n### 3. MAJOR: `close()` can stall for 10 seconds when a notification is pending\n\n`close()` holds `lock` while it calls `ExecutorUtils.gracefulShutdown(10L, TimeUnit.SECONDS, leadershipOperationExecutor)` (lines 104-112). The queued notification tasks now need that same lock.\n\n**Failure:**\n1. A leader-information task is queued, or is waiting to enter the new block, when `close()` takes the lock.\n2. The task cannot finish until `close()` releases the lock, and `close()` is waiting for the task to finish.\n3. The full 10-second timeout expires. `shutdownNow()` does not help a task already waiting, because interrupts do not break a wait on `synchronized`.\n4. Only then does `close()` reach `multipleComponentLeaderElectionDriver.close()`, so releasing leadership is delayed and failover is slower.\n\nGrant callbacks that call back into `hasLeadership` could already hit this. The commit extends it to every leader-information notification.\n\n**Fix:** set `running = false` under the lock, then shut down the executor after releasing it. The snippet in finding 1 is not enough by itself, because it still takes the lock briefly.\n\n### Test coverage\n\nThe two new tests don't expose these problems. They use a simple listener that has no lock and never calls back into the service, plus a driver whose `hasLeadership()` just returns a field. I suggest adding:\n\n- A test with a real `DefaultLeaderElectionService` and a separate executor thread, running `confirmLeadership` concurrently with `notifyLeaderInformationChange`.\n- A test that calls `close()` while a notification is queued and checks that it returns promptly.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 5347,
+    "cache_read_input_tokens": 202345,
+    "cache_creation_input_tokens": 45579,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 6158,
+        "cacheReadInputTokens": 202345,
+        "cacheCreationInputTokens": 45579,
+        "webSearchRequests": 0,
+        "costUSD": 0.528301,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1036,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 45579,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.528301,
+    "estimated_cost_usd": null,
+    "duration_s": 232.548
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.92,
+    "matched_excerpt": "BLOCKING: lock-order inversion can deadlock leader election. The handler callback now runs while holding the outer `lock`... The two locks are taken in opposite orders.",
+    "reasoning": "The ground truth is a deadlock introduced by FLINK-30474's change to propagate leader information only while leadership is held, in DefaultMultipleComponentLeaderElectionService. The review's first, blocking finding points to the new synchronized(lock) block in sendLeaderInformationChange. It explains that the handler callback now runs under the outer lock, while confirmLeadership takes the inner lock and then the outer one, which deadlocks. This is the same root cause and code path.\n\nThe ground-truth description mentions blocking on a CompletableFuture, which the review does not discuss. It does identify the deadlock the commit introduced and its mechanism, lock acquisition around the callback.\n\nThe other findings (a blocking Kubernetes API call under the lock, a close() stall, and a test-coverage suggestion) are concrete and plausible, so none is counted as noise.",
+    "total_findings": 4,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1051,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 5239,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1051,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 5239,
+          "webSearchRequests": 0,
+          "costUSD": 0.0336285,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 534,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 5239,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0336285,
+      "estimated_cost_usd": null,
+      "duration_s": 7.259
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:43:10.495913+00:00"
+}

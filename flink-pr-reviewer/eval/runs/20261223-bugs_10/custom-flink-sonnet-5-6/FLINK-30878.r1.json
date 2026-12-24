@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-30878",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "fd4f918bbaa6f3fb1876dc90d9528d190b98a2f7",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two problems, both caused by the new code calling into the handler while holding `lock`. I found them by reading the source; I didn't run any tests or reproduce either one.\n\n### BLOCKING: lock-order inversion can deadlock leader election\n\n`flink-runtime/.../leaderelection/DefaultMultipleComponentLeaderElectionService.java:251-257`, `sendLeaderInformationChange`\n\nThe executor task now holds the multiple-component service's `lock` while calling `onLeaderInformationChange`, which takes `DefaultLeaderElectionService.lock`. The opposite order already exists:\n\n- **Thread A** (any caller of `confirmLeadership` or `hasLeadership(UUID)`):\n  1. `DefaultLeaderElectionService` takes its own `lock`.\n  2. It calls `leaderElectionDriver.hasLeadership()`, which goes through `MultipleComponentLeaderElectionDriverAdapter`.\n  3. `DefaultMultipleComponentLeaderElectionService.hasLeadership(componentId)` then waits for the multiple-component `lock`.\n- **Thread B** (`leadershipOperationExecutor`):\n  1. The new lambda takes the multiple-component `lock`.\n  2. It calls `DefaultLeaderElectionService.onLeaderInformationChange`, which waits for that service's `lock`.\n\nIf a ZooKeeper or Kubernetes leader-information event arrives while a component is confirming or checking leadership, both threads can block for good. After that, no further grant or revoke callbacks run. `isLeader()`, `notLeader()` and the driver notifications also block on the same `lock`.\n\n**Suggested fix:** check the state under the lock, but call the handler after releasing it:\n\n```java\nleadershipOperationExecutor.execute(\n        () -> {\n            synchronized (lock) {\n                if (!running || !multipleComponentLeaderElectionDriver.hasLeadership()) {\n                    return;\n                }\n            }\n            leaderElectionEventHandler.onLeaderInformationChange(leaderInformation);\n        });\n```\n\nThis matches how `onGrantLeadership` and `onRevokeLeadership` are already dispatched, without the service lock. `DefaultLeaderElectionService` still has its own `running` guard. A revocation that arrives after the check is queued behind this task on the single-threaded executor.\n\nThis also avoids holding the shared lock during the external write that `onLeaderInformationChange` can trigger through `writeLeaderInformation`.\n\n### MAJOR: `close()` can stall for 10 seconds\n\nSame lambda, interacting with `close()`.\n\n`close()` holds `lock` while `ExecutorUtils.gracefulShutdown(10L, TimeUnit.SECONDS, ...)` waits for the executor to finish. If a leader-information task is queued or has just started, it blocks on `synchronized (lock)`. The executor therefore can't finish, and `close()` waits out the full timeout before calling `shutdownNow()`. Interrupting a thread doesn't release it from waiting on a monitor, so the task only continues once `close()` returns.\n\n**Suggested fix:** moving the handler call outside the lock isn't enough here, because the task still needs `lock` for its check. In `close()`, set `running = false` inside the synchronized block, then shut down the executor and close the driver outside it.\n\n### Test gap\n\nThe new tests use `Executors.newDirectExecutorService()`, so each task runs immediately on the calling thread. They never cover the case this commit fixes, where leadership is lost between queuing and execution, or either problem above. A test with a manually triggered executor would cover the queued case: notify, revoke leadership, then run the queued task.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 4503,
+    "cache_read_input_tokens": 174951,
+    "cache_creation_input_tokens": 27861,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 4503,
+        "cacheReadInputTokens": 174951,
+        "cacheCreationInputTokens": 27861,
+        "webSearchRequests": 0,
+        "costUSD": 0.1739891,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1799,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 27861,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.1739891,
+    "estimated_cost_usd": null,
+    "duration_s": 33.961
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.95,
+    "matched_excerpt": "The executor task now holds the multiple-component service's `lock` while calling `onLeaderInformationChange`, which takes `DefaultLeaderElectionService.lock`. The opposite order already exists",
+    "reasoning": "The review traces the deadlock to the new code holding the multiple-component service's lock inside the leader-information task, which is the change that introduced the bug. It marks this as blocking and describes a lock-order inversion with DefaultLeaderElectionService.lock. It also describes close() holding the lock while waiting for the executor whose task needs that lock. That wait is bounded by a 10s timeout and is a closely related blocking mechanism. The ground truth mentions blocking on a CompletableFuture, which the review does not name, but the root cause (deadlock from lock coordination in the new propagation path) is clearly identified. The test-gap comment is a reasonable, actionable point, so none of the findings are counted as noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 723,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 4472,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 723,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 4472,
+          "webSearchRequests": 0,
+          "costUSD": 0.0272805,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 248,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4472,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0272805,
+      "estimated_cost_usd": null,
+      "duration_s": 5.4
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:47:11.487669+00:00"
+}

@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-38770",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "64cbcd2d4b360f03f7964edece6f3211d184fb06",
+  "variant_name": "mattpocock-opus-5-6",
+  "variant_hash": "effdc3d77587",
+  "skill": "mattpocock-code-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I reviewed `98f7126..64cbcd2` (one commit, 26 files) statically: nothing was compiled or run. I covered both axes myself in one context, not in two parallel sub-agents.\n\n## Standards\n\n**Sources:** `.github/CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`, plus the smell baseline. The external Flink style guide they link to was not fetched.\n\n### Documented standard\n\n1. **No tests cover the new path.** The PR template asks for tests, or for the existing tests that cover the change to be named; the commit message names none. The commit adds no test methods. Its test edits are two signature updates and a job ID workaround in `ClientTest`.\n   - Existing integration tests that use the mini cluster will exercise the new path.\n   - Nothing directly tests the serialize → Java-serialize → deserialize round trip, `isPartialResourceConfigured`, `isEmpty` after deserialization, or scheduler creation from a `StreamGraph`.\n   - A Dispatcher-level `StreamGraph` test modelled on the existing `DispatcherTest` overrides test would have caught Spec finding 1.\n\n### Baseline smells (judgement calls)\n\n2. **Duplicated Code / Repeated Switches.** The same block (`instanceof JobGraph`, else `instanceof StreamGraph`, else throw) is pasted into `DefaultSchedulerFactory`, `AdaptiveSchedulerFactory` and `AdaptiveBatchSchedulerFactory`. Move it into one helper, for example in the newly renamed `ExecutionPlanUtils`.\n\n3. **Duplicated Code.**\n   - `PipelineExecutorUtils.getStreamGraph` repeats most of `getJobGraph`: fixed job ID, heartbeat timeout, jars, classpaths and savepoint settings. The copies have already diverged (Spec finding 1).\n   - `StreamGraph` exposes both `getClasspath()` and `getClasspaths()`, which return the same field.\n\n4. **Temporal coupling (outside the baseline list).** Callers must run `serializeUserDefinedInstances()` before submitting, and nothing enforces it.\n   - If it is skipped, `deserializeUserDefinedInstances` fails with a bare NPE on the JobManager.\n   - `LocalExecutor` calls it, then `MiniCluster.submitJob` calls it again, so every local job serializes its operators twice.\n\n5. **Misleading comments and names.**\n   - `UserDefinedObjectsHolder` is documented as \"A static inner class\" but is a non-static inner class that writes to its outer instance's fields.\n   - The Javadoc of `StreamGraph.getJobGraph()` still says \"with a random JobID\", but it now uses the graph's fixed ID.\n   - The `StreamGraph.addJars` Javadoc says it adds jars to the `JobGraph` via `JobGraph#addJar`.\n   - `userJarBlobKeys` and `userJars` are described as sets but are lists.\n   - The executors still log \"Failed to submit job graph\".\n\n## Spec\n\n**No full spec is available.** The commit references FLINK-36065 and #25472, which I could not fetch under the harness rules. I used the subject line, \"Support submit StreamGraph\", as the spec, and assumed that jobs which worked when submitted as a `JobGraph` should keep working.\n\n### Implemented, but looks wrong\n\n1. **High: `pipeline.jobvertex-parallelism-overrides` is silently ignored for `StreamGraph` submissions.**\n   - `Dispatcher.internalSubmitJob` (`Dispatcher.java:588`) applies overrides only when `executionPlan instanceof JobGraph`. The session, embedded and local executors now all send a `StreamGraph`.\n   - None of the three scheduler factories applies the overrides after converting to a `JobGraph`.\n   - The client side also drops them: `FlinkPipelineTranslationUtil.getJobGraph` copied the option into the job configuration, but `getStreamGraph` does not.\n   - Anything that rescales jobs through this option will see its settings ignored, with no error or warning.\n   - **Fix:** apply overrides to the derived `JobGraph`, and copy the option in `getStreamGraph`.\n\n2. **Medium: a state backend or checkpoint storage set directly on a `StreamGraph` can be lost.**\n   - `stateBackend` and `checkpointStorage` are now `transient`, and only `checkpointingSettings` carries them to the cluster.\n   - For streaming jobs, no production client code builds those settings before serialization. The JobManager then builds them lazily from null fields and falls back to the configured or default backend.\n   - The end-to-end TTL test shows this: it needed a new manual `createJobCheckpointingSettings()` call to keep its custom backend.\n   - The cached settings also go stale if a setter is called later.\n   - The setters are on an `@Internal` class, and backends set through configuration are unaffected.\n   - **Fix:** build the settings inside `serializeUserDefinedInstances()`, and clear the cached value in the setters.\n\n3. **Medium: user classes can leak into plain Java serialization through `nodeToHeadOperatorCache`.**\n   - This commit removes `transient` from the cache, whose values are `StreamOperatorFactory` instances that may hold user functions.\n   - If a `JobGraph` was generated from the `StreamGraph` before it was submitted, the cache is populated and serialized with the graph. The cluster would then deserialize it before the user classloader exists, probably failing with `ClassNotFoundException`.\n   - The normal `env.execute()` path leaves the cache empty on the client.\n   - **Fix:** keep the field `transient` and recreate it on deserialization.\n\n4. **Medium: deserialization blocks the Dispatcher main thread and can leak a classloader lease.**\n   - `JobMasterServiceLeadershipRunnerFactory` calls `deserializeUserDefinedInstances`, which waits on `.get()` and then deserializes the stream nodes on the calling thread. That call is reached from `persistAndRunJob` and job recovery, so a large job can stall other Dispatcher work.\n   - If deserialization throws, the `classLoaderLease` taken just before is never released. The new call makes user-dependent failures at this point more likely.\n   - During recovery, such an exception reaches `onFatalError`, so one undeserializable job can bring down the JobManager.\n   - **Fix:** at minimum release the lease on failure, and preferably move the work off the main thread.\n\n5. **Low: checkpoint settings can be captured before validation changes them.**\n   - The runner factory calls `getCheckpointingSettings()` before `preValidate` runs, and `preValidate` may disable unaligned checkpoints.\n   - With at-least-once mode plus unaligned checkpoints, the coordinator settings still say \"enabled\" while the tasks say \"disabled\".\n   - `CheckpointOptions.forConfig` checks exactly-once first, so the checkpoint type is still correct. The reported configuration may be wrong.\n\n### Behaviour that wasn't asked for\n\n6. **Low: submitting the same `StreamGraph` twice now reuses its job ID.** Each submission used to get a new random ID. A second submission to the same cluster is now rejected with `DuplicateJobSubmissionException`. The `ClientTest` change works around the same effect. If this is intended, document it on `execute(StreamGraph)` and `executeAsync(StreamGraph)`.\n\n7. **Low: `LocalExecutor` now ignores its own configuration when preparing the graph.** It passes `configuration` to `getStreamGraph`, where it previously passed the merged `effectiveConfig`. Jars, classpaths, savepoint settings or a fixed job ID set only on the executor are no longer applied to the job. Passing `effectiveConfig` restores the old behaviour.\n\n### Missing or partial\n\nFinding 1 is also the main gap in coverage: `StreamGraph` submission does not yet match `JobGraph` submission.\n\n---\n\n**Summary:** Standards has 5 findings, the worst being the lack of direct tests for the new submission path. Spec has 7 findings, the worst being that parallelism overrides are silently ignored for `StreamGraph` submissions.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 13737,
+    "cache_read_input_tokens": 409999,
+    "cache_creation_input_tokens": 109719,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 13737,
+        "cacheReadInputTokens": 409999,
+        "cacheCreationInputTokens": 109719,
+        "webSearchRequests": 0,
+        "costUSD": 1.2345318,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5239,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 109719,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.2345318,
+    "estimated_cost_usd": null,
+    "duration_s": 107.664
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`Dispatcher.internalSubmitJob` (`Dispatcher.java:588`) applies overrides only when `executionPlan instanceof JobGraph`. The session, embedded and local executors now all send a `StreamGraph`.",
+    "reasoning": "Spec finding 1, rated High, states the exact root cause. The Dispatcher applies `pipeline.jobvertex-parallelism-overrides` only to JobGraph submissions, so StreamGraph submissions silently ignore them. It also notes that the scheduler factories do not apply the overrides after conversion, that `getStreamGraph` does not copy the option on the client side, and proposes a fix. This matches the ground-truth bug.\n\nThe review raises 12 findings (5 Standards, 7 Spec). About 6 are likely noise: missing tests, duplicated code, temporal coupling, comment and naming nits, the checkpoint-settings reporting mismatch, and the reused job ID behaviour. This count is a judgement call.",
+    "total_findings": 12,
+    "likely_noise_findings": 6,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 576,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 6034,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 576,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 6034,
+          "webSearchRequests": 0,
+          "costUSD": 0.032058500000000004,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 75,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 6034,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.032058500000000004,
+      "estimated_cost_usd": null,
+      "duration_s": 4.287
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:40:15.205644+00:00"
+}
