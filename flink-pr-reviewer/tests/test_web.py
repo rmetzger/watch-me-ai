@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 import pytest
 
 from flink_reviewer.config import Config
-from flink_reviewer.review.schema import Review, ReviewMeta, StoredComment
+from flink_reviewer.review.schema import ContextRef, Review, ReviewMeta, StoredComment
 from flink_reviewer.service import pages
 from flink_reviewer.service.auth import AuthError, Identity, OpenAuth
 from flink_reviewer.service.queue import Queue
@@ -388,3 +388,18 @@ def test_handler_sends_every_cookie(app: WebApp, monkeypatch: pytest.MonkeyPatch
     response = raw(app, b"GET / HTTP/1.0\r\n\r\n").decode()
 
     assert "Set-Cookie: a=1\r\n" in response and "Set-Cookie: b=2\r\n" in response
+
+
+def test_review_page_names_the_ticket_it_used(app: WebApp, config: Config) -> None:
+    review = make_review("c", "2026-11-05T00:00:00+00:00")
+    meta = {"context": [ContextRef(name="FLINK-1", url="https://jira/1")]}
+    meta["context_missing"] = [f"FLIP-2{EVIL}"]
+    write(
+        config.paths.reviews_dir,
+        review.model_copy(update={"meta": review.meta.model_copy(update=meta)}),
+    )
+
+    _, html, _ = get(app, "/pr/42/")
+    assert "also read <a href='https://jira/1'>FLINK-1</a>" in html
+    assert "couldn't load FLIP-2&lt;script&gt;" in html
+    assert_safe(html)

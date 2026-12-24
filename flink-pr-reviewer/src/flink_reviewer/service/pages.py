@@ -327,6 +327,15 @@ def _review(r: Review, versions: list[Review], banner: str, quality_note: str) -
             )
 
     m = r.meta
+    if m.context or m.context_missing:
+        read = ", ".join(f"<a href='{_e(c.url)}'>{_e(c.name)}</a>" for c in m.context)
+        missing = _e(", ".join(m.context_missing))
+        parts.append(
+            "<p class='meta'>"
+            + (f"The reviewer also read {read}. " if read else "")
+            + (f"It couldn't load {missing}." if missing else "")
+            + "</p>"
+        )
     cost = f" · ~${m.cost_usd_estimate:.2f} at API prices" if m.cost_usd_estimate else ""
     parts.append(
         f"<p class='meta'>variant {_e(m.variant_hash)} · {_e(m.backend)} · {_e(m.model)} · "

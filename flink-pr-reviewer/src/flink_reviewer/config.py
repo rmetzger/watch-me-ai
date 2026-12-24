@@ -54,6 +54,7 @@ class ReviewConfig(_Strict):
     effort: str
     timeout_min: int
     diff_context_lines: int
+    ticket_context: bool
 
 
 class WebConfig(_Strict):

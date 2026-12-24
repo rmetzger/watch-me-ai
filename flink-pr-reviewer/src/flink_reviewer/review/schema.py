@@ -70,6 +70,11 @@ class UnanchoredComment(ModelComment):
     reason: str
 
 
+class ContextRef(_Strict):
+    name: str  # FLINK-123 or FLIP-27
+    url: str
+
+
 class ReviewMeta(_Strict):
     tool_version: str
     variant_hash: str
@@ -78,6 +83,8 @@ class ReviewMeta(_Strict):
     effort: str
     skill: str = ""  # review.skill, if the review used one
     skill_hash: str = ""  # content of the skill file; reviews stored before the field have none
+    context: list[ContextRef] = Field(default_factory=list)  # ticket and FLIP it was given
+    context_missing: list[str] = Field(default_factory=list)  # named by the PR, not loadable
     created_at: str
     duration_s: float
     num_turns: int | None = None

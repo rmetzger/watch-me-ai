@@ -23,7 +23,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from flink_reviewer.budget import BudgetStatus
 
@@ -70,9 +70,11 @@ def run_job(
     mirror: Mirror,
     backend: Backend,
     describe: Callable[[int, str, str], None] = lambda job_id, title, head_sha: None,
+    fetch_context: Callable[[dict[str, Any]], object] = lambda snapshot: None,
 ) -> Outcome:
     """Fetch and review one PR. Expected failures become an Outcome. ``describe``
-    is called with the PR's title and head commit before the review starts."""
+    is called with the PR's title and head commit before the review starts, then
+    ``fetch_context`` with the snapshot, to load the Jira ticket and FLIP."""
     from flink_reviewer.backends import BackendError, UsageLimitError
     from flink_reviewer.fetch.github import fetch_pr_snapshot
     from flink_reviewer.fetch.http import BudgetExceededError, HttpError, RateLimitedError
@@ -102,6 +104,7 @@ def run_job(
     pr = snapshot["pr"]
     found = {"head_sha": pr["head_sha"], "title": pr["title"]}
     describe(job.id, pr["title"], pr["head_sha"])
+    fetch_context(snapshot)
     try:
         review, path = review_pr(
             config, snapshot, mirror, backend, force=job.force, allow_large=job.allow_large
@@ -126,6 +129,7 @@ def run_job(
 def make_process(config: Config) -> Process:
     """The real job processor: GitHub API, git mirror, configured model backend."""
     from flink_reviewer.backends import make_backend
+    from flink_reviewer.fetch.context import refresh_context
     from flink_reviewer.fetch.github import GitHubClient, github_token
     from flink_reviewer.fetch.http import HttpClient
     from flink_reviewer.fetch.mirror import Mirror
@@ -139,7 +143,13 @@ def make_process(config: Config) -> Process:
         http = HttpClient(config.fair_use, config.paths.cache_dir)
         try:
             return run_job(
-                config, job, GitHubClient(http, github_token()), mirror, backend, describe
+                config,
+                job,
+                GitHubClient(http, github_token()),
+                mirror,
+                backend,
+                describe,
+                lambda snapshot: refresh_context(config, http, snapshot),
             )
         finally:
             http.close()

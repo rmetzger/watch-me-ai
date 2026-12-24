@@ -8,6 +8,7 @@ from conftest import git
 
 from flink_reviewer.backends import AgentResult, AgentTask, BackendError, UsageLimitError
 from flink_reviewer.config import Config
+from flink_reviewer.fetch.context import ContextDocument, PrContext, context_path
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.render.markdown import render
 from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr, skill_hash, variant_hash
@@ -268,3 +269,18 @@ def test_skill_directory_runs_specialists_and_judge(config: Config, upstream) ->
 
     review_pr(config, snapshot, mirror, backend, force=True)
     assert len(backend.tasks) == 8  # a finished review leaves nothing to reuse
+
+    # With a ticket, one more specialist compares the PR with it.
+    (prompts / "intent.md").write_text("INTENT")
+    (prompts / "context.md").write_text("USE-TICKET")
+    document = ContextDocument(kind="jira", name="FLINK-1", url="https://jira/1", text="TICKET")
+    path = context_path(config.paths.data_dir, 5)
+    path.parent.mkdir(parents=True)
+    path.write_text(PrContext(documents=[document], missing=["FLIP-2"]).model_dump_json())
+    review, _ = review_pr(config, snapshot, mirror, backend, force=True)
+    *specialists, judge = backend.tasks[8:]
+    assert sum(t.system_prompt == "specialist env\nINTENT" for t in specialists) == 1
+    assert len(specialists) == 3 and all("TICKET" in t.prompt for t in specialists)
+    assert "USE-TICKET" in judge.system_prompt and "Specialist `intent`" in judge.prompt
+    assert [c.name for c in review.meta.context] == ["FLINK-1"]
+    assert review.meta.context_missing == ["FLIP-2"]

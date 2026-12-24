@@ -21,6 +21,10 @@ Reviews use the multi-agent skill by default (about $2.20 at list prices). For t
 single-agent one (about $0.40), set `[review] skill = "eval/skills/custom-flink-review.md"`
 in `config/local.toml`.
 
+`fetch` and the worker also load the PR's Jira ticket and FLIP into
+`data/prs/<number>/context.json`, and the reviewer compares the PR with them. Turn that off
+with `[review] ticket_context = false`.
+
 One-off review with an eval skill, posted to the PR by hand (D22). `post`
 without `--yes` only prints what it would send:
 

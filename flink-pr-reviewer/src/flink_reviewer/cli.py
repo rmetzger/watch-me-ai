@@ -77,7 +77,8 @@ def mirror_sync(
 
 @app.command("fetch")
 def fetch(prs: PrArgs, config: ConfigOption = None) -> None:
-    """Fetch PR snapshots (GitHub API) and PR heads (git) for later review."""
+    """Fetch PR snapshots (GitHub API), their Jira tickets and FLIPs, and PR heads (git)."""
+    from flink_reviewer.fetch.context import refresh_context
     from flink_reviewer.fetch.github import GitHubClient, fetch_pr_snapshot, github_token
     from flink_reviewer.fetch.http import (
         BudgetExceededError,
@@ -108,11 +109,14 @@ def fetch(prs: PrArgs, config: ConfigOption = None) -> None:
                 typer.echo(f"stopping: {e}")
                 failed = True
                 break
+            context = refresh_context(cfg, http, snapshot)
+            names = [d.name for d in context.documents] + [f"{m} missing" for m in context.missing]
             fetched = mirror.ensure_pr(number, snapshot["pr"]["head_sha"])
             typer.echo(
                 f"#{number}: snapshot {'updated' if changed else 'unchanged'}, "
                 f"head {snapshot['pr']['head_sha'][:12]} "
-                f"{'fetched' if fetched else 'already in mirror'}"
+                f"{'fetched' if fetched else 'already in mirror'}, "
+                f"context: {', '.join(names) or 'none'}"
             )
         typer.echo(f"requests today: {http.requests_today()}")
     finally:

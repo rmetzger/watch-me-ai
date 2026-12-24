@@ -648,7 +648,10 @@ step is a variant measured against the smoke set.
       (2026-12-24, D32); `pipeline = "worker"` variants score the worker's code
 - [ ] Less noise in the worker's multi-agent review: a prompt wrapper written
       for the judge, no unverified points in the summary
-- [ ] Give the reviewer the Jira ticket with comments and the FLIP (R6)
+- [x] Give the reviewer the Jira ticket with comments and the FLIP (R6)
+      (2026-12-24, D34); compared on 20 PRs in `eval/MULTI_AGENT.md`
+- [ ] Fewer findings about differences the author chose on purpose: treat commit
+      messages and open points of the FLIP as explanations (`intent.md`)
 - [ ] Rerun it on the PRs where people found bugs we missed
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
@@ -661,7 +664,7 @@ step is a variant measured against the smoke set.
       Robert labels about 50 findings to measure judge agreement
 - [ ] Baseline: pipeline v1 on the smoke set
 - [ ] Quick wins, each measured: Flink `AGENTS.md` from the base commit as
-      rules (R2); git history, blame and JIRA context (R6); effort `high` vs
+      rules (R2); git history and blame (R6); effort `high` vs
       `xhigh`
 - [ ] Pipeline v2: finder → verifier with symmetric proof (done in the eval
       harness, D27), verdict computed in code (R3)
