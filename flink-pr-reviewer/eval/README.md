@@ -5,10 +5,13 @@ commits, measuring **recall**, **noise**, **wall time**, and **cost per review**
 
 ## Contents
 
-- `sets/bugs_10.toml` — 10 verified bug-introducing commits and their parent SHAs.
-  Contains **no ground truth**.
-- `truth/<FLINK-ID>.json` — bug descriptions, fix commits, and bug JIRAs. Loaded
-  **only** by the judge, never by the reviewer.
+- `sets/bugs_10.toml` — 10 verified bug-introducing commits and their parent SHAs
+  (smoke set). Contains **no ground truth**.
+- `sets/bugs_100.toml` — 100 verified bug-introducing commits (`bugs_10` plus 90
+  additional 1:1 git-blamed production bug/fix pairs: 21 holdout from 2024-07 to
+  2026-09, 79 dev). Contains **no ground truth**.
+- `truth/<FLINK-ID>.json` — bug descriptions, fix commits, and bug JIRAs (100
+  files). Loaded **only** by the judge, never by the reviewer.
 - `skills/` — vendored review skill prompts:
   - `claude-code-review.md` (official `claude-plugins-official` `code-review` command)
   - `mattpocock-code-review/SKILL.md` (MIT-licensed `mattpocock/skills@688f28b1`)

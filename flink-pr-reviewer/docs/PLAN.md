@@ -585,8 +585,9 @@ step is a variant measured against the smoke set.
       Magpie, Cursor pstack and Bugbot, Sashiko, Mason's review-prompts,
       Anthropic's code-review plugin, industry papers
 - [x] Eval harness v1 for historical escaped bugs (`src/flink_reviewer/eval/`,
-      `eval/sets/bugs_10.toml`, isolated `eval/truth/*.json`, 3 review skills,
-      9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
+      `eval/sets/bugs_10.toml` smoke set, `eval/sets/bugs_100.toml` 100-bug set
+      with 21 holdout + 79 dev mined 1:1 via git blame, isolated `eval/truth/*.json`,
+      3 review skills, 9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
       `gemini-helium-high`, pinned `claude-sonnet-5-6` judge, hash-based
       caching, `runs/ledger.jsonl`, `flink-reviewer eval`). Baseline run on
       `bugs_10` (`eval/runs/20261223-bugs_10/report.md`, `repeat=1`, 90/90
