@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ import pytest
 
 from flink_reviewer.config import Config
 from flink_reviewer.review.schema import Review, ReviewMeta, StoredComment
+from flink_reviewer.service import pages
 from flink_reviewer.service.auth import AuthError, Identity, OpenAuth
 from flink_reviewer.service.queue import Queue
 from flink_reviewer.service.web import (
@@ -307,6 +309,18 @@ def test_other_routes(app: WebApp) -> None:
     assert get(app, "/healthz")[0] == 200
     assert app.handle(Request("POST", "/queue", {})).status == 405
     assert app.handle(Request("DELETE", "/", {})).status == 405
+
+
+def test_stylesheet_address_changes_with_its_content(app: WebApp) -> None:
+    url = f"/style.css?v={hashlib.sha256(pages.CSS.encode()).hexdigest()[:12]}"
+    for target in ("/", "/quality", "/status", "/pr/1/", "/nothing-here"):
+        assert f'<link rel="stylesheet" href="{url}">' in get(app, target)[1]
+
+    assert "immutable" in get(app, url)[2]["Cache-Control"]
+    for other in ("/style.css", "/style.css?v=000000000000"):
+        status, css, headers = get(app, other)
+        assert status == 200 and css == pages.CSS
+        assert headers["Cache-Control"] == "no-store"
 
 
 def test_open_mode_identity(config: Config, queue: Queue) -> None:
