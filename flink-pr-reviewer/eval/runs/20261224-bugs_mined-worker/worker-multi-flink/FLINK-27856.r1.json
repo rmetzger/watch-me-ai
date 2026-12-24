@@ -1,0 +1,139 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-27856",
+  "subsystem": "kubernetes",
+  "split": "dev",
+  "introducing_sha": "4957736f9d00f6a2e7185fcea9965efd5aea9da0",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR lets users supply pod templates for the JobManager and TaskManager. The client loads the JM template, and the TM template is shipped to the JM through a ConfigMap. The structure is sound: templates are copied per request, the config fallback works, and volumes, init containers and sidecars are carried through.\n\nThe existing code around the template was written for an empty, single-container pod and has not been adapted:\n\n- **Template values are lost.** The unchanged `InitJobManagerDecorator` and `InitTaskManagerDecorator` replace many template fields instead of merging them, so user settings are silently dropped.\n- **Sidecars can kill healthy TaskManagers.** The unchanged `KubernetesPod#isTerminated` treats any exited container as a dead pod.\n- **Templates without a `spec` fail with an NPE.** For TM templates this only shows up in the running JobManager.\n\nThe Javadoc of the new test base says that labels, annotations, env, tolerations and similar fields are kept, but no test asserts it. Tests for those fields would have exposed the first problem.\n\n## [blocking] `flink-kubernetes/src/main/java/org/apache/flink/kubernetes/kubeclient/factory/KubernetesJobManagerFactory.java:62`\n\nMany values from the template are silently discarded once it enters the decorator chain here (the same happens in `KubernetesTaskManagerFactory`).\n\n`InitJobManagerDecorator` and `InitTaskManagerDecorator` still assume an empty pod and call fabric8's replacing setters unconditionally:\n\n- **Pod:** `withLabels`, `withAnnotations`, `withServiceAccountName`, `withImagePullSecrets`, `withNodeSelector`, `withTolerations`\n- **Main container:** `withImage`, `withImagePullPolicy`, `withResources`, `withPorts`, `withEnv`\n\nWhen the matching Flink option is unset, the parameter getters return an empty collection or the option default (e.g. service account `default`). A template that sets tolerations, `imagePullSecrets`, `serviceAccountName`, or `env` with a `secretKeyRef` therefore loses them without any warning. Pods may then land on the wrong nodes, fail to pull images, or start without credentials.\n\nCould you make both init decorators merge with the template? For example:\n\n- Use `addToLabels`, `addToAnnotations`, `addToNodeSelector`, `addToTolerations`, `addToImagePullSecrets`, `addToPorts` and `addAllToEnv`, with Flink's values winning on conflicting keys.\n- Overwrite scalars such as the service account and image only when the option is explicitly configured or the template has no value.\n- Merge resources into the template's requirements.\n\nIf some fields are meant to be always controlled by Flink, please document them in the option description. Please also add assertions for these fields to `KubernetesFactoryWithPodTemplateTestBase`, whose Javadoc already says they are kept.\n\n## [blocking] `flink-kubernetes/src/main/java/org/apache/flink/kubernetes/KubernetesResourceManagerDriver.java:166`\n\nWith a template, TaskManager pods can now contain sidecars, but `KubernetesPod#isTerminated()` still returns true if **any** container status is terminated (`anyMatch` over all `containerStatuses`).\n\nTM pods use `restartPolicy: Never`. If a sidecar finishes or crashes while `flink-main-container` is still running, `terminatedPodsInMainThread` reports the worker as terminated and deletes the healthy pod. Its tasks fail over, and the replacement pod has the same sidecar, so this can loop. `recoverWorkerNodesFromPreviousAttempts` also stops such pods after a JobManager failover.\n\nSuggested fix: in `isTerminated()`, only consider the status of the container named `Constants.MAIN_CONTAINER_NAME`, and additionally treat pod phase `Failed` or `Succeeded` as terminated. A test with a terminated sidecar and a running main container would cover this.\n\n## [suggestion] `flink-kubernetes/src/main/java/org/apache/flink/kubernetes/utils/KubernetesUtils.java:410`\n\n`getSpec()` is null when the template has no `spec` section, for example one that only adds metadata such as annotations. This line then throws a bare `NullPointerException`.\n\nFor a JM template, the deployment fails on the client with an unhelpful error. A TM template is worse: the client only checks that the file exists, so submission succeeds. The JobManager then hits the NPE in `KubernetesResourceManagerDriver#initializeInternal`, which is a fatal error on every restart.\n\nA missing main container is already tolerated, so a missing spec could be handled the same way: if `getSpec()` is null, set an empty `PodSpec` before iterating. It would also help to load the TM template once on the client, so that malformed files fail at submission.",
+  "review_usage": {
+    "input_tokens": 38,
+    "output_tokens": 35484,
+    "cache_read_input_tokens": 1040723,
+    "cache_creation_input_tokens": 359285,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 32,
+        "outputTokens": 29868,
+        "cacheReadInputTokens": 906147,
+        "cacheCreationInputTokens": 285894,
+        "webSearchRequests": 0,
+        "costUSD": 1.5329347,
+        "thinkingTokens": 13866,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 285894
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 5616,
+        "cacheReadInputTokens": 134576,
+        "cacheCreationInputTokens": 73391,
+        "webSearchRequests": 0,
+        "costUSD": 0.7263871999999999,
+        "thinkingTokens": 850,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 73391
+      }
+    },
+    "reported_cost_usd": 2.2593218999999998,
+    "estimated_cost_usd": null,
+    "duration_s": 115.78008445794694
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`getSpec()` is null when the template has no `spec` section, for example one that only adds metadata such as annotations. This line then throws a bare `NullPointerException`.",
+    "reasoning": "The third finding points at KubernetesUtils.java, where the template is loaded, and names the same root cause as the ground truth: getSpec() is null for a metadata-only pod template, which causes an NPE. It also describes the effect on both JM and TM template loading and suggests setting an empty PodSpec. It is labelled only a suggestion, but the identification is clear.\n\nThe review raises three distinct findings: template values overwritten by the decorators, sidecar termination treated as pod death, and the NPE on a missing spec. The first two are concrete, plausible defects with a described mechanism, so neither is counted as noise. They were not verified against the code.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 439,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2777,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 439,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2777,
+          "webSearchRequests": 0,
+          "costUSD": 0.0157801,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2777,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0157801,
+      "estimated_cost_usd": null,
+      "duration_s": 3.189
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "673152c00db2",
+  "scoring_hash": "93cf168fa883",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Init decorators overwrite pod template values instead of merging them",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The factories copy the template and then run the init decorators. InitJobManagerDecorator.java:63-77 and 95-101 and InitTaskManagerDecorator.java:57-100 call fabric8's replacing setters (withLabels, withAnnotations, withServiceAccountName, withImagePullSecrets, withNodeSelector, withTolerations, withImage, withResources, withPorts, withEnv) unconditionally. When options are unset, the getters return empty collections or defaults (AbstractKubernetesParameters.java:109-113, KubernetesJobManagerParameters.java:71-96 and 142-146, KubernetesTaskManagerParameters.java:74-98 and 119-123). Template tolerations, env, pull secrets and similar fields are silently wiped. The option docs do not mention this, and the Javadoc of KubernetesFactoryWithPodTemplateTestBase says these fields are kept."
+      },
+      {
+        "title": "KubernetesPod#isTerminated treats an exited sidecar as a terminated TaskManager",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "KubernetesPod.java:38-40 uses anyMatch over all containerStatuses with no container name filter. KubernetesResourceManagerDriver.java:278-299 (reached from onModified) then calls stopPod, and lines 231-232 do the same during recovery. InitTaskManagerDecorator.java:62 forces restartPolicy Never, so a sidecar that completes or crashes stays terminated while the main container runs, and the healthy TaskManager is deleted. The method predates the commit, but Flink itself only created single-container TaskManager pods until this commit let templates add sidecars, so the failure is newly reachable."
+      },
+      {
+        "title": "Pod template without a spec section causes a NullPointerException",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "KubernetesUtils.java:410 dereferences getSpec().getContainers() with no null check, and line 425 dereferences getSpec() again. Fabric8FlinkKubeClient.java:345-351 only checks that the file exists and returns the parsed pod, so a metadata-only template has a null spec. The init decorators use editOrNewSpec and would tolerate it. For TaskManager templates, PodTemplateMountDecorator only checks existence and ships the raw text, so the NPE first appears in the JobManager when KubernetesResourceManagerDriver.java:111 loads the template during initialization. The guard is a small, cheap fix."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 3927,
+      "cache_read_input_tokens": 293616,
+      "cache_creation_input_tokens": 58040,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 3927,
+          "cacheReadInputTokens": 293616,
+          "cacheCreationInputTokens": 58040,
+          "webSearchRequests": 0,
+          "costUSD": 0.6016232,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 736,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 58040,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.6016232,
+      "estimated_cost_usd": null,
+      "duration_s": 32.037
+    }
+  },
+  "timestamp": "2026-12-24T20:26:43.884278+00:00"
+}

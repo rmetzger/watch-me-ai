@@ -639,8 +639,11 @@ step is a variant measured against the smoke set.
       (131 checked pairs), `eval mine`, `eval audit`, comparison with human
       comments on 103 reviewed PRs. Results in `eval/MULTI_AGENT.md`.
 - [x] Try one verification agent per finding (2026-12-24, D29): no gain, not adopted
-- [ ] Use the multi-agent review in `flink-reviewer review` and the worker
-      (both take a single skill file today)
+- [x] Use the multi-agent review in `flink-reviewer review` and the worker
+      (2026-12-24, D32); `pipeline = "worker"` variants score the worker's code
+- [ ] Less noise in the worker's multi-agent review: a prompt wrapper written
+      for the judge, no unverified points in the summary
+- [ ] Give the reviewer the Jira ticket with comments and the FLIP (R6)
 - [ ] Rerun it on the PRs where people found bugs we missed
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity

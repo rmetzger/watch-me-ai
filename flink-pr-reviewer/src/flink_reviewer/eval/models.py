@@ -64,7 +64,8 @@ class VariantConfig(_Strict):
     description: str = ""
     notes: str = ""
     # "multi-agent" expects skill_path to be a directory, see eval/multi_agent.py.
-    pipeline: Literal["single", "multi-agent"] = "single"
+    # "worker" runs the review code of the website, see eval/worker_review.py.
+    pipeline: Literal["single", "multi-agent", "worker"] = "single"
     specialists: list[str] = Field(default_factory=list)
     judge_model: str | None = None
     judge_effort: str | None = None
@@ -88,6 +89,9 @@ class VariantConfig(_Strict):
                 h.update(path.read_bytes() + b"\0")
         else:
             h.update(skill.read_bytes())
+        if self.pipeline == "worker":
+            for path in sorted((root / "prompts" / "default").glob("*.md")):
+                h.update(path.name.encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
         return h.hexdigest()[:12]
 
 

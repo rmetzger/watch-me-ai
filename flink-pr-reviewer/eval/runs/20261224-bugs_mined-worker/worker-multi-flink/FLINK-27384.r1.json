@@ -1,0 +1,151 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-27384",
+  "subsystem": "hive",
+  "split": "dev",
+  "introducing_sha": "53034eacc498d79f08ae17d8c941b4931e619351",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR makes `create-time` partition discovery list partitions from the Hive metastore instead of walking the table directory, and caches each partition's directory modification time. Using the metastore as the source of truth is the right direction: it ignores unregistered directories and supports partitions at custom locations.\n\nThe new cache and the per-partition file status call introduce regressions in `create-time` order:\n\n- **Job failures:** dropped partitions are never removed from the cache, and a registered partition without a directory makes the whole discovery call fail.\n- **Silently wrong or missing data:** cached times are never refreshed, discovery is now capped at 32767 partitions, and partitions registered out of modification-time order can be skipped.\n\nThe new test only covers a directory that is not registered in the metastore. Cases for a dropped partition and a missing directory would cover the two blocking issues.\n\n## [blocking] `flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HivePartitionFetcherContextBase.java:157`\n\nDropped partitions are never removed from `partValuesToCreateTime`, and this loop emits every key in the map rather than the partitions the metastore just returned.\n\nIf a partition is seen once and then dropped (for example by a retention job), it is still returned here. `getPartition` then gets `NoSuchObjectException` and returns `Optional.empty()`, and the callers throw \"Fetch partition fail for hive table\":\n\n- **Lookup join:** this happens when the dropped partition was the latest one, or for any dropped partition when all partitions are loaded. `FileSystemLookupFunction` retries with the same context and the same stale map, so all retries fail and the task fails.\n- **Streaming read:** this happens when the dropped partition's time is >= the current offset, and the enumerator fails over.\n\nThe old directory listing stopped returning a partition once its directory was deleted.\n\nSuggested fix: drop stale entries before emitting, e.g. collect the values extracted from `partitionNames` into a set and call `partValuesToCreateTime.keySet().retainAll(currentPartValues)`.\n\n## [blocking] `flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HivePartitionFetcherContextBase.java:185`\n\n`fs.getFileStatus` throws `FileNotFoundException` when a partition is registered in the metastore but its directory does not exist, for example after files were removed without dropping the partition, or after `ADD PARTITION ... LOCATION` before any data is written.\n\nThe exception fails the whole `getComparablePartitionValueList()` call. In a streaming read, `handleNewSplits` rethrows it and the job fails over, then hits the same partition again after every restart. A lookup join fails once its retries are used up.\n\nThe old listing skipped such partitions, and `HiveSourceFileEnumerator` handles this case explicitly (\"it's possible a partition exists in metastore but the data has been removed\").\n\nSuggested fix: catch `FileNotFoundException`, skip the partition, and don't cache it, so it is picked up on a later poll if the directory appears.\n\n## [suggestion] `flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HivePartitionFetcherContextBase.java:147`\n\nOnce a partition is in the map, its time is never read again while the context is open. The old code re-read the modification time on every poll.\n\nSuppose `p1` and `p2` are cached with `p2` newer, and `p1` is then rewritten with `INSERT OVERWRITE`, or dropped and re-added between two polls. `p1`'s directory is now the newest, but it keeps its old time. A lookup join on the latest partition silently keeps serving `p2` until the job restarts, and then switches to `p1`. Removing dropped partitions from the map does not fix this case.\n\nSuggested fix: refresh the modification time for known partitions on each poll. You can cache the partition location to avoid fetching the `Partition` objects again. If ignoring rewrites is intended, please document it, since it changes the behavior of `create-time` order.\n\n## [suggestion] `flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HivePartitionFetcherContextBase.java:142`\n\nPassing `Short.MAX_VALUE` limits `create-time` discovery to 32767 partitions. The directory listing it replaces had no limit.\n\nOn a larger table, the metastore returns only the first 32767 names, with no error. With date-based names, the missing ones are typically the newest. A streaming read then never sees new partitions, and a lookup join stays on an old \"latest\" partition.\n\nSuggested fix: pass `(short) -1`, which `HiveCatalog.listPartitions` already uses to fetch all partitions. The other two orders already had this limit, so it would make sense to change them too.\n\n## [suggestion] `flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HivePartitionFetcherContextBase.java:186`\n\nDiscovery now depends on when a partition is registered in the metastore, but the offset is still the directory modification time. The two can be out of order, and a streaming read then loses data silently.\n\nFor example, partition A's directory is written at T1 and B's at T2 > T1, but B is registered first. A poll that runs before A is registered consumes B and moves `currentReadOffset` to T2. When A is registered, its offset T1 is below `currentReadOffset`, so `HiveContinuousPartitionFetcher` filters it out and it is never read. This can happen when two jobs load partitions concurrently.\n\nPreviously, A's unregistered directory was listed and the fetch failed until A was registered, so the offset did not move past it.\n\nPossible fix: in the streaming read, track already processed partitions so that a newly registered partition is still consumed when its time is below the current offset. Partitions below the configured start offset should still be skipped. If this is an accepted limitation, please document it for `create-time` order.",
+  "review_usage": {
+    "input_tokens": 30,
+    "output_tokens": 31010,
+    "cache_read_input_tokens": 382640,
+    "cache_creation_input_tokens": 184996,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 24,
+        "outputTokens": 24294,
+        "cacheReadInputTokens": 300180,
+        "cacheCreationInputTokens": 130204,
+        "webSearchRequests": 0,
+        "costUSD": 0.7938220000000001,
+        "thinkingTokens": 9373,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 130204
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 6716,
+        "cacheReadInputTokens": 82460,
+        "cacheCreationInputTokens": 54792,
+        "webSearchRequests": 0,
+        "costUSD": 0.589172,
+        "thinkingTokens": 1196,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 54792
+      }
+    },
+    "reported_cost_usd": 1.382994,
+    "estimated_cost_usd": null,
+    "duration_s": 113.0980277499184
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Once a partition is in the map, its time is never read again while the context is open. The old code re-read the modification time on every poll.",
+    "reasoning": "The review identifies both parts of the root cause. First, cached creation times in partValuesToCreateTime are never refreshed, so a rewritten or re-added partition keeps a stale time and a lookup join on the latest partition keeps serving the old one. Second, dropped partitions are never removed from the map and continue to be emitted, with a concrete explanation of the resulting failures.\n\nThe other three findings are a missing directory causing FileNotFoundException, the Short.MAX_VALUE listing cap, and data loss when registration order differs from modification-time order. Each describes a concrete failure mechanism. The registration-order one is an edge-case race but plausible, so none is counted as noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 598,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3198,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 598,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3198,
+          "webSearchRequests": 0,
+          "costUSD": 0.019054099999999997,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 161,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3198,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.019054099999999997,
+      "estimated_cost_usd": null,
+      "duration_s": 4.539
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "f5c5f9a1f37c",
+  "scoring_hash": "a95639b089bf",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Dropped partitions are never evicted from partValuesToCreateTime and are still emitted",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "HivePartitionFetcherContextBase.java:157 iterates partValuesToCreateTime.keySet(), not the names just listed at 138-142. The map is only cleared in close(). For a dropped partition, getPartition catches NoSuchObjectException and returns Optional.empty() (HiveLookupTableSource.java:315, HiveTableSource.java:388). The callers then throw 'Fetch partition fail' (HiveLookupTableSource.java:201-208 and 232-241, and HiveContinuousPartitionFetcher when the offset is >= the previous one). FileSystemLookupFunction retries with the same context and the same stale map, so all retries fail. The old code re-listed directories on each call. Retention jobs make this reachable, and a retainAll fixes it cheaply."
+      },
+      {
+        "title": "getFileStatus throws FileNotFoundException for a registered partition whose directory is missing, failing all discovery",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "HivePartitionFetcherContextBase.java:185 calls fs.getFileStatus with no guard, and the exception propagates out of the loop at 153-156. ContinuousHiveSplitEnumerator.java:153-155 rethrows any error as FlinkHiveException, so the job fails over and hits the same partition again after restart. The old directory walk never saw such partitions. HiveSourceFileEnumerator.createMRSplits explicitly tolerates this state ('it's possible a partition exists in metastore but the data has been removed'). One bad partition therefore blocks the whole table, and the fix is small."
+      },
+      {
+        "title": "Cached modification time is never refreshed for known partitions",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "The filter at HivePartitionFetcherContextBase.java:143-149 skips known partitions, so their time is read only once per open(). The old code re-read it on every poll, and FileSystemOptions.java:121-123 documents create-time as the folder modification time, which can change when files are added. The behavior change is real. However, the cache is deliberate ('remember the map from partition to its create time') and avoids a file status call for every partition on each poll. It only matters when an older partition is rewritten in place under create-time order. At most this merits a documentation note, not a change to the design."
+      },
+      {
+        "title": "Short.MAX_VALUE caps create-time discovery at 32767 partitions",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "HivePartitionFetcherContextBase.java:138-142 passes Short.MAX_VALUE as the maximum partition count. The replaced getFileStatusRecurse walk (HivePartitionUtils.java:219-249) had no limit, so this is a new regression for create-time order. Partitions beyond the cap are dropped with no error or log, so new data can be missed silently on large tables. The connector already uses (short) -1 to fetch everything (HiveCatalog.java:924, HivePartitionUtils.java:179), so the fix is trivial."
+      },
+      {
+        "title": "Partitions registered out of modification-time order can be skipped by the streaming read",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "HiveContinuousPartitionFetcher only keeps partitions whose offset is >= previousOffset, and ContinuousHiveSplitEnumerator.java:229-244 advances currentReadOffset to the maximum seen. A partition registered later with an older directory time is therefore filtered out. It needs a poll to land between two out-of-order registrations. The skip comes from the existing monotonic-offset design, which treats late partitions the same way in partition-time and partition-name order. Previously the unregistered directory made the job fail, which is the problem this commit fixes. The suggested fix means tracking all processed partitions in checkpointed state, a separate redesign that is out of scope here."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 4989,
+      "cache_read_input_tokens": 144741,
+      "cache_creation_input_tokens": 39392,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 4989,
+          "cacheReadInputTokens": 144741,
+          "cacheCreationInputTokens": 39392,
+          "webSearchRequests": 0,
+          "costUSD": 0.4438962,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1462,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 39392,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.4438962,
+      "estimated_cost_usd": null,
+      "duration_s": 40.491
+    }
+  },
+  "timestamp": "2026-12-24T20:29:50.290423+00:00"
+}

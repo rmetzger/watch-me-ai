@@ -1,10 +1,13 @@
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from flink_reviewer.backends import AgentResult, AgentTask
+from flink_reviewer.config import project_root
 from flink_reviewer.eval.audit import audit_review
 from flink_reviewer.eval.backends import EvalRequest, EvalResult, TokenUsage, _minimal_env
 from flink_reviewer.eval.mining import blame_ranges, is_prod_file, mine_pairs
@@ -12,6 +15,8 @@ from flink_reviewer.eval.models import SampleRunResult, UsageRecord, VariantConf
 from flink_reviewer.eval.multi_agent import MultiAgentReviewer, render_findings
 from flink_reviewer.eval.report import render_report
 from flink_reviewer.eval.validate import validate_pairs, write_eval_set
+from flink_reviewer.eval.worker_review import run_worker_review
+from flink_reviewer.git_worktree import read_commit_info
 
 
 def _concern(title: str) -> dict[str, Any]:
@@ -249,3 +254,73 @@ def test_mine_validate_and_write_set(tmp_path: Path) -> None:
     assert load_eval_set("mined", root=root).samples[0].split == "holdout"
     truth = json.loads((root / "eval" / "truth" / "FLINK-3.json").read_text(encoding="utf-8"))
     assert truth["fix_sha"] == fix
+
+
+def test_worker_review_uses_the_worker_prompts_and_format(tmp_path: Path) -> None:
+    class Worker:
+        name = "fake"
+
+        def __init__(self) -> None:
+            self.tasks: list[AgentTask] = []
+
+        def run(self, task: AgentTask) -> AgentResult:
+            self.tasks.append(task)
+            output: dict[str, Any] = {"coverage": [], "concerns": [], "dismissed": []}
+            if "summary" in task.schema["properties"]:
+                comment = {
+                    "path": "A.java",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "severity": "blocking",
+                    "category": "correctness",
+                    "body": "Wrong sum.",
+                    "confidence": 0.9,
+                }
+                output = {
+                    "decisions": [],
+                    "summary": "Adds a sum.",
+                    "verdict": "REQUEST_CHANGES",
+                    "risk": "low",
+                    "risk_reason": "Small.",
+                    "comments": [comment],
+                }
+            return AgentResult(output, task.model, 1.0, 1, 0.5, {"total": {"input_tokens": 7}})
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shas = []
+    for args in (
+        ["init", "-q"],
+        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "a"],
+        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "b"],
+    ):
+        if "commit" in args:
+            (repo / "A.java").write_text(f"sum {args[-1]}\n")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+        if "commit" in args:
+            head = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True
+            )
+            shas.append(head.stdout.decode().strip())
+    root = tmp_path / "root"
+    shutil.copytree(project_root() / "config", root / "config")
+    shutil.copytree(project_root() / "prompts", root / "prompts")
+    skill, variant = _skill(root)
+    backend = Worker()
+
+    result = run_worker_review(
+        root=root,
+        skill_path=skill,
+        variant=variant,
+        commit=read_commit_info(repo, shas[1], shas[0]),
+        workdir=repo,
+        repeat=1,
+        backend=backend,
+    )
+
+    assert result.text == "Adds a sum.\n\n## [blocking] `A.java:1`\n\nWrong sum."
+    assert result.reported_cost_usd == 1.5 and result.usage.input_tokens == 21
+    assert [t.model for t in backend.tasks] == ["m-spec", "m-spec", "m-judge"]
+    assert "sum b" in backend.tasks[0].prompt
+    assert "cannot run code, tests or git" in backend.tasks[0].system_prompt

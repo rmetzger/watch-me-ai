@@ -1,0 +1,90 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-35098",
+  "subsystem": "formats",
+  "split": "dev",
+  "introducing_sha": "cbda1f90faed90d6f6cbd9a7f16fecf004e1245d",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR converts the filters pushed into the filesystem source to ORC predicates, so the ORC format can skip stripes and row groups. The planner keeps its own filter above the scan. Pushing too little is therefore harmless, but any over-pruning silently loses rows.\n\nThe overall approach is sound and follows `OrcTableSource`, but the conversion is not yet safe to merge:\n\n- **Wrong results:** comparisons with the literal on the left are negated instead of mirrored. The predicate type also comes from the literal rather than the column.\n- **Regression:** `IS NOT NULL` on an unsupported type or a non-column operand now fails with an NPE when the split is opened.\n- **Date and timestamp pruning:** it depends on the client and TaskManagers sharing a time zone, and on sub-millisecond precision that ORC 1.5.6 statistics do not have.\n\nThe findings on literal type, time zone and timestamp precision depend partly on ORC 1.5.6 internals. I know these from the library but could not check its source here.\n\n**Tests:** the current tests miss these cases because row groups rarely contain only boundary values. Please add tests for:\n\n- literal-on-left comparisons, asserting the exact converted predicate\n- `IS NOT NULL` on an `ARRAY` or `BYTES` column\n- a `DOUBLE` column compared with an integer literal\n- a partitioned table with `p <> 1 OR x = 5`, because partition-column predicates are pushed to ORC although those columns are not in the file\n\n## [blocking] `flink-formats/flink-orc/src/main/java/org/apache/flink/orc/OrcFilters.java:61`\n\nThe reverse functions on lines 60-63 are the logical negation of the operator, not its mirror. With the literal on the left, `5 >= x` becomes `x < 5` and `4 <= y` becomes `y > 4`. A row group whose boundary value equals the literal (e.g. all `x = 5`) is then skipped, and its matching rows are silently lost. `lit > x` and `lit < x` become too loose, which turns into over-pruning under `NOT`.\n\nPlease mirror the operators, as `OrcTableSource#toOrcPredicate` does:\n\n- `GREATER_THAN`: `convertLessThan`\n- `GREATER_THAN_OR_EQUAL`: `convertLessThanEquals`\n- `LESS_THAN`: `convertGreaterThan`\n- `LESS_THAN_OR_EQUAL`: `convertGreaterThanEquals`\n\nThe existing `4 <= y` test probably passes only because the row group also contains larger values. A unit test on the converted predicate would catch this.\n\n## [blocking] `flink-formats/flink-orc/src/main/java/org/apache/flink/orc/OrcFilters.java:105`\n\n`convertIsNull` returns `null` for unsupported column types (ARRAY, MAP, ROW, BYTES, TIME) and for operands that are not plain columns, such as `UPPER(s) IS NOT NULL`. This method wraps that `null` in a non-null `Not`, so the null check in `createReader` does not catch it. When the split is opened, `Not.add` calls `pred.add(...)` on `null` and the job fails with a `NullPointerException`. Such queries worked before this change.\n\nPlease return `null` when the inner conversion fails, as `convertNot` does:\n\n```java\nOrcSplitReader.Predicate isNull = convertIsNull(callExp);\nreturn isNull == null ? null : new OrcSplitReader.Not(isNull);\n```\n\n## [blocking] `flink-formats/flink-orc/src/main/java/org/apache/flink/orc/OrcFilters.java:144`\n\nThe leaf type is taken from the literal, and the column type is ignored. For a `DOUBLE` column with `WHERE d > 5`, the literal stays an `INTEGER`, so the predicate becomes `NOT(d <= 5)` with type `LONG`. ORC converts the column statistics to the leaf type before comparing, and for `LONG` that truncates doubles. A row group with values 5.2 to 5.5 is seen as `[5, 5]`, `d <= 5` evaluates to YES, and the matching rows are skipped. `DECIMAL` columns compared with integer literals have the same problem.\n\nI know the truncation from ORC's `RecordReaderImpl#getBaseObjectForComparison` but could not check the 1.5.6 source here.\n\nPlease derive the leaf type from the `FieldReferenceExpression` and convert the literal to it only when that is lossless. Otherwise return `null`. The simplest safe version skips push-down when `toOrcType(column)` differs from `toOrcType(literal)`.\n\n## [suggestion] `flink-formats/flink-orc/src/main/java/org/apache/flink/orc/OrcFilters.java:246`\n\n`Date.valueOf` here and `Timestamp.valueOf` below run in the JVM that builds the plan, so they fix an epoch instant in that JVM's default time zone. The object is then serialized to the TaskManagers, where ORC 1.5.6 (from my knowledge of the library) materializes date and timestamp statistics in the TaskManager's default zone. If the two zones differ, `f = DATE '2020-01-01'` compares shifted instants. A row group containing only that date can be skipped, silently losing rows.\n\nPlease keep a zone-independent value in the serialized predicate (`LocalDate`/`LocalDateTime`, both serializable) and convert it to `Date`/`Timestamp` on the TaskManager, e.g. in `ColumnPredicate#castLiteral`.\n\n## [suggestion] `flink-formats/flink-orc/src/main/java/org/apache/flink/orc/OrcFilters.java:253`\n\nThe literal keeps its sub-millisecond digits, but timestamp statistics in ORC 1.5.6 only have millisecond precision (ORC-611, fixed in later releases; I could not check the 1.5.6 source here). If a row group's largest value is `05:20:00.000900`, its stored maximum is `05:20:00.000`. Then `g = TIMESTAMP '... 05:20:00.000900'` or `g > TIMESTAMP '... 05:20:00.000500'` looks out of range, and the row group with the match is skipped.\n\nPlease account for the truncated maximum, or do not push timestamp comparisons until ORC is upgraded. Truncating only the literal is not enough: `g > .000500` would become `NOT(g <= .000)`, which still prunes the group.",
+  "review_usage": {
+    "input_tokens": 54,
+    "output_tokens": 54945,
+    "cache_read_input_tokens": 1160377,
+    "cache_creation_input_tokens": 285468,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 46,
+        "outputTokens": 41584,
+        "cacheReadInputTokens": 1014273,
+        "cacheCreationInputTokens": 219689,
+        "webSearchRequests": 0,
+        "costUSD": 1.3961153000000002,
+        "thinkingTokens": 22182,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 219689
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 13361,
+        "cacheReadInputTokens": 146104,
+        "cacheCreationInputTokens": 65779,
+        "webSearchRequests": 0,
+        "costUSD": 0.8227047999999999,
+        "thinkingTokens": 6272,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 65779
+      }
+    },
+    "reported_cost_usd": 2.2188201,
+    "estimated_cost_usd": null,
+    "duration_s": 212.27787179197185
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "The reverse functions on lines 60-63 are the logical negation of the operator, not its mirror. With the literal on the left, `5 >= x` becomes `x < 5` and `4 <= y` becomes `y > 4`.",
+    "reasoning": "The first blocking finding names the exact root cause: the reverse converters in the FILTERS map negate the operator instead of mirroring it for literal-first comparisons. It explains that row groups holding boundary values are skipped and rows are silently lost, and it proposes the correct mirrored mappings.\n\nThere are five distinct findings:\n1. Negation instead of mirroring, which is the ground-truth bug.\n2. An NPE from IS NOT NULL wrapping a null inner predicate in Not. This is a concrete, plausible defect.\n3. Leaf type taken from the literal instead of the column. This is a plausible correctness defect with a concrete mechanism, though it relies partly on ORC internals.\n4. Time-zone dependence of date and timestamp literals. The review says it rests on library knowledge it could not verify, so it is counted as speculative.\n5. Sub-millisecond timestamp statistics precision. This also depends on unverified ORC 1.5.6 behaviour, so it is counted as speculative.\n\nThe test-request list and the summary are not counted as separate findings. Two findings (4 and 5) are counted as likely noise because they are unverified.",
+    "total_findings": 5,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 629,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3417,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 629,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3417,
+          "webSearchRequests": 0,
+          "costUSD": 0.0202401,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3417,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0202401,
+      "estimated_cost_usd": null,
+      "duration_s": 4.41
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "1d9529977f0d",
+  "scoring_hash": "0c3213ce1435",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T20:34:16.167047+00:00"
+}

@@ -1,0 +1,145 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23025",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "ec9b0c5b60290697769415eb3e1b1ed2052460ac",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR adds an optional buffering layer to the `upsert-kafka` sink. It keeps the last change per key and flushes on size, on an interval, and on checkpoint. The overall design is sound: the buffer is flushed before the producer snapshots, buffer access is synchronized, and metadata columns are covered by the consumed data type.\n\nThe main problem is object reuse. The copy condition is inverted, and the buffer key is projected from the uncopied row. With `pipeline.object-reuse` enabled, either one can silently write wrong or missing updates to Kafka, and both need fixing. In addition, a failed flush during `close()` leaks the Kafka producer, and the timer keeps re-wrapping an earlier failure.\n\nThe new tests do not cover object reuse, timer-triggered flushes or failure during close. A test that reuses one `BinaryRowData` instance with a string key would catch both object reuse bugs.\n\n## [blocking] `flink-connectors/flink-connector-kafka/src/main/java/org/apache/flink/streaming/connectors/kafka/table/BufferedUpsertSinkFunction.java:134`\n\nThe object reuse condition is inverted. With `pipeline.object-reuse` enabled, a chained upstream operator may emit the same `RowData` instance for successive records, but this branch picks `Function.identity()`. Several entries in `reduceBuffer` then point to the same mutable row, so a flush writes the last row's contents repeatedly and loses the updates for the other keys. `changeFlag` also modifies the upstream operator's object. With object reuse disabled, every row is copied needlessly.\n\nPlease swap the branches, as `JdbcDynamicOutputFormatBuilder` does:\n\n```java\ngetRuntimeContext().getExecutionConfig().isObjectReuseEnabled()\n        ? typeSerializer::copy\n        : Function.identity();\n```\n\nWithout a copy, `changeFlag` changes the row kind of the incoming object. If that is a concern, always copying is also safe.\n\n## [blocking] `flink-connectors/flink-connector-kafka/src/main/java/org/apache/flink/streaming/connectors/kafka/table/BufferedUpsertSinkFunction.java:237`\n\nThe key is extracted from the original `row`, not from the copy. `createProjectedRow` only stores what the field getters return, and for a `BinaryRowData` input `getString` returns a view onto the row's memory segments. With object reuse enabled and a STRING primary key, the next record overwrites that memory and changes keys already stored in the `HashMap`. Later updates for the same key can then miss the existing entry, leaving two entries that are emitted in arbitrary order, so a stale value can win in Kafka. This remains even after the `valueCopier` condition is fixed.\n\nPlease copy first and extract the key from the copy:\n\n```java\nRowData value = valueCopier.apply(row);\nRowData key = keyExtractor.apply(value);\n```\n\n## [suggestion] `flink-connectors/flink-connector-kafka/src/main/java/org/apache/flink/streaming/connectors/kafka/table/BufferedUpsertSinkFunction.java:207`\n\nIf this flush fails, `producer.close()` is never called. When an earlier flush failed (for example on a Kafka send error), `batchCount` stays above 0. During failover `close()` then calls `flush()`, which throws again, and the exception leaves the method before line 211. `closed` is already `true`, so a second `close()` does not help. The `KafkaProducer`, with its network thread and buffer memory, leaks in the TaskManager on each such restart.\n\nPlease call `producer.close()` in a `finally` block, for example by wrapping the flush in `try { ... } finally { producer.close(); }`, and keep the flush error as the primary exception.\n\n## [nit] `flink-connectors/flink-connector-kafka/src/main/java/org/apache/flink/streaming/connectors/kafka/table/BufferedUpsertSinkFunction.java:150`\n\nAfter a failed timer flush, each later tick calls `flush()`, where `checkFlushException()` throws a new `RuntimeException` wrapping the previous `flushException`. That wrapper is stored here again, so the cause chain grows by one level per interval until a record or checkpoint reports the failure. With a short interval and idle input, the resulting exception becomes very deep and hard to log or serialize.\n\nPlease keep only the first failure, for example by running the flush only when `!closed && flushException == null`. The wrapper's message at line 272 also says \"Writing records to JDBC failed.\" and should mention Kafka.",
+  "review_usage": {
+    "input_tokens": 32,
+    "output_tokens": 41439,
+    "cache_read_input_tokens": 642010,
+    "cache_creation_input_tokens": 253004,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 28,
+        "outputTokens": 35648,
+        "cacheReadInputTokens": 589680,
+        "cacheCreationInputTokens": 196229,
+        "webSearchRequests": 0,
+        "costUSD": 1.20042,
+        "thinkingTokens": 18813,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 196229
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 4,
+        "outputTokens": 5791,
+        "cacheReadInputTokens": 52330,
+        "cacheCreationInputTokens": 56775,
+        "webSearchRequests": 0,
+        "costUSD": 0.5805020000000001,
+        "thinkingTokens": 1799,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 56775
+      }
+    },
+    "reported_cost_usd": 1.7809220000000001,
+    "estimated_cost_usd": null,
+    "duration_s": 131.57910845801234
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "The object reuse condition is inverted. With `pipeline.object-reuse` enabled, a chained upstream operator may emit the same `RowData` instance for successive records, but this branch picks `Function.identity()`.",
+    "reasoning": "The first blocking finding names the exact root cause: the valueCopier selection in BufferedUpsertSinkFunction is inverted. It also explains the failure mechanism (buffer entries point to the same mutable row, so flushes write duplicated data and lose updates for other keys) and gives the correct fix of swapping the branches.\n\nThere are four findings:\n1. Inverted copy condition. This is the ground-truth bug.\n2. Key extracted from the uncopied row. This is a plausible real defect under object reuse with string keys.\n3. Producer leak when flush fails in close(). This is a plausible real defect.\n4. Repeated exception wrapping on timer ticks, with a JDBC wording error in the message. It is a minor nit but describes a concrete behaviour, so it is borderline; I count it as noise because it only affects the shape of an error that has already occurred.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 529,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2648,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 529,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2648,
+          "webSearchRequests": 0,
+          "costUSD": 0.0161641,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2648,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0161641,
+      "estimated_cost_usd": null,
+      "duration_s": 3.945
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "b2262e338c2d",
+  "scoring_hash": "d9aa1d486406",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Object reuse condition for valueCopier is inverted (BufferedUpsertSinkFunction:134)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "BufferedUpsertSinkFunction.java:133-136 uses Function.identity() when object reuse is enabled and copies when it is disabled. OperatorChain.java:678-684 uses the non-copying ChainingOutput exactly when reuse is enabled, so buffered rows can alias a mutated instance. Upstream operators do reuse rows: GroupAggFunction.java:121 keeps one JoinedRowData resultRow, and SortOperator.java:106-109 collects one reused BinaryRowData. Several reduceBuffer entries then point to the last row, and updates are silently lost. JdbcDynamicOutputFormatBuilder.java:149-151 has the branches the right way round."
+      },
+      {
+        "title": "Buffer key is projected from the uncopied row (BufferedUpsertSinkFunction:237)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Line 237 extracts the key from `row` before the copy at line 238. createProjectedRow (DynamicKafkaSerializationSchema.java:195) stores the field getter result without copying. For BinaryRowData, getString (BinaryRowData.java:324-328) goes through BinarySegmentUtils.readStringData (lines 1065-1082), which returns BinaryStringData.fromAddress, a view on the row's segments. With object reuse on, an upstream operator that reuses a BinaryRowData (e.g. SortOperator.java:106-109) overwrites keys already in the HashMap. That breaks per-key deduplication, and fixing the valueCopier condition alone does not solve it. The fix is a trivial reorder."
+      },
+      {
+        "title": "producer.close() is skipped when the flush in close() fails, leaking the Kafka producer (BufferedUpsertSinkFunction:207)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In close(), lines 202-208 rethrow a flush failure before producer.close() at line 211. `closed` was already set at line 195, so a retry does nothing. After a failed timer flush, flushException is never cleared and batchCount stays above 0, so the flush at line 204 always throws through checkFlushException (lines 248, 270-273). AbstractUdfStreamOperator.java:106-118 sets functionsClosed before closing the function, so dispose() does not close it again. FlinkKafkaProducer.close() (lines 919-967) is what closes the KafkaProducer, even on errors, and it is never reached. The producer's thread and buffers leak on each such failover."
+      },
+      {
+        "title": "Timer re-wraps the earlier flushException on each tick, and the message says JDBC (BufferedUpsertSinkFunction:150, 272)",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "The timer task (lines 143-154) keeps running after a failure. flush() calls checkFlushException() (line 248), which throws a new RuntimeException wrapping flushException (line 272), and line 150 stores that wrapper again, so the cause chain grows by one per interval. The next record (line 235) or checkpoint (line 219) reports the failure and ends the growth, so the impact is normally just a longer stack trace. The 'JDBC' text at line 272 is a wrong but cosmetic message. The review itself rates this a nit."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 5666,
+      "cache_read_input_tokens": 190241,
+      "cache_creation_input_tokens": 50751,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 5666,
+          "cacheReadInputTokens": 190241,
+          "cacheCreationInputTokens": 50751,
+          "webSearchRequests": 0,
+          "costUSD": 0.5574082,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1484,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 50751,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.5574082,
+      "estimated_cost_usd": null,
+      "duration_s": 45.602
+    }
+  },
+  "timestamp": "2026-12-24T20:29:55.297909+00:00"
+}

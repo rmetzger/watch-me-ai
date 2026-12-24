@@ -1,0 +1,145 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-17440",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "693cb6adc42d75d1db720b45013430a4c6817d4a",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR adds `initializeState(ChannelStateReader)` to result partitions and subpartitions, so that in-flight output data can be restored for unaligned checkpoints. It calls this from `StreamTask.beforeInvoke()`, for now with a `NO_OP` reader.\n\nThe overall structure is reasonable, and the empty-state path returns its buffers correctly. One regression takes effect immediately: State Processor API writes now fail, because `SavepointEnvironment.getAllWriters()` throws.\n\nThe other three findings are latent while the reader is `NO_OP`, but they are in the recovery logic this PR introduces and should be fixed before a real reader is connected:\n- Output is restored after the operators are opened, so newly emitted records can get ahead of recovered data.\n- The last recovered buffer is not announced to the consumer.\n- A network buffer leaks if the state reader fails.\n\n## [blocking] `flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:439`\n\nThis breaks writing savepoints with the State Processor API. `BoundedOneInputStreamTaskRunner` runs `new BoundedStreamTask<>(env, values, out).invoke()` with a `SavepointEnvironment`, and `BoundedStreamTask` inherits this `beforeInvoke()`. `SavepointEnvironment.getAllWriters()` throws `UnsupportedOperationException`, so the `writers != null` check is never reached and every bootstrap task fails before it processes any input.\n\nSuggested fix: make `SavepointEnvironment.getAllWriters()` return an empty array (`new ResultPartitionWriter[0]`), since such a task has no network outputs.\n\n## [suggestion] `flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:443`\n\nThe output state is restored after `initializeStateAndOpenOperators(...)`. If an operator emits a record or watermark in `initializeState()` or `open()`, that output is already in the subpartition queue, and the older recovered buffers are appended behind it.\n\nOnce a real reader replaces `NO_OP`, this reorders data. It can also place recovered buffers behind a `BufferConsumer` that the `RecordWriter` has not finished yet. That trips the `checkState` in `PipelinedSubpartition.pollBuffer()` (\"an unfinished bufferConsumer can not be at the head\"), or splits a record that spans buffers.\n\nSuggested fix: run this loop before `operatorChain.initializeStateAndOpenOperators(...)`, so recovered data is always first in the queue.\n\n## [suggestion] `flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/PipelinedSubpartition.java:104`\n\nIf a read view is already attached, the last (or only) recovered buffer is not announced to it. `add()` runs while the buffer is unfinished, so `shouldNotifyDataAvailable()` counts zero finished buffers, and `bufferBuilder.finish()` sends no notification.\n\nWith buffer timeout `0` or `-1` there is no `OutputFlusher`. The recovered records then stay in the queue until the task happens to emit something else to this subpartition, which may be much later. For timeout `0`, users expect immediate delivery.\n\nSuggested fix: call `bufferBuilder.finish()` before `add(bufferConsumer)`, and call `flush()` once after the loop. Swapping the two calls is not enough on its own, because `BufferConsumer.isFinished()` reads a cached position that is only refreshed by `build()`.\n\n## [suggestion] `flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/PipelinedSubpartition.java:100`\n\nIf `readOutputData` throws (it declares `IOException`, e.g. for a corrupt or unreadable state file), the buffer requested above is neither queued nor closed. Releasing the partition does not find it, and `LocalBufferPool.lazyDestroy()` only returns segments that are in `availableMemorySegments`. The TaskManager therefore loses one network segment on every failed restore attempt, and restarts add up.\n\nSuggested fix: close `bufferConsumer` when the read fails, for example with a `try`/`catch` that closes it and rethrows.",
+  "review_usage": {
+    "input_tokens": 50,
+    "output_tokens": 38041,
+    "cache_read_input_tokens": 1138181,
+    "cache_creation_input_tokens": 258083,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 44,
+        "outputTokens": 36308,
+        "cacheReadInputTokens": 1046241,
+        "cacheCreationInputTokens": 203126,
+        "webSearchRequests": 0,
+        "costUSD": 1.2802961,
+        "thinkingTokens": 11942,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 203126
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 7869,
+        "cacheReadInputTokens": 91940,
+        "cacheCreationInputTokens": 54957,
+        "webSearchRequests": 0,
+        "costUSD": 0.615448,
+        "thinkingTokens": 2807,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 54957
+      }
+    },
+    "reported_cost_usd": 1.8957441,
+    "estimated_cost_usd": null,
+    "duration_s": 324.7008908749558
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "If `readOutputData` throws (it declares `IOException`, e.g. for a corrupt or unreadable state file), the buffer requested above is neither queued nor closed.",
+    "reasoning": "The fourth finding identifies the exact ground-truth root cause in PipelinedSubpartition: a failing readOutputData leaves the requested buffer neither closed nor queued, leaking a network segment from the pool. It also proposes the right fix, closing the BufferConsumer on failure. The other three findings (the SavepointEnvironment exception, restore ordering after operator open, and the missing data-available notification) are concrete, with stated failure mechanisms. None is stylistic or pedantic. They were not independently verified against the code, but none appears to be noise.",
+    "total_findings": 4,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 416,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2601,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 416,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2601,
+          "webSearchRequests": 0,
+          "costUSD": 0.0148461,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2601,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0148461,
+      "estimated_cost_usd": null,
+      "duration_s": 3.274
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "8354bc28cc3b",
+  "scoring_hash": "54e081c4cb57",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "SavepointEnvironment.getAllWriters() throws, breaking State Processor API writes",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamTask.java:439 calls getEnvironment().getAllWriters() unconditionally, so the null check at line 440 cannot help. SavepointEnvironment.java:241-242 throws UnsupportedOperationException. BoundedOneInputStreamTaskRunner.java:76 runs new BoundedStreamTask<>(env, values, out).invoke() with that environment. BoundedStreamTask overrides init/processInput/cancelTask/cleanup but not beforeInvoke. StreamTask.java:439 is the only production caller of getAllWriters(), so this commit introduces the failure, and it hits every bootstrap write immediately."
+      },
+      {
+        "title": "Output state restored after operators are opened, so newly emitted records can precede recovered data",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamTask.java:437 runs initializeStateAndOpenOperators before the writer.initializeState loop at lines 439-445. OperatorChain.java:290-295 calls initializeState() and open() on each operator, and nothing there prevents emission to the RecordWriter. PipelinedSubpartition.initializeState appends to the tail of the queue (lines 104 and 134), so recovered buffers land behind anything already emitted. An unfinished RecordWriter buffer at the head with more buffers behind it also trips the checkState at PipelinedSubpartition.java:193. It is latent while the reader is NO_OP, but it violates the ordering this commit sets out to guarantee, and moving the loop earlier is a cheap fix."
+      },
+      {
+        "title": "Last recovered buffer is not announced to an already attached read view",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "The mechanism is real. PipelinedSubpartition.java:104-105 adds the buffer before finish(), getNumberOfFinishedBuffers (lines 408-419) does not count a lone buffer whose cached position is unfinished, and finish() sends no notification. RecordWriter.java:98-99 creates no OutputFlusher for timeout 0 or -1. The impact is only a bounded delay: no data is lost, the default flusher covers normal configurations, and any later record or checkpoint barrier added to the queue makes the finished count 1 and triggers the notification (lines 137 and 397-400). The comment at lines 411-413 explicitly accepts that a single finished buffer may sit until the next flush. It is also latent with the NO_OP reader."
+      },
+      {
+        "title": "Network buffer leaks if readOutputData throws",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PipelinedSubpartition.java:98-100 requests a segment and creates the consumer, then calls readOutputData, which declares IOException, with no try/finally. On an exception the consumer is neither queued nor closed, so release() (lines 160-163) cannot find it. LocalBufferPool.lazyDestroy (lines 338-341) returns only the segments in availableMemorySegments, and an outstanding segment comes back only through recycle() (lines 284-292), which is never called here. The global pool therefore loses one segment per failed restore, and restarts accumulate the loss. It is latent until a real reader is connected, but it is a real resource leak in the new code with a trivial fix."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 5695,
+      "cache_read_input_tokens": 144804,
+      "cache_creation_input_tokens": 74133,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 5695,
+          "cacheReadInputTokens": 144804,
+          "cacheCreationInputTokens": 74133,
+          "webSearchRequests": 0,
+          "costUSD": 0.7359568000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 2009,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 74133,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.7359568000000001,
+      "estimated_cost_usd": null,
+      "duration_s": 45.076
+    }
+  },
+  "timestamp": "2026-12-24T20:39:00.251950+00:00"
+}

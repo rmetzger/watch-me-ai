@@ -23,6 +23,7 @@ commits, measuring **recall**, **noise**, **wall time**, and **cost per review**
   - `custom-flink-review-multi/`: multi-agent review (`shared.md`, `specialists/*.md`,
     `judge.md`), see [`MULTI_AGENT.md`](MULTI_AGENT.md)
 - `variants/*.toml` — the first 9 variants (`3 skills × {claude-opus-5-6, claude-sonnet-5-6, gemini-helium-high}`).
+  `pipeline = "worker"` (`worker-multi-flink`) runs the website's own review code.
 - `runs/` — output directories (`<variant>/<sample>.r<repeat>.json` + `report.md`).
 
 ## Usage

@@ -1,4 +1,7 @@
-"""Review pipeline v1: context -> one deep-review pass -> anchor validation -> verdict.
+"""Review pipeline: context -> review -> anchor validation -> verdict.
+
+The review is one agent with a prompt or skill file, or, if ``review.skill`` is a
+directory, several specialists and a judge (``multi_agent.py``).
 
 The reviewer's input depends only on (snapshot, SHAs, variant), so reviews are
 reproducible and usable for evaluation. Human review comments from the
@@ -19,10 +22,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from flink_reviewer import __version__
-from flink_reviewer.backends import AgentTask, Backend
+from flink_reviewer.backends import AgentResult, AgentTask, Backend
 from flink_reviewer.config import Config, project_root
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.review.diff import DiffFile, excerpt, parse_diff, render_numbered
+from flink_reviewer.review.multi_agent import run_multi_agent
 from flink_reviewer.review.schema import (
     ModelOutput,
     Review,
@@ -69,7 +73,7 @@ def review_path(config: Config, number: int, head_sha: str) -> Path:
 
 def variant_hash(config: Config, prompt_dir: Path) -> str:
     """Identity of the reviewer setup: backend, models, review settings, prompts,
-    and the skill file if one is set."""
+    and the skill if one is set."""
     digest = hashlib.sha256()
     digest.update(config.backend.model_dump_json().encode())
     digest.update(config.models.model_dump_json().encode())
@@ -78,7 +82,7 @@ def variant_hash(config: Config, prompt_dir: Path) -> str:
         digest.update(path.relative_to(prompt_dir).as_posix().encode())
         digest.update(path.read_bytes())
     if config.review.skill:
-        digest.update(skill_path(config).read_bytes())
+        digest.update(skill_hash(skill_path(config)).encode())
     return digest.hexdigest()[:16]
 
 
@@ -89,17 +93,59 @@ def skill_path(config: Config) -> Path:
 
 
 def skill_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    """Hash of a skill file, or of all Markdown files in a skill directory."""
+    if not path.is_dir():
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    digest = hashlib.sha256()
+    for file in sorted(path.rglob("*.md")):
+        digest.update(file.relative_to(path).as_posix().encode() + b"\0")
+        digest.update(file.read_bytes() + b"\0")
+    return digest.hexdigest()[:12]
 
 
 def system_prompt(config: Config, prompt_dir: Path) -> str:
     """``system.md`` of the prompt set, or ``skill.md`` with the skill inserted."""
     if not config.review.skill:
         return (prompt_dir / "system.md").read_text()
-    wrapper = (prompt_dir / "skill.md").read_text()
+    return _insert_skill(prompt_dir / "skill.md", skill_path(config).read_text())
+
+
+def _insert_skill(wrapper_file: Path, skill: str) -> str:
+    wrapper = wrapper_file.read_text()
     if SKILL_MARKER not in wrapper:
-        raise ValueError(f"{prompt_dir / 'skill.md'} has no {SKILL_MARKER} marker")
-    return wrapper.replace(SKILL_MARKER, skill_path(config).read_text().strip())
+        raise ValueError(f"{wrapper_file} has no {SKILL_MARKER} marker")
+    return wrapper.replace(SKILL_MARKER, skill.strip())
+
+
+def run_reviewer(config: Config, prompt: str, workdir: Path, backend: Backend) -> AgentResult:
+    """The model part of a review; the output matches ``ModelOutput``."""
+    prompt_dir = config.paths.prompts_dir / config.review.prompt_set
+    timeout_s = config.review.timeout_min * 60
+    if config.review.skill and skill_path(config).is_dir():
+        return run_multi_agent(
+            backend,
+            skill_dir=skill_path(config),
+            specialist_prompt=lambda skill: _insert_skill(prompt_dir / "specialist.md", skill),
+            judge_prompt=lambda skill: _insert_skill(prompt_dir / "skill.md", skill),
+            prompt=prompt,
+            workdir=workdir,
+            model=config.models.review,
+            judge_model=config.models.verify,
+            effort=config.review.effort,
+            timeout_s=timeout_s,
+            cache_dir=config.paths.cache_dir / "review-stages",
+        )
+    return backend.run(
+        AgentTask(
+            system_prompt=system_prompt(config, prompt_dir),
+            prompt=prompt,
+            workdir=workdir,
+            schema=output_json_schema(),
+            model=config.models.review,
+            effort=config.review.effort,
+            timeout_s=timeout_s,
+        )
+    )
 
 
 def build_prompt(snapshot: dict[str, Any], files: list[DiffFile], base_sha: str) -> str:
@@ -178,17 +224,8 @@ def review_pr(
     prompt_dir = config.paths.prompts_dir / config.review.prompt_set
     with review_lock(config.paths.cache_dir):
         worktree = mirror.checkout(head_sha, config.paths.cache_dir / "worktrees" / "review")
-        task = AgentTask(
-            system_prompt=system_prompt(config, prompt_dir),
-            prompt=build_prompt(snapshot, files, base_sha),
-            workdir=worktree,
-            schema=output_json_schema(),
-            model=config.models.review,
-            effort=config.review.effort,
-            timeout_s=config.review.timeout_min * 60,
-        )
         started_at = datetime.now(UTC)
-        result = backend.run(task)
+        result = run_reviewer(config, build_prompt(snapshot, files, base_sha), worktree, backend)
     output = ModelOutput.model_validate(result.output)
 
     anchors = {f.path: f.anchors for f in files}

@@ -91,6 +91,26 @@ from the specialists. Code, prompts and results are in the closed PR #24, branch
 `verify-per-finding`. That includes the Opus judge's results on 38 further dev bugs, the
 baseline for a run with Opus in every stage.
 
+## The review as the worker runs it
+
+The worker's agents get the PR and its numbered diff, can only read files (no git), and the
+judge writes the website's format (inline comments, verdict, risk). The variant
+`worker-multi-flink` (`pipeline = "worker"`) runs exactly that code on an eval set. On the 40
+tuning bugs (run `20261224-bugs_mined-worker`), one run each:
+
+| | Eval pipeline (git) | Worker |
+| --- | ---: | ---: |
+| Caught | 37 of 40 | 36 of 40 |
+| Findings accepted (24 bugs) | 98 of 105 (93%) | 89 of 112 (79%) |
+| Findings refuted | 1 | 4 |
+| Cost per review | $2.03 | $2.22 |
+| Time per review (median) | 124 s | 134 s |
+
+Recall carries over, the low noise doesn't fully. For comparison, the old single skill had
+72% accepted on these bugs, in the eval pipeline. Most of the rejected points are real but not
+worth a change. A few are in the summary, where `prompts/default/skill.md` asks for
+design-level concerns. A wrapper written for the judge is the next thing to try.
+
 ## Comparison with human reviewers
 
 103 reviews from reviews.rmetzger.de (2026-11-24, an earlier prompt) were compared with the
@@ -129,5 +149,4 @@ the new skill on these PRs would.
   new variant. Labels from Robert on some 50 findings would settle it.
 - The models may have seen Flink's fixes in training. That affects both variants.
 - No clean commits were tested, so the rate of findings on bug-free PRs is unknown.
-- `review --skill` and the website still take a single skill file. The multi-agent review
-  only runs in the eval harness so far.
+- The worker version was only scored on tuning bugs, not on held-out ones.

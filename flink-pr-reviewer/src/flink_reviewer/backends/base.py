@@ -11,6 +11,10 @@ class BackendError(RuntimeError):
     pass
 
 
+class BackendTimeoutError(BackendError):
+    """The run took longer than ``AgentTask.timeout_s``."""
+
+
 class UsageLimitError(BackendError):
     """The provider refused the run for now (usage limit, rate limit, overload)."""
 

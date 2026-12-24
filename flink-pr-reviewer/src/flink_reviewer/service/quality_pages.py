@@ -6,7 +6,13 @@ from flink_reviewer.config import Config
 from flink_reviewer.eval.models import GroundTruth, SampleRunResult
 from flink_reviewer.review.schema import Review
 from flink_reviewer.service.pages import escape, markdown, page, tile
-from flink_reviewer.service.quality import CUSTOM_SKILL, LabelCheck, Quality, Score
+from flink_reviewer.service.quality import (
+    CUSTOM_SKILL,
+    EARLIER_SKILLS,
+    LabelCheck,
+    Quality,
+    Score,
+)
 
 JIRA = "https://issues.apache.org/jira/browse/"
 _VERDICT = {
@@ -28,8 +34,8 @@ def quality_page(quality: Quality, config: Config) -> str:
     if quality.skill_text:
         source = f" (<a href='{escape(repo_url)}/{CUSTOM_SKILL}'>on GitHub</a>)" if repo_url else ""
         parts.append(
-            f"<h2 id='skill'>The review skill</h2>\n<p>These are the full instructions the model "
-            f"gets for reviewing Flink code{source}. A short wrapper adds the output format.</p>\n"
+            f"<h2 id='skill'>The review skill</h2>\n<p>These are the full instructions the models "
+            f"get for reviewing Flink code{source}. A short wrapper adds the output format.</p>\n"
             f"<pre class='wrap'>{escape(quality.skill_text.strip())}</pre>"
         )
     if quality.headline:
@@ -41,6 +47,7 @@ def _headline(quality: Quality, score: Score, config: Config) -> str:
     total = score.size()
     caught, partial, missed = (score.count(v) for v in _VERDICT)
     model, day = escape(score.model), score.finished.date().isoformat()
+    judge = f", with a final check by {escape(score.final_model)}" if score.final_model else ""
     if score.matches(config):
         usage = "New reviews on this site use the same skill and model."
     else:
@@ -64,7 +71,7 @@ reviewer isn't told that there is a bug. Then we check whether its review points
 {tile(f"{score.noise:.1f}", "noise findings per review")}
 </div>
 {_bar(caught, partial, missed)}
-<p>Measured on {day} with <a href="#skill">our Flink review skill</a> on {model}.
+<p>Measured on {day} with <a href="#skill">our Flink review skill</a> on {model}{judge}.
 A review takes {score.seconds:.0f} seconds on average{cost}. {usage}</p>
 {_subsets(quality, score)}
 <h2>What the numbers don't show</h2>
@@ -77,7 +84,8 @@ the reviewer raises false alarms on good pull requests.</li>
 <li>The fixes are public, so the models may have seen some of them in training.</li>
 <li>Each bug was reviewed once. A second run would give slightly different numbers.</li>
 <li>In the test the model reviews a commit and can use git. On this site it gets the pull
-request's diff and can only read files.</li>
+request's diff and can only read files. In a smaller test with these limits it caught about as many
+bugs, but raised more points that weren't worth acting on.</li>
 </ul>"""
 
 
@@ -145,8 +153,9 @@ def _comparison(scores: tuple[Score, ...]) -> str:
         for s in scores
     )
     return f"""<h2>Compared with other skills</h2>
-<p>The same {scores[0].size()} bugs, reviewed with our skill (custom-flink-review) and with two
-general-purpose ones, on three models. With so few bugs, a difference of one or two is chance.</p>
+<p>The same {scores[0].size()} bugs, reviewed with the first version of our skill
+(custom-flink-review, a single agent) and with two general-purpose ones, on three models.
+With so few bugs, a difference of one or two is chance.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Skill</th><th>Model</th><th>Caught</th><th>Partly</th><th>Missed</th>
 <th>Noise per review</th><th>Cost per review</th></tr></thead>
@@ -244,6 +253,8 @@ def review_note(review: Review, score: Score | None) -> str:
             f"Reviewed with {link}our Flink review skill</a>, but not with the exact version, "
             "model and effort we tested."
         )
+    if review.meta.skill in EARLIER_SKILLS:
+        return f"Reviewed with an earlier version of {link}our Flink review skill</a>."
     if review.meta.skill:
         return f"Reviewed with a skill that our {link}quality tests</a> don't cover."
     return f"Reviewed with a prompt that our {link}quality tests</a> don't cover."

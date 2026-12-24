@@ -1,0 +1,175 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-26766",
+  "subsystem": "state",
+  "split": "dev",
+  "introducing_sha": "4c402a3ad6d5f9c5378d222f41d92d129b5cbcfa",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR adds the internal `StateChangelog` API (writer, factory, handle, sequence number), a stream-based handle, and an in-memory implementation loaded through SPI. The overall API shape looks reasonable, and nothing in production uses it yet.\n\nThe main concerns are in `StateChangelogHandleStreamImpl`:\n- `getIntersection` ignores the handle's own key-group range, which breaks rescaling. This should be fixed before merging.\n- Discarding an unregistered handle throws an NPE and leaks its files.\n- The change iterator leaks readers.\n- The fallback shared-state key is not a stable identity.\n\nNone of this class is covered by the added tests. Unit tests for intersection, discard before registration, and iteration over several handles would have caught most of these.\n\nFollow-ups needed before a backend can use this API (not blocking here):\n- `MetadataV2V3SerializerBase` does not know the new handle type.\n- The in-memory writer and handle throw `UnsupportedOperationException` from `confirm`/`reset` and from the `KeyedStateHandle` methods that checkpointing calls.\n\n## [blocking] `flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/StateChangelogHandleStreamImpl.java:73`\n\nThe parameter `keyGroupRange` shadows the field, so this intersects the argument with itself and always returns the requested range. For example, a handle covering `[0,63]` that is asked for `[64,127]` returns a non-null handle claiming `[64,127]` instead of `null`. On rescaling, `StateAssignmentOperation` adds every non-null result, so subtasks would receive changelogs for key groups they don't own, with a wrong range on the handle.\n\nSuggested fix:\n```java\nKeyGroupRange offsets = this.keyGroupRange.getIntersection(keyGroupRange);\n```\nA small unit test with disjoint and partially overlapping ranges would be useful too.\n\n## [suggestion] `flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/StateChangelogHandleStreamImpl.java:121`\n\n`stateRegistry` is transient and only set in `registerSharedStates`. If the handle is discarded before registration (for example, the checkpoint is aborted or declined), or if it is a deserialized or `getIntersection` copy that was never registered, this throws a `NullPointerException`. The underlying changelog files are then never deleted.\n\nPlease handle the unregistered case as `IncrementalRemoteKeyedStateHandle#discardState` does: if `stateRegistry == null`, discard the stream handles directly (e.g. with `StateUtil.bestEffortDiscardAllStateObjects`), otherwise unregister the references.\n\n## [suggestion] `flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/StateChangelogHandleStreamImpl.java:104`\n\n`current` is overwritten without closing the exhausted iterator, and `close()` only closes the last one. With two or more stream handles and a reader whose iterators hold open input streams, every stream except the last leaks on each restore.\n\nPlease call `current.close()` before assigning the next iterator. `close()` throws `Exception`, so the `catch` needs widening as well.\n\n## [suggestion] `flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/StateChangelogHandleStreamImpl.java:141`\n\n`System.identityHashCode` is neither unique nor stable across deserialization, so it is not a safe registry key for other `StreamStateHandle` types (e.g. from a custom checkpoint storage):\n\n- Two instances that refer to the same physical state get separate reference counts, so discarding one checkpoint deletes data another still needs.\n- If two unrelated handles collide, `SharedStateRegistry#registerReference` treats the second as a duplicate and deletes its live data.\n\nBoth cases lose state silently. Could this branch throw for unsupported handle types, or could the key come from a stable ID stored alongside the handle?\n\n## [suggestion] `flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/inmemory/InMemoryStateChangelogWriter.java:88`\n\nThe lambda is empty, so `truncate` does nothing. After `truncate(to)`, a `persist(from)` with `from < to` still returns the truncated changes, and memory is never freed. This contradicts the `StateChangelogWriter#truncate` contract.\n\nSuggested fix (`to` is exclusive):\n```java\nchangesByKeyGroup.forEach((k, v) -> v.headMap(before, false).clear());\n```\n\n## [nit] `flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/StateChangelogHandleStreamImpl.java:126`\n\nThis always reports 0, so checkpoint size statistics would silently leave out all changelog data. Please sum `getStateSize()` over the stream handles, as `IncrementalRemoteKeyedStateHandle` does.",
+  "review_usage": {
+    "input_tokens": 26,
+    "output_tokens": 30785,
+    "cache_read_input_tokens": 341981,
+    "cache_creation_input_tokens": 167171,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 22,
+        "outputTokens": 25632,
+        "cacheReadInputTokens": 298870,
+        "cacheCreationInputTokens": 126724,
+        "webSearchRequests": 0,
+        "costUSD": 0.793147,
+        "thinkingTokens": 9768,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 126724
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 4,
+        "outputTokens": 5153,
+        "cacheReadInputTokens": 43111,
+        "cacheCreationInputTokens": 40447,
+        "webSearchRequests": 0,
+        "costUSD": 0.43527419999999994,
+        "thinkingTokens": 987,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 40447
+      }
+    },
+    "reported_cost_usd": 1.2284211999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 99.04804424988106
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "The parameter `keyGroupRange` shadows the field, so this intersects the argument with itself and always returns the requested range.",
+    "reasoning": "The first, blocking finding names the exact root cause: the parameter shadows the field in getIntersection, so the requested range is intersected with itself. It also describes the consequence (non-null handles with the wrong range during rescaling) and gives the correct fix, using this.keyGroupRange.\n\nThere are six distinct inline findings: intersection, discard NPE, iterator leak, unstable registry key, no-op truncate, and state size of 0. The follow-ups in the summary (serializer support and UnsupportedOperationException) are explicitly marked non-blocking and are not counted.\n\nNone of the six is clearly noise. Each describes a concrete behavioural defect. The state-size nit is minor but real, and the identityHashCode concern applies only to other handle types but is a legitimate design risk.",
+    "total_findings": 6,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 472,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2888,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 472,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2888,
+          "webSearchRequests": 0,
+          "costUSD": 0.0165541,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2888,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0165541,
+      "estimated_cost_usd": null,
+      "duration_s": 3.647
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "6eb11e9e9c8d",
+  "scoring_hash": "5af4136d1161",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "getIntersection intersects the argument with itself because the parameter shadows the field",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StateChangelogHandleStreamImpl.java:73 calls keyGroupRange.getIntersection(keyGroupRange) on the parameter, so the handle's own range is never consulted. KeyGroupRange.getIntersection (KeyGroupRange.java:78-82) then returns the requested range unchanged. StateAssignmentOperation.extractIntersectingState (lines 677-681) adds every non-null result, so on rescaling a disjoint handle is assigned with a wrong range. One-word fix."
+      },
+      {
+        "title": "discardState throws NPE and leaks files when the handle was never registered",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StateChangelogHandleStreamImpl.java:119-122 dereferences the transient stateRegistry with no null check; it is only set in registerSharedStates (line 57). The CompositeStateHandle Javadoc says unregistered shared state is still owned by the handle. Registration only happens at checkpoint completion (CheckpointCoordinator.java:1171), while discardSubtaskState (around line 1880) discards unregistered snapshots and only logs the Throwable, so the files leak. IncrementalRemoteKeyedStateHandle.java:186-200 handles this case explicitly."
+      },
+      {
+        "title": "getChanges iterator does not close exhausted per-handle iterators",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In StateChangelogHandleStreamImpl.java:100-109, advance() overwrites current with reader.read(...) without closing the previous iterator, and close() (lines 112-114) closes only the last one. StateChangeStreamReader.read returns a CloseableIterator and its contract does not promise auto-close on exhaustion, so with two or more handles all but the last stay open. Simple fix."
+      },
+      {
+        "title": "identityHashCode fallback is not a stable or unique shared-state key",
+        "status": "unproven",
+        "would_fix": false,
+        "reason": "The fallback at StateChangelogHandleStreamImpl.java:139-142 is indeed weak, but no reachable trigger was found. FileStateHandle (including its relative subclass) and ByteStreamStateHandle are keyed by stable names. MetadataV2V3SerializerBase.serializeStreamStateHandle (ending around line 490) throws an IOException for any other StreamStateHandle type, so checkpoints with such handles cannot currently be persisted. This is a theoretical hardening point."
+      },
+      {
+        "title": "InMemoryStateChangelogWriter.truncate is a no-op",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "InMemoryStateChangelogWriter.truncate runs changesByKeyGroup.forEach((k, v) -> {}), an empty lambda. StateChangelogWriter.truncate is documented to free resources and discard changes before the exclusive bound. The entries stay in the TreeMaps, and collectChanges uses tailMap(after, true), so a later persist from an older sequence number still returns them and memory grows. The empty loop is clearly unfinished code, and headMap(before, false).clear() is a one-line fix."
+      },
+      {
+        "title": "StateChangelogHandleStreamImpl.getStateSize always returns 0",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StateChangelogHandleStreamImpl.java:125-127 returns a constant 0 although the wrapped StreamStateHandles expose getStateSize(). IncrementalRemoteKeyedStateHandle.java:204-216 sums its handles. Checkpoint size statistics would omit changelog data once the handle is used. Low severity, but a trivial fix worth making soon after merge."
+      },
+      {
+        "title": "No unit tests for StateChangelogHandleStreamImpl",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "A search for StateChangelogHandleStreamImpl finds no test referencing it; the two added tests only exercise the in-memory writer/factory and the loader. A small test of getIntersection with disjoint ranges would have caught the self-intersection bug at line 73, so tests should accompany that fix."
+      },
+      {
+        "title": "MetadataV2V3SerializerBase does not support the new changelog handle type",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "serializeKeyedStateHandle throws IllegalStateException \"Unknown KeyedStateHandle type\" for unlisted types (MetadataV2V3SerializerBase.java:312-313), and the changelog handles are not listed. However, no production code creates these handles in this API-only commit, so it is not a defect here. The review itself marks it as non-blocking follow-up work."
+      },
+      {
+        "title": "In-memory writer and handle throw UnsupportedOperationException from confirm/reset and KeyedStateHandle methods",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The throws exist in InMemoryStateChangelogWriter.confirm/reset and in InMemoryStateChangelogHandle.getKeyGroupRange/getIntersection/registerSharedStates, but they are explicit, deliberate stubs. InMemoryStateChangelogWriterFactory is documented as an \"in-memory (non-production) implementation\", and no backend or checkpointing code uses it in this commit. The review also calls this a non-blocking follow-up."
+      }
+    ],
+    "usage": {
+      "input_tokens": 6,
+      "output_tokens": 3623,
+      "cache_read_input_tokens": 117948,
+      "cache_creation_input_tokens": 41527,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 6,
+          "outputTokens": 3623,
+          "cacheReadInputTokens": 117948,
+          "cacheCreationInputTokens": 41527,
+          "webSearchRequests": 0,
+          "costUSD": 0.42828960000000005,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 796,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 41527,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.42828960000000005,
+      "estimated_cost_usd": null,
+      "duration_s": 29.26
+    }
+  },
+  "timestamp": "2026-12-24T20:30:22.707149+00:00"
+}

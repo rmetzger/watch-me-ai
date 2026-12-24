@@ -1,0 +1,90 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-20764",
+  "subsystem": "datastream",
+  "split": "dev",
+  "introducing_sha": "5b4a3704cc32ab51e7bf3acbe7cd877ba751e36c",
+  "variant_name": "worker-multi-flink",
+  "variant_hash": "5a72edcfe9fd",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This PR introduces `ReduceTransformation` and a translator that uses a new `BatchGroupedReduceOperator` in BATCH mode, so that only the final result per key is emitted. The design is sound, and the shared one-input translator is a clean refactoring.\n\nThe batch operator is not correct yet:\n\n- **Lost results (blocking):** keys with exactly one record never produce output, because the timer is registered only from the second record on. The new ITCases have several records per key and miss this. Please add a single-record key to them.\n- **Dependency on the final watermark:** with the `ProcessingTime` characteristic and a legacy bounded source, no final watermark arrives, so the last key of each subtask is lost.\n- **Chaining change in STREAMING:** the default strategy for reduce and aggregations moves from `HEAD` to `ALWAYS`. This changes the topology and the generated operator IDs for forward-partitioned keyed streams.\n\n## [blocking] `flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/BatchGroupedReduceOperator.java:74`\n\nKeys with exactly one record are silently dropped in BATCH mode. For the first record of a key `currentValue` is `null`, so only `values.update(value)` runs and no timer is registered. `onEventTime` is the only place that emits, so it never runs for that key, and the state is cleared on the next key switch. For example, `fromElements(1L, 2L, 3L).keyBy(x -> x).reduce(Long::sum)` produces no output, and `sum`/`min`/`max`/`minBy`/`maxBy` are affected as well.\n\nPlease register the timer for the first record of the key instead:\n\n```java\nif (currentValue == null) {\n\t// register a timer for emitting the result at the end when this is the first input for this key\n\ttimerService.registerEventTimeTimer(VoidNamespace.INSTANCE, Long.MAX_VALUE);\n} else {\n\tvalue = userFunction.reduce(currentValue, value);\n}\nvalues.update(value);\n```\n\nA test with a single-record key would cover this.\n\n## [suggestion] `flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/BatchGroupedReduceOperator.java:83`\n\nThe output now depends entirely on a final `MAX_WATERMARK`, which does not always arrive. With `env.setStreamTimeCharacteristic(TimeCharacteristic.ProcessingTime)` (deprecated but still supported) and a bounded legacy source such as `fromElements`, `StreamSourceContexts.NonTimestampContext#emitWatermark` discards the final watermark. `SortingDataInput` then has no watermark to forward, and `BatchExecutionInternalTimeServiceManager` flushes the last key only on `Long.MAX_VALUE`. The last key of every subtask is silently lost, and with the batch state backend disabled no key is emitted at all. The previous operator did not depend on watermarks.\n\nThe smallest fix is probably in `StreamGraphGenerator#configureStreamGraph`: when executing in batch mode, set the graph's time characteristic to `EventTime`, so that sources always deliver the final watermark. Alternatively, reject `ProcessingTime` in BATCH mode with a clear error.\n\n## [suggestion] `flink-streaming-java/src/main/java/org/apache/flink/streaming/api/transformations/ReduceTransformation.java:45`\n\nThis changes the chaining behavior of existing STREAMING jobs. Previously the strategy came from `StreamGroupedReduceOperator`, which inherits `HEAD` from `AbstractStreamOperator`. `DEFAULT_CHAINING_STRATEGY` is `ALWAYS`, and the translator overwrites the factory's strategy with it.\n\nFor `DataStreamUtils.reinterpretAsKeyedStream(...).reduce(...)` (or `sum`, `min`, etc.) at equal parallelism, the input edge uses `ForwardPartitioner`, so the reduce is now chained to its upstream operator. `StreamGraphHasherV2` includes chained outputs in the hash, so the auto-generated IDs of the upstream operator and the reduce change. A savepoint from a job without explicit UIDs can then no longer be mapped to the reduce state.\n\nPlease default to `ChainingStrategy.HEAD` here to keep the old behavior. BATCH mode is not affected, since `BatchExecutionUtils` already forces `HEAD`.",
+  "review_usage": {
+    "input_tokens": 48,
+    "output_tokens": 47122,
+    "cache_read_input_tokens": 1094886,
+    "cache_creation_input_tokens": 304611,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 40,
+        "outputTokens": 38571,
+        "cacheReadInputTokens": 949183,
+        "cacheCreationInputTokens": 242998,
+        "webSearchRequests": 0,
+        "costUSD": 1.4527003,
+        "thinkingTokens": 17994,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 242998
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8551,
+        "cacheReadInputTokens": 145703,
+        "cacheCreationInputTokens": 61613,
+        "webSearchRequests": 0,
+        "costUSD": 0.6930966000000001,
+        "thinkingTokens": 2305,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 61613
+      }
+    },
+    "reported_cost_usd": 2.1457969,
+    "estimated_cost_usd": null,
+    "duration_s": 157.60882562515326
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Keys with exactly one record are silently dropped in BATCH mode. For the first record of a key `currentValue` is `null`, so only `values.update(value)` runs and no timer is registered.",
+    "reasoning": "The review identifies the exact root cause: the end-of-input timer is not registered for the first record of a key, so onEventTime never fires and single-record keys produce no output. It also notes that reductions and aggregations are affected, and gives the correct fix.\n\nThere are three distinct findings:\n1. The lost single-record keys, which is the ground-truth bug.\n2. Loss of output when the final watermark never arrives (ProcessingTime with a legacy source).\n3. The change of the default chaining strategy in STREAMING mode, which alters operator IDs.\n\nFindings 2 and 3 describe concrete mechanisms with plausible consequences. They are not stylistic or clearly speculative, although they could not be verified from the text alone. Neither is counted as noise. The summary bullets and the test suggestion repeat these findings and are not counted separately.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 511,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2659,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 511,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2659,
+          "webSearchRequests": 0,
+          "costUSD": 0.0160281,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2659,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0160281,
+      "estimated_cost_usd": null,
+      "duration_s": 3.674
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "9c60e44171f0",
+  "scoring_hash": "26e3e6c11a5e",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T20:32:18.424198+00:00"
+}
