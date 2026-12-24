@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "repo": "apache/flink",
+  "pr": 30446,
+  "title": "[FLINK-32566][table] Fix int overflow and unbounded memory growth in HeapBytesVector",
+  "base_sha": "8e8080a4329f02731cfc194a031d96a6bb17f00d",
+  "head_sha": "f3fc8143f3be8f78e9d2cede2617270bd567d6ec",
+  "verdict": "REQUEST_CHANGES",
+  "risk": "high",
+  "risk_reason": "The change rewrites the storage and memory management of the vector behind every parquet string, binary and bytes-backed decimal column. A bug here can cause TaskManager OOMs or wrong column data across many jobs, and the tests do not cover multi-batch reuse with more than one chunk.",
+  "summary": "This PR moves the `HeapBytesVector` capacity math to `long` and stores by-value bytes in a list of chunks instead of one growing `byte[]`. It also adds the column name to parquet binary read failures. The direction is good: values never span chunks, so the zero-copy `getBytes` contract holds, and I found no other code in the parquet module that depends on the single `buffer`.\n\n**Main concern (blocking):** `reset()` keeps every chunk but never rewinds to the first one. Only the last chunk is reused, and all earlier chunks stay referenced for the lifetime of the vector. The parquet readers reset and refill the same vectors for every batch, so heap usage grows with each batch once a column exceeds one chunk (8 MiB) per batch. Files that read fine on master can now run out of memory. The new `testResetReusesChunks` does not catch this because its second batch fits into the last chunk.\n\nThe near-2-GiB branches of `growCapacity` cannot be reached in production with the 8 MiB default chunk size. The boundary tests therefore say little about the real append path, and a multi-batch reset test would be more valuable.\n\nThe remaining comments are minor. I reviewed by reading the code and did not run any tests.",
+  "comments": [
+    {
+      "path": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/data/columnar/vector/heap/HeapBytesVector.java",
+      "line": 129,
+      "side": "RIGHT",
+      "severity": "blocking",
+      "category": "correctness",
+      "body": "**The chunks are kept here but not reused, so memory grows with every batch.**\n\n`reset()` sets `lastChunkUsed = 0` but leaves `chunks`, `buffer` and `capacity` pointing at the *last* chunk. `reserve()` only looks at `buffer`, and `newChunk()` always does `chunks.add(...)`. Nothing goes back to chunks `0..n-2`, and nothing removes them.\n\nExample with the default 8 MiB chunk size and about 20 MiB per batch for one column:\n- Batch 1 allocates `c0, c1, c2`.\n- After `reset()`, batch 2 refills `c2`, then adds `c3, c4`. `c0` and `c1` are unused but still referenced.\n- After `reset()`, batch 3 refills `c4`, then adds `c5, c6`, and so on.\n\nEach batch leaks about 16 MiB per column. `ParquetVectorizedInputFormat#nextBatch` and `ParquetColumnarRowSplitReader#nextBatch` call `reset()` on the same vectors for every batch, and the former also circulates several pooled batches. The heap therefore grows until the split is finished or the TaskManager runs out of memory. In the scenario from the description (about 1 GiB per batch), the second or third batch would likely fail. On master the single buffer was reused, so this is a regression for files that work today.\n\n**Suggested fix:** track a `currentChunk` index and rewind it to 0 in `reset()`, together with `buffer` and `capacity`. When a value does not fit, advance to the next existing chunk if it is large enough. Otherwise replace that chunk, and append only when there is no next one. `appendBytes` must then store `currentChunk` instead of `chunks.size() - 1`. Consider dropping oversized chunks (`> chunkSize`) on reset so that rare huge values are not pinned. A simpler alternative is to keep only one regular-sized chunk on reset and clear the rest.",
+      "confidence": 0.98,
+      "excerpt": "-        elementsAppended = 0;\n+        Arrays.fill(chunkIndex, -1);\n+        lastChunkUsed = 0;\n+        // Keep the allocated chunks so that the next batch can reuse them without reallocating.\n     }\n \n     @Override"
+    },
+    {
+      "path": "flink-table/flink-table-common/src/test/java/org/apache/flink/table/data/columnar/vector/heap/HeapBytesVectorTest.java",
+      "line": 228,
+      "side": "RIGHT",
+      "severity": "suggestion",
+      "category": "tests",
+      "body": "This test passes even though chunks are not reused correctly after `reset()`. The first batch (10 x 200 bytes) creates two 1 KiB chunks. The second batch (10 x 100 = 1000 bytes) fits entirely into the last one, so the assertion never exercises going back to the first chunk.\n\nPlease make the second batch at least as large as the first, so that it needs several chunks. Then run several `reset()`/append rounds and assert that the set of distinct backing arrays (or the number of retained chunks, through a test-only accessor) stays constant. A variant that mixes in values larger than the chunk size would also cover the reuse policy for oversized chunks.",
+      "confidence": 0.93,
+      "excerpt": "+                    .isEqualTo(valueOf(i + 100, 100));\n+            secondBatchChunks.add(bytes.data);\n+        }\n+        assertThat(firstBatchChunks).containsAll(secondBatchChunks);\n+    }\n+\n+    @Test"
+    },
+    {
+      "path": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/data/columnar/vector/heap/HeapBytesVector.java",
+      "line": 145,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "performance",
+      "body": "`fill` still stores one copy of the constant per row. The 2048 rows x 1 MiB case from the description no longer overflows, but it now allocates about 2 GiB of chunks for a single constant, which will usually end in an OOM instead. Calling `fill` again without `reset()` also appends another full set of copies, whereas the old code overwrote the buffer from offset 0.\n\nSince each row now has its own chunk index and offset, the value could be appended once and all rows pointed at it: `appendBytes(0, value, 0, value.length)`, then `Arrays.fill` on `start`, `length` and `chunkIndex` with row 0's values (guarding for size 0). That makes the memory cost independent of the row count.",
+      "confidence": 0.7,
+      "excerpt": "-        reserve(start.length * value.length);\n         for (int i = 0; i < start.length; i++) {\n-            System.arraycopy(value, 0, buffer, i * value.length, value.length);\n+            appendBytes(i, value, 0, value.length);\n         }\n-        for (int i = 0; i < start.length; i++) {\n-            this.start[i] = i * value.length;"
+    },
+    {
+      "path": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/data/columnar/vector/heap/HeapBytesVector.java",
+      "line": 228,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "logging-messages",
+      "body": "The advice does not match the error. In `reserve()` this message is raised only when one *single* value exceeds `MAX_ARRAY_SIZE`, and a smaller reader batch size cannot help with that. Users would tune the batch size without any effect. Please drop the last sentence, or say that values of this size are not supported.",
+      "confidence": 0.85,
+      "excerpt": "+                + requiredCapacity\n+                + \" bytes, which exceeds the maximum Java array size (\"\n+                + MAX_ARRAY_SIZE\n+                + \"). Reduce the reader batch size.\";\n     }\n \n     @Override"
+    },
+    {
+      "path": "flink-formats/flink-parquet/src/main/java/org/apache/flink/formats/parquet/vector/reader/BytesColumnReader.java",
+      "line": 101,
+      "side": "RIGHT",
+      "severity": "nit",
+      "category": "error-handling",
+      "body": "The column context is added only for plain-encoded values. `readBatchFromDictionaryIds` in this class also calls `column.appendBytes(...)`, so an allocation failure there (the `UnsupportedOperationException` wrapping an `OutOfMemoryError`) still surfaces without the column name. Consider sharing the wrapping between both paths so that the error does not depend on the page encoding.",
+      "confidence": 0.6,
+      "excerpt": "+                    v.appendBytes(rowId + i, bytes, 0, bytes.length);\n+                }\n             }\n+        } catch (RuntimeException e) {\n+            // Errors such as a value exceeding the maximum array size would otherwise surface\n+            // without any context about which column failed to read.\n+            throw new FlinkRuntimeException("
+    }
+  ],
+  "unanchored": [],
+  "meta": {
+    "tool_version": "0.1.0",
+    "variant_hash": "3779028c0c5cccea",
+    "backend": "claude-code",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "skill": "eval/skills/custom-flink-review.md",
+    "created_at": "2026-12-24T12:15:30+00:00",
+    "duration_s": 58.1,
+    "num_turns": 12,
+    "cost_usd_estimate": 0.5635494,
+    "usage": {
+      "total": {
+        "input_tokens": 6,
+        "cache_creation_input_tokens": 51960,
+        "cache_read_input_tokens": 63627,
+        "output_tokens": 6756,
+        "output_tokens_details": {
+          "thinking_tokens": 2696
+        },
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 51960,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "global",
+        "iterations": [
+          {
+            "input_tokens": 2,
+            "output_tokens": 3259,
+            "cache_read_input_tokens": 39176,
+            "cache_creation_input_tokens": 12784,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 12784
+            },
+            "type": "message"
+          }
+        ],
+        "speed": "standard",
+        "fallback_credit": null
+      },
+      "by_model": {
+        "claude-opus-5-6": {
+          "inputTokens": 6,
+          "outputTokens": 6756,
+          "cacheReadInputTokens": 63627,
+          "cacheCreationInputTokens": 51960,
+          "webSearchRequests": 0,
+          "costUSD": 0.5635494,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 2696,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 51960,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      }
+    }
+  }
+}

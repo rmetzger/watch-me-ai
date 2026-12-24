@@ -124,6 +124,28 @@ class HttpClient:
         self._write_cache(cache_file, entry)
         return self._to_response(entry, from_cache=False)
 
+    def post_json(
+        self, url: str, body: Any, *, headers: dict[str, str] | None = None
+    ) -> CachedResponse:
+        """POST a JSON body. Never cached; spacing and the daily budget apply as
+        for GETs. Only `flink-reviewer post` writes upstream (D21)."""
+        host = urlsplit(url).hostname or ""
+        response = self._send(host, url, dict(headers or {}), method="POST", body=body)
+        if response.status_code in (403, 429) and _is_rate_limited(response):
+            raise RateLimitedError(f"{host} rate limit hit for {url}")
+        if response.is_error:
+            raise HttpError(
+                f"{response.status_code} for POST {url}: {_error_message(response)}",
+                response.status_code,
+            )
+        return CachedResponse(
+            url=url,
+            status=response.status_code,
+            body=response.json() if response.content else None,
+            headers={k: response.headers[k] for k in _KEPT_HEADERS if k in response.headers},
+            from_cache=False,
+        )
+
     def requests_today(self) -> dict[str, int]:
         return self._read_counter()
 
@@ -132,7 +154,15 @@ class HttpClient:
 
     # -- internals ---------------------------------------------------------
 
-    def _send(self, host: str, url: str, headers: dict[str, str]) -> httpx.Response:
+    def _send(
+        self,
+        host: str,
+        url: str,
+        headers: dict[str, str],
+        *,
+        method: str = "GET",
+        body: Any = None,
+    ) -> httpx.Response:
         policy = self._fair_use.policy_for(host)
         counts = self._read_counter()
         if counts.get(host, 0) >= policy.daily_request_budget:
@@ -145,7 +175,9 @@ class HttpClient:
             if wait > 0:
                 self._sleep(wait)
         try:
-            return self._client.get(url, headers=headers)
+            if method == "GET":
+                return self._client.get(url, headers=headers)
+            return self._client.request(method, url, headers=headers, json=body)
         finally:
             self._last_request[host] = self._clock()
             counts[host] = counts.get(host, 0) + 1

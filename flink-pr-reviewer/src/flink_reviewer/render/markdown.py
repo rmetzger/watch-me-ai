@@ -28,6 +28,7 @@ def render(review: Review) -> str:
         "> view of the Flink PMC.",
         "",
         f"**Verdict:** {_VERDICT[review.verdict]}  ",
+        *([f"**Risk:** {review.risk}. {review.risk_reason.strip()}  "] if review.risk else []),
         f"**Reviewed commit:** `{review.head_sha[:12]}` (base `{review.base_sha[:12]}`)  ",
         f"**Comments:** {count_text}",
         "",
@@ -70,7 +71,8 @@ def render(review: Review) -> str:
     out += [
         "<sub>",
         f"variant {meta.variant_hash} · {meta.backend} · {meta.model} · effort {meta.effort} · "
-        f"{meta.duration_s:.0f}s · {meta.num_turns or '?'} turns{cost} · {meta.created_at}",
+        + (f"skill {meta.skill} · " if meta.skill else "")
+        + f"{meta.duration_s:.0f}s · {meta.num_turns or '?'} turns{cost} · {meta.created_at}",
         "</sub>",
         "",
     ]

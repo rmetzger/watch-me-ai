@@ -123,6 +123,18 @@ def review(
     prs: PrArgs,
     force: Annotated[bool, typer.Option(help="Review again at the same commit.")] = False,
     allow_large: Annotated[bool, typer.Option(help="Ignore the diff size limit.")] = False,
+    skill: Annotated[
+        Path | None,
+        typer.Option(
+            help="Review skill (Markdown), e.g. eval/skills/custom-flink-review.md. "
+            "Sets review.skill.",
+            exists=True,
+            dir_okay=False,
+        ),
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option(help="Model of the review pass. Sets models.review.")
+    ] = None,
     config: ConfigOption = None,
 ) -> None:
     """Review fetched PRs and write reviews/<pr>/<sha>.json and .md."""
@@ -131,7 +143,7 @@ def review(
     from flink_reviewer.render.markdown import render
     from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr
 
-    cfg = load_config(config)
+    cfg = _with_review_overrides(load_config(config), skill, model)
     mirror = _mirror(cfg)
     backend = make_backend(cfg)
     failed = False
@@ -157,13 +169,121 @@ def review(
         path.with_suffix(".md").write_text(render(result))
         cost = result.meta.cost_usd_estimate
         typer.echo(
-            f"#{number}: {result.verdict}, {len(result.comments)} comments "
+            f"#{number}: {result.verdict}, risk {result.risk}, {len(result.comments)} comments "
             f"({len(result.unanchored)} unanchored), {result.meta.duration_s:.0f}s"
             + (f", ~${cost:.2f}" if cost else "")
             + f" -> {path.with_suffix('.md')}"
         )
     if failed:
         raise typer.Exit(1)
+
+
+@app.command("post")
+def post(
+    pr: Annotated[str, typer.Argument(help="PR number or URL.")],
+    sha: Annotated[
+        str | None,
+        typer.Option(help="Reviewed head commit (a prefix is enough). Default: newest review."),
+    ] = None,
+    note: Annotated[
+        str | None, typer.Option(help="First paragraph of the review. Default: post.note.")
+    ] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Post it. Without --yes, only show what would be posted.")
+    ] = False,
+    force: Annotated[
+        bool, typer.Option(help="Post even if this review was posted before.")
+    ] = False,
+    config: ConfigOption = None,
+) -> None:
+    """Show a stored review as a GitHub review, and post it with --yes (D21)."""
+    import json
+
+    from flink_reviewer.fetch.github import GitHubClient, github_token, load_snapshot
+    from flink_reviewer.fetch.http import HttpClient, HttpError, RateLimitedError
+    from flink_reviewer.render.github import (
+        GITHUB_DIFF_CONTEXT,
+        github_anchors,
+        preview,
+        review_request,
+    )
+    from flink_reviewer.review.diff import parse_diff
+
+    cfg = load_config(config)
+    number = _pr_numbers([pr], cfg)[0]
+    stored = _stored_reviews(cfg, number, sha)
+    if not stored:
+        typer.echo(f"#{number}: no stored review" + (f" at {sha}" if sha else ""))
+        raise typer.Exit(1)
+    review = stored[0]
+
+    diff = _mirror(cfg).diff(review.base_sha, review.head_sha, GITHUB_DIFF_CONTEXT)
+    request = review_request(
+        review,
+        github_anchors(parse_diff(diff)),
+        note=cfg.post.note if note is None else note,
+        project_url=cfg.post.project_url,
+    )
+    typer.echo(preview(review, request))
+
+    record = cfg.paths.data_dir / "prs" / str(number) / f"posted-{review.head_sha[:12]}.json"
+    if record.exists() and not force:
+        posted = json.loads(record.read_text())
+        typer.echo(f"Already posted: {posted['html_url']} (use --force to post again)")
+        raise typer.Exit(1)
+    if not yes:
+        typer.echo("Nothing posted. Run again with --yes to post this review.")
+        return
+
+    snapshot = load_snapshot(cfg.paths.data_dir, number)
+    if snapshot and snapshot["pr"]["head_sha"] != review.head_sha:
+        typer.echo(
+            f"note: the PR head is {snapshot['pr']['head_sha'][:12]} now; "
+            "GitHub will show these comments as outdated"
+        )
+    token = github_token()
+    if not token:
+        typer.echo("no GitHub token: set GITHUB_TOKEN or log in with `gh auth login`")
+        raise typer.Exit(1)
+    http = HttpClient(cfg.fair_use, cfg.paths.cache_dir)
+    try:
+        response = GitHubClient(http, token).post(
+            f"/repos/{review.repo}/pulls/{number}/reviews", request
+        )
+    except (HttpError, RateLimitedError) as e:
+        typer.echo(f"#{number}: not posted: {e}")
+        raise typer.Exit(1) from e
+    finally:
+        http.close()
+    posted_at = datetime.now(UTC).isoformat(timespec="seconds")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        json.dumps(
+            {
+                "posted_at": posted_at,
+                "review_id": response["id"],
+                "html_url": response["html_url"],
+                "request": request,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    ledger = cfg.paths.runs_dir / "ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a") as f:
+        entry = {
+            "ts": posted_at,
+            "kind": "post",
+            "repo": review.repo,
+            "pr": number,
+            "head_sha": review.head_sha,
+            "github_review_id": response["id"],
+            "inline_comments": len(request["comments"]),
+        }
+        f.write(json.dumps(entry) + "\n")
+    typer.echo(f"#{number}: posted {response['html_url']}")
 
 
 @app.command("web")
@@ -248,6 +368,34 @@ def render_cmd(prs: PrArgs, config: ConfigOption = None) -> None:
             review = Review.model_validate_json(path.read_text())
             path.with_suffix(".md").write_text(render(review))
             typer.echo(f"rendered {path.with_suffix('.md')}")
+
+
+def _with_review_overrides(cfg: Config, skill: Path | None, model: str | None) -> Config:
+    review = cfg.review
+    if skill is not None:
+        path = skill.resolve()
+        # Relative to the project like the other repo paths: the variant hash
+        # then doesn't depend on where the checkout is.
+        try:
+            value = path.relative_to(project_root()).as_posix()
+        except ValueError:
+            value = str(path)
+        review = review.model_copy(update={"skill": value})
+    models = cfg.models.model_copy(update={"review": model}) if model else cfg.models
+    return cfg.model_copy(update={"review": review, "models": models})
+
+
+def _stored_reviews(cfg: Config, number: int, sha: str | None) -> list:
+    """Stored reviews of a PR, newest first, optionally only those at ``sha``."""
+    from flink_reviewer.review.schema import Review
+
+    reviews = [
+        Review.model_validate_json(path.read_text())
+        for path in (cfg.paths.reviews_dir / str(number)).glob("*.json")
+    ]
+    if sha:
+        reviews = [r for r in reviews if r.head_sha.startswith(sha)]
+    return sorted(reviews, key=lambda r: r.meta.created_at, reverse=True)
 
 
 def _mirror(cfg: Config):

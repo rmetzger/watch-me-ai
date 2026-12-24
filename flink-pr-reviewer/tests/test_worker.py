@@ -152,6 +152,8 @@ class FakeBackend:
         output = {
             "summary": "Fine.",
             "verdict": "COMMENT",
+            "risk": "low",
+            "risk_reason": "One field.",
             "comments": [
                 {
                     "path": "A.java",
