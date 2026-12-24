@@ -98,7 +98,7 @@ def test_quality_page_shows_scores_skill_and_every_bug(app: WebApp) -> None:
 
     assert status == 200
     assert "<strong>2 of 3</strong>bugs caught" in html
-    assert "1 of the 3 bugs are set aside" in html and "On those it caught 1." in html
+    assert "Which bugs count" not in html  # no label check and no holdout run
     assert "Check checkpoints &lt;script&gt;" in html
     assert all(f"/quality/{bug}" in html for bug in BUGS)
     assert "currently use a different setup" in html  # the config has no skill set
@@ -204,8 +204,49 @@ def test_setup_match_needs_current_skill_model_and_effort(config: Config, root: 
     assert not matches()
 
 
+def test_label_check_and_holdout_of_another_set(app: WebApp, root: Path) -> None:
+    def check(ok: bool, introduced: bool) -> dict:
+        return {
+            "label_ok": ok,
+            "functional_bug": True,
+            "introduced_by_commit": introduced,
+            "reasoning": f"Checked {EVIL}",
+        }
+
+    labels = {"FLINK-1": check(True, True), "FLINK-2": check(False, False)}
+    (root / "eval/truth/label_check_bugs.json").write_text(json.dumps(labels))
+    (root / "eval/sets/newer.toml").write_text(
+        'name = "newer"\n'
+        + "".join(
+            f'[[samples]]\nid = "{bug}"\nsubsystem = "runtime"\nsplit = "{split}"\n'
+            'introducing_sha = "a"\nparent_sha = "b"\n'
+            for bug, split in (("FLINK-7", "dev"), ("FLINK-8", "holdout"))
+        )
+    )
+    write_result(
+        root, "run-2", "custom", "FLINK-8", "caught", eval_set="newer", split="holdout"
+    )  # fmt: skip
+
+    quality = load_quality(root)
+    assert quality.headline.run == "run-1" and quality.holdout.run == "run-2"
+    assert [r.sample_id for r in quality.confirmed().results] == ["FLINK-1"]
+
+    html = get(app, "/quality")[1]
+    assert "checked 2 of the 3 and rejected 1. In 1 of those" in " ".join(html.split())
+    assert "<td>The 1 that passed a check</td><td>1 (100%)</td>" in html
+    assert "<td>1 other bugs</td><td>1 (100%)</td>" in html
+    assert "<td>not checked</td>" in html and "/quality/FLINK-8" in html
+    assert "Checked &lt;script&gt;" in get(app, "/quality/FLINK-2")[1]
+    assert "Doubts" not in get(app, "/quality/FLINK-1")[1]
+    assert get(app, "/quality/FLINK-8")[0] == 200
+
+
 def test_committed_eval_results_load() -> None:
     quality = load_quality(Path(__file__).resolve().parents[1])
 
     assert quality.headline is not None and quality.headline.size() == 100
     assert len({s.skill for s in quality.comparison}) == 3
+    # The numbers in eval/MULTI_AGENT.md.
+    confirmed = quality.confirmed()
+    assert (confirmed.count("caught"), confirmed.size()) == (59, 69)
+    assert (quality.holdout.count("caught"), quality.holdout.size()) == (40, 53)
