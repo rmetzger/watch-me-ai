@@ -191,7 +191,7 @@ class WebApp:
         if path == CALLBACK_PATH and self._github:
             return self._login_callback(req, self._github, parse_qs(target.query))
         if path == "/style.css":
-            return Response(200, pages.CSS.encode(), "text/css; charset=utf-8")
+            return self._css(parse_qs(target.query))
         if path == "/healthz":
             return Response(200, b"ok\n", "text/plain; charset=utf-8")
         match = _PR_PATH.match(path)
@@ -200,6 +200,15 @@ class WebApp:
         return self._not_found("There is no page at this address.")
 
     # -- pages -------------------------------------------------------------
+
+    def _css(self, query: dict[str, list[str]]) -> Response:
+        # Any other version is an old page or a guess, and gets the current styles
+        # under the wrong address, so nobody may cache that.
+        current = query.get("v") == [pages.CSS_VERSION]
+        cache = "public, max-age=31536000, immutable" if current else "no-store"
+        return Response(
+            200, pages.CSS.encode(), "text/css; charset=utf-8", {"Cache-Control": cache}
+        )
 
     def _index(self) -> Response:
         now = self._clock()
