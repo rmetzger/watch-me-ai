@@ -57,4 +57,6 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
     (home / "config" / "default.toml").write_text((root / "config/default.toml").read_text())
     (home / "prompts" / "default").mkdir(parents=True)
     (home / "prompts" / "default" / "system.md").write_text("system prompt")
-    return load_config(include_local=False)
+    config = load_config(include_local=False)
+    # The built-in prompt above; tests that need a skill set one up themselves.
+    return config.model_copy(update={"review": config.review.model_copy(update={"skill": ""})})

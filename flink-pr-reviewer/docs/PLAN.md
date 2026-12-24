@@ -631,6 +631,10 @@ step is a variant measured against the smoke set.
       the GitHub review and sends it only with `--yes`. First use:
       apache/flink#30446 (reviewed; not posted yet, because the `gh` token
       has no write access to apache/flink).
+- [x] The worker uses the evaluated setup by default: `custom-flink-review` on
+      `claude-sonnet-5-6` (2026-12-24, D25). Two differences from the eval
+      remain: the worker's model gets the diff in the prompt and has no `git`,
+      and it returns structured output (`prompts/default/skill.md`).
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`
