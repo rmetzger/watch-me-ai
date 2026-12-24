@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-34013",
+  "subsystem": "runtime",
+  "split": "holdout",
+  "introducing_sha": "240494fd6169cb98b47808a003ee00804a780360",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `240494fd` (FLINK-33433, JobManager profiling via REST)\n\nI checked these against the source with read-only file tools. Shell access was denied, so I ran no build or tests and did not inspect the async-profiler jar. The commit adds no tests.\n\n### BLOCKING\n\n**1. Every profiling run schedules `stopProfiling` twice**\n`runtime/util/profiler/ProfilingService.java`, `requestProfiling`\n- **Failure:** It calls `scheduledExecutor.schedule(() -> stopProfiling(...))` directly, and then `new ProfilingFuture(...)` schedules the same handler again. The second stop runs against an already stopped profiler and processes the same `ProfilingInfo`.\n  - If that call throws or does not return `OK`, a successful run is overwritten with `FAILED`.\n  - If it dumps again, it rewrites `finishedTime` and possibly `outputFile`. When the timestamp crosses a second boundary, the first file is orphaned.\n  - Which of these happens depends on async-profiler 2.9. Both are wrong.\n- **Also:** `isDone()` and `cancel()` only track the second task.\n- **Fix:** Delete the direct `schedule(...)` call and let `ProfilingFuture` own the only one.\n\n**2. Unsynchronized shared state across REST and scheduler threads**\n`ProfilingService.requestProfiling`, `stopProfiling`, `getProfilingList`\n- **Failure:**\n  - Two concurrent POSTs can both pass the `profilingFuture` check and both try to start the process-wide profiler.\n  - `profilingMap` (a `HashMap` of `ArrayDeque`s) and the mutable `ProfilingInfo` objects are written by the request and scheduler threads without locking.\n  - `getProfilingList` returns the live deque. A GET that serializes it during `addFirst` or `pollLast` can throw `ConcurrentModificationException`.\n- **Fix:** Guard all access with one lock, and return a copy containing immutable snapshots of the entries.\n\n### MAJOR\n\n**3. `ProfilingInfo` does not round-trip through Flink's REST mapper**\n`runtime/rest/messages/ProfilingInfo.java`\n- **Extra property:** The field is `mode`, but the getter is `getProfilingMode()`. Jackson treats them as separate properties, so responses also contain `profilingMode`. `RestClient` uses the strict mapper, which rejects unknown properties.\n- **Null primitives:** A `RUNNING` entry has `finishedTime = null`, but the `@JsonCreator` takes a primitive `long`. The mapper enables `FAIL_ON_NULL_FOR_PRIMITIVES`.\n- **Result:** Java clients cannot deserialize the POST or list responses. The web UI does not notice.\n- **Fix:** Rename the getter to `getMode()`, make the creator's nullable values boxed types, and add marshalling tests for `ProfilingInfo` and `ProfilingInfoList`.\n\n**4. The download endpoint serves any file in the profiling directory, which defaults to `java.io.tmpdir`**\n`JobManagerProfilingFileHandler.getFile`, `RestOptions.PROFILING_RESULT_DIR`\n- **Failure:** With profiling enabled, `GET /jobmanager/profiler/<name>` returns any file directly in `/tmp` whose name the caller knows or guesses, including files unrelated to Flink. `new File(x).getName()` blocks deeper traversal but not this.\n- **Fix:** Default to a dedicated subdirectory and serve only names recorded as profiling outputs. Also reject `..`.\n\n**5. A native library load failure leaves an entry stuck in `RUNNING`**\n`ProfilingService.requestProfiling`\n- **Failure:** The entry is added before `AsyncProfiler.getInstance()`, which sits outside the `try`. The `catch` also covers only `Exception`. On an unsupported platform, the resulting `UnsatisfiedLinkError` leaves the entry `RUNNING` for good, and the UI then refuses to create new instances because the newest one is running.\n- **Fix:** Move `getInstance()` inside the `try`, catch `Throwable` (rethrowing fatal errors), and mark the entry failed.\n\n**6. `ProfilingService` is never closed**\n`ProfilingService.getInstance` and `close`, `WebMonitorEndpoint`\n- **Failure:** Nothing calls `close()`. After the endpoint shuts down (for example in a MiniCluster), the profiler keeps running until its timer fires, and the executor thread stays alive. The singleton also keeps the first configuration for any later endpoint in the same JVM.\n- **Fix:** Tie its lifecycle to `WebMonitorEndpoint.shutDownInternal`. Make sure shared use by multiple endpoints is handled, for example by reference counting.\n\n### MINOR\n\n**7. Failed starts bypass the history limit**\n`ProfilingService.requestProfiling` and `stopProfiling`\n`rollingClearing` runs only from `stopProfiling`, and only if nothing threw. Repeated start failures, such as an unsupported event type, grow the deque without bound until a later run stops successfully. Trim whenever an entry is added.\n\n**8. Client errors return HTTP 500**\n`JobManagerProfilingHandler.handleRequest`\nAn invalid `duration` (`IllegalArgumentException`) and \"still under profiling\" (`IllegalStateException`) are not `RestHandlerException`s, so both become internal server errors. A missing `mode` is not validated either, and fails later with an NPE message. Return `RestHandlerException` with 400 (or 409 for the busy case).\n\n**9. A failed download leaves the table spinning**\n`job-manager-profiler.component.ts`, `downloadProfilingResult`\n`isLoading` is reset only in `complete`, which does not fire on error. A 404 for a rolled-off file leaves the spinner until the next refresh. Add an `error` callback.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 9234,
+    "cache_read_input_tokens": 197824,
+    "cache_creation_input_tokens": 51433,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 9234,
+        "cacheReadInputTokens": 197824,
+        "cacheCreationInputTokens": 51433,
+        "webSearchRequests": 0,
+        "costUSD": 0.3178704,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 4690,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 51433,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3178704,
+    "estimated_cost_usd": null,
+    "duration_s": 58.361
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "It calls `scheduledExecutor.schedule(() -> stopProfiling(...))` directly, and then `new ProfilingFuture(...)` schedules the same handler again. The second stop runs against an already stopped profiler and processes the same `ProfilingInfo`.",
+    "reasoning": "Finding 1 identifies the exact root cause: stopProfiling is scheduled twice, once directly in requestProfiling and again by the ProfilingFuture constructor. It also describes the consequence, that a successful result can be overwritten with FAILED, and proposes the correct fix of removing the direct schedule call. This matches the ground truth.\n\nThe review raises 9 distinct findings. The others are mostly concrete and plausible defects: concurrency, serialization, file exposure, stuck RUNNING state, lifecycle, history trimming, HTTP status codes and UI spinner. None is clearly stylistic or speculative enough to count as noise. The minor items are still real behavioural issues.",
+    "total_findings": 9,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 494,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3207,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 494,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3207,
+          "webSearchRequests": 0,
+          "costUSD": 0.0180501,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3207,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0180501,
+      "estimated_cost_usd": null,
+      "duration_s": 3.707
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "220ebf1d00b9",
+  "scoring_hash": "c8e027eb3afd",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:00:11.852158+00:00"
+}

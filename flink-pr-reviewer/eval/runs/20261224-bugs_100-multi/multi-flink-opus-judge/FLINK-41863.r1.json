@@ -1,0 +1,512 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-41863",
+  "subsystem": "state-processor-api",
+  "split": "holdout",
+  "introducing_sha": "6d87fcc958a1def740991523f44c715e8e69cc0d",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Keyed bootstrap in BATCH mode no longer gets input sorted by key and timestamp\n`flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java:188`\n\n- **Failure:** SavepointWriter jobs are documented to run in BATCH mode, where OneInputTransformationTranslator.maybeApplyBatchExecutionSettings requests SORTED input only if the transformation has a state key selector. Building a plain DataStream from a PartitionTransformation leaves that selector null, so the sort by key and then timestamp is silently dropped. A KeyedStateBootstrapFunction that keeps the latest value per key, or appends to list state, now sees timestamped records in network arrival order. It can write stale or misordered state into the savepoint without any error.\n- **Fix:** Keep `stream.keyBy(keySelector)` so the runner stays keyed and its input stays sorted. Solve the memory conflict by giving the nested backend only its share of managed memory: declare the STATE_BACKEND use case on the runner and use the resulting fraction instead of the hard-coded 1.0.\n\n## 2. [BLOCKING] State readers reserve 100% of the slot's managed memory and collide with chained batch operators\n`flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java:158`\n\n- **Failure:** Take a batch SQL query such as `SELECT k, COUNT(*) ... GROUP BY k` over a savepoint table with the RocksDB backend, where a local hash aggregate is chained to the state source. The aggregate allocates pages from the slot's MemoryManager when its hash map is created. StreamOperatorContextBuilder then opens the reader backend with fraction 1.0, which now reserves the entire budget of that same MemoryManager. The reservation fails with \"Not enough memory left to reserve from the slot's managed memory\" and the job fails, whereas the reader previously used its own 64 MB manager.\n- **Fix:** Declare the slot-scope STATE_BACKEND managed memory use case on the reader source transformation, and pass the fraction computed for that operator to `streamOperatorStateContext` instead of the constant 1.0.\n\n## 3. [MAJOR] Bypassing keyBy drops key type validation, so keys without a stable hashCode are accepted\n`flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java:188`\n\n- **Failure:** A bootstrap keyed by an array, an enum, or a POJO that does not override hashCode() used to fail at job construction with InvalidProgramException from KeyedStream.validateKeyType. The new code creates the PartitionTransformation directly, and nothing else on this path validates the key type. Key groups are then derived from identity hash codes, which differ between the sender and the nested backend. The job either fails with a key group range error or, for example at parallelism 1, silently writes state into key groups where the restored job cannot find it.\n- **Fix:** Run the KeyedStream key type validation before building the partitioning, either by keeping `stream.keyBy(...)` or by constructing a KeyedStream with keySelector and keyType just for its check.\n\n## 4. [MAJOR] Cancelled or failed bootstrap tasks leave the slot's managed memory reserved\n`flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java:158`\n\n- **Failure:** If a keyed RocksDB bootstrap task is cancelled or fails before endInput(), BootstrapStreamTaskRunner has no close() to stop its nested thread, which stays blocked in BootstrapStreamTask.processInput on input.take(). The nested backend is therefore never disposed. Since this commit its reservation of 100% of managed memory is held on the real slot's MemoryManager rather than a private one. After a failover that reuses the slot, operators that need managed memory, such as an upstream batch sort, cannot allocate it, so the job can keep failing.\n- **Fix:** Override close() in BootstrapStreamTaskRunner to interrupt or cancel the nested thread if it is still running and join it, so the nested task's cleanUp releases the backend and its memory before the outer task ends.",
+  "review_usage": {
+    "input_tokens": 62,
+    "output_tokens": 50603,
+    "cache_read_input_tokens": 1872407,
+    "cache_creation_input_tokens": 323577,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 52,
+        "outputTokens": 42063,
+        "cacheReadInputTokens": 1578676,
+        "cacheCreationInputTokens": 238178,
+        "webSearchRequests": 0,
+        "costUSD": 1.5313136,
+        "thinkingTokens": 21364,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 238178
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 8540,
+        "cacheReadInputTokens": 293731,
+        "cacheCreationInputTokens": 85399,
+        "webSearchRequests": 0,
+        "costUSD": 0.9127782,
+        "thinkingTokens": 2857,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 85399
+      }
+    },
+    "reported_cost_usd": 2.4440918,
+    "estimated_cost_usd": null,
+    "duration_s": 192.36
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.9,
+    "matched_excerpt": "StreamOperatorContextBuilder then opens the reader backend with fraction 1.0, which now reserves the entire budget of that same MemoryManager. The reservation fails with \"Not enough memory left to reserve from the slot's managed memory\" and the job fails",
+    "reasoning": "Finding 2 identifies the root cause. The keyed state reader reserves fraction 1.0 of the slot's now-shared MemoryManager without declaring a managed memory use case, so it collides with another operator holding managed memory in the slot, and the reservation fails. Its suggested fix, declaring STATE_BACKEND and passing the computed fraction, matches the bug.\n\nFinding 1's fix also notes that the writer's nested backend uses a hard-coded 1.0 and should declare the use case. The review does not spell out the writer's hang or missing-state consequence from a swallowed nested-task failure, but the core mechanism is clearly identified.\n\nThe other findings are concrete and plausible: the lost sorted input in BATCH mode, the lost key type validation, and the reservation leak on cancel. They are tied to specific failure scenarios and cannot be shown to be noise from the text given. The leak claim is somewhat more speculative, so it is counted as the one possible noise item.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 583,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2646,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 583,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2646,
+          "webSearchRequests": 0,
+          "costUSD": 0.0166961,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2646,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0166961,
+      "estimated_cost_usd": null,
+      "duration_s": 4.191
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "298df1f3db7a",
+  "scoring_hash": "5fa9d671819f",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StateBootstrapTransformation.writeOperatorSubtaskStates (PartitionTransformation replaces keyBy)",
+            "checked": "Compared with DataStream.keyBy and the KeyedStream constructor: key-type validation, closure cleaning, partitioner max parallelism, transform keyedness and batch sorted input. Validation and batch sorting are lost."
+          },
+          {
+            "location": "SavepointEnvironment constructor",
+            "checked": "Checked that both callers (BootstrapStreamTaskRunner, StreamOperatorContextBuilder) run with a StreamingRuntimeContext, including InputFormatSource reader via SourceOperator. Checked resource ownership and the managed-memory budget."
+          },
+          {
+            "location": "SavepointEnvironment.getTaskManagerInfo",
+            "checked": "Now returns the real TaskManager info, so config, tmp dirs and working dir are available. The old stub only threw or returned empty values. No caller found that depends on the empty config."
+          },
+          {
+            "location": "SavepointTaskManagerRuntimeInfo (deleted)",
+            "checked": "Package-private, and its only user was getTaskManagerInfo."
+          },
+          {
+            "location": "StreamingRuntimeContext.getMemoryManager/getIOManager/getSharedResources",
+            "checked": "Plain delegation to the task Environment with matching types. The class is internal."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Replacing keyBy drops key-type validation, so unhashable keys are accepted",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "trigger": "Keyed bootstrap whose KeySelector returns an array (e.g. byte[] or int[]), an enum, or a POJO (or tuple containing one) that does not override hashCode().",
+            "wrong_behavior": "The old stream.keyBy(keySelector) threw InvalidProgramException while building the job. Now the job is accepted. Key groups come from an identity hashCode that differs between the partitioner and the deserialized record on the receiving side. The bootstrap then either fails at runtime with a key-group-out-of-range error, or, for example with parallelism 1 where one subtask owns every key group, silently writes a savepoint with state in the wrong key groups.",
+            "evidence": "KeyedStream.java:154-247: the constructor calls validateKeyType, which rejects arrays, enums and POJOs without hashCode. The new code at StateBootstrapTransformation.java:188-194 builds PartitionTransformation + KeyGroupStreamPartitioner directly. OneInputStateTransformation.java:138-157 and KeyedStateTransformation do no validation, and a grep of the module shows no other validateKeyType or keyBy on this path.",
+            "confidence": 0.9
+          },
+          {
+            "title": "BATCH-mode keyed bootstrap no longer receives key/timestamp-sorted input",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "trigger": "Bounded job in BATCH or AUTOMATIC mode, keyed bootstrap, records with event timestamps arriving out of order for one key (e.g. a KeyedStateBootstrapFunction doing valueState.update(latest), or a window bootstrap with list state).",
+            "wrong_behavior": "Previously the keyed OneInputTransformation requested SORTED input, so the runner got records grouped by key and ordered by timestamp. Now records arrive in network order. 'Last write wins' state and list-state element order in the savepoint can differ from before and be nondeterministic across upstream subtasks or partitions.",
+            "evidence": "OneInputTransformationTranslator.maybeApplyBatchExecutionSettings applies InputRequirement.SORTED only when transformation.getStateKeySelector() != null. The runner's transformation no longer has a key selector. SavepointWriterITCase.java:124 uses AUTOMATIC mode, so batch is a supported path. Open step: that the sorter's secondary order is by timestamp was not re-read here.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Nested state backend takes 100% of the slot's managed memory without the outer job declaring it",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 158,
+            "trigger": "RocksDB or ForSt reader (StreamOperatorContextBuilder passes fraction 1.0) or writer (getConfig sets STATE_BACKEND fraction 1.0), with another managed-memory consumer in the same slot. Examples: a BATCH sort, join or aggregate in the same slot sharing group as the state source (a SQL query over state tables), or a sorted keyed operator upstream of the bootstrap vertex. Also a setup with managed memory size 0.",
+            "wrong_behavior": "The nested backend now reserves the whole real slot MemoryManager instead of a private 64 MB one. The co-located operator, or the backend if it comes second, can fail with a memory reservation or allocation error, in jobs that worked before. With zero managed memory the backend gets no budget where it had 64 MB before.",
+            "evidence": "SavepointEnvironment.java:157-159 now takes the task's MemoryManager. StreamOperatorContextBuilder.build passes 1.0 to streamOperatorStateContext. StateBootstrapTransformation.java:246 sets the fraction to 1.0. RocksDBSharedResourcesFactory.java:49-50 reserves through env.getMemoryManager() with that fraction. The outer source and runner transformations declare no STATE_BACKEND use case. Open step: whether a particular co-located operator's share is reserved at the same time was not reproduced.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "keySelector no longer closure-cleaned after dropping keyBy",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "reason": "getConfig() runs before this point and already Java-serializes the uncleaned keySelector (setStatePartitioner followed by serializeAllConfigs, StateBootstrapTransformation.java:235-247). A selector that needed cleaning to be serializable would therefore already have failed with the old code."
+          },
+          {
+            "title": "New StreamingRuntimeContext precondition breaks the reader input formats",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 151,
+            "reason": "The readers run through InputFormatSource, which hands the format SourceOperator's runtimeContext (SourceOperator.java:313-385). That is a StreamingRuntimeContext."
+          },
+          {
+            "title": "Partitioner max parallelism differs from keyBy's",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 194,
+            "reason": "The partitioner is built with localMaxParallelism, the same value passed to setMaxParallelism on the downstream transform."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 14162,
+        "cache_read_input_tokens": 582226,
+        "cache_creation_input_tokens": 77593,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 14162,
+            "cacheReadInputTokens": 582226,
+            "cacheCreationInputTokens": 77593,
+            "webSearchRequests": 0,
+            "costUSD": 0.5102506,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6739,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77593,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5102506,
+        "estimated_cost_usd": null,
+        "duration_s": 99.685
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StateBootstrapTransformation imports / writeOperatorSubtaskStates (PartitionTransformation replaces keyBy)",
+            "checked": "Partitioner and max parallelism; closure cleaning (selector is already serialized in getConfig before the old keyBy ran); key-type validation and batch-mode input sorting that keyBy supplied; managed-memory declaration of the outer vertex."
+          },
+          {
+            "location": "SavepointEnvironment fields and constructor (borrowed IOManager, MemoryManager, SharedResources, TaskManagerRuntimeInfo)",
+            "checked": "RuntimeContext type on both writer and reader paths (SourceOperator passes StreamingRuntimeContext to InputFormatSource); concurrent use from the bootstrap thread; nobody closes the borrowed managers; slot-budget contention; lifetime of leases on cancel."
+          },
+          {
+            "location": "SavepointEnvironment.getTaskManagerInfo",
+            "checked": "RocksDB, ForSt and changelog consumers now see the real TM config and tmp working directory; instance directories are per job and operator."
+          },
+          {
+            "location": "SavepointTaskManagerRuntimeInfo (deleted)",
+            "checked": "Old values were an empty config and the first spill directory; getTmpDirectories and external address threw. Searched the module for remaining references and found none."
+          },
+          {
+            "location": "StreamingRuntimeContext.getMemoryManager/getIOManager/getSharedResources",
+            "checked": "Plain delegation to the task Environment, whose objects are shared across slot tasks and threads."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "State readers now reserve the slot's whole managed memory, colliding with managed-memory operators in the same slot",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 158,
+            "trigger": "Read a savepoint with a RocksDB (or ForSt) backend using default managed memory, where the reader source is chained or slot-shared with a concurrently running managed-memory operator. Example: a batch SQL state-table query with a local hash aggregate chained to the source.",
+            "wrong_behavior": "StreamOperatorContextBuilder passes managedMemoryFraction 1.0, so the reader backend reserves 100% of the real slot budget. The job graph gives the source no managed-memory use case, so the chained operator is also entitled to 100%. Whichever allocates second fails with a memory allocation or reservation error. Before this commit the reader used a private 64 MB MemoryManager, so these jobs did not collide.",
+            "evidence": "StreamOperatorContextBuilder.java:129-139 passes 1.0. RocksDBSharedResourcesFactory.java:49-50 reserves that fraction from env.getMemoryManager(). SavepointEnvironment.java:158 now returns the enclosing task's manager. I did not run a job or read the hash aggregate's allocation code; that step is open.",
+            "confidence": 0.65
+          },
+          {
+            "title": "An abandoned bootstrap thread now holds the real slot's managed memory after cancel or failover",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 158,
+            "trigger": "A keyed bootstrap job with RocksDB is cancelled, or fails in the outer task or a peer, before endInput() is called.",
+            "wrong_behavior": "BootstrapStreamTaskRunner has no close() or cancel, so the nested thread stays blocked in input.take(). Its RocksDB backend is never disposed and keeps its lease on the TaskManager slot's MemoryManager and shared resources. Previously it pinned only a private 64 MB manager. Now the slot reports unreleased managed memory when closed, and each failover can leave another thread and native backend behind, reusing or blocking the slot budget.",
+            "evidence": "BootstrapStreamTaskRunner.java overrides only open, processElement and endInput. BootstrapStreamTask.processInput blocks on input.take() and cancelTask() is empty. SavepointEnvironment.java:157-159 borrows the slot's managers. The missing cleanup predates the commit; what it now holds is new. I did not read TaskSlot close.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Replacing keyBy drops key-type validation",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "trigger": "A bootstrap transformation keyed by a type that KeyedStream rejects, for example an array key such as byte[], or a POJO that does not override hashCode.",
+            "wrong_behavior": "stream.keyBy used to throw InvalidProgramException when the job was built. PartitionTransformation skips validateKeyType, so the job runs with identity hash codes. The sender and the nested operator can compute different key groups, giving a key-group range failure at runtime. At parallelism 1 it can write a savepoint whose keys sit in the wrong key groups, so a restored job cannot find that state.",
+            "evidence": "KeyedStream.java:162-163 calls clean and validateKeyType; the new code at StateBootstrapTransformation.java:188-194 calls neither. OneInputStateTransformation.keyBy (138-157) does no validation of its own.",
+            "confidence": 0.85
+          },
+          {
+            "title": "BATCH execution mode no longer feeds the bootstrap operator key-sorted input",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "trigger": "A keyed bootstrap transformation run with execution.runtime-mode=BATCH, with several records per key that carry timestamps, or with a large key space on RocksDB.",
+            "wrong_behavior": "With keyBy the runner vertex was keyed, so batch mode sorted its input by key and timestamp. Without a state key selector the records now arrive in network interleaving order. A bootstrap function that keeps the last value per key can write a stale value, and RocksDB writes lose key locality.",
+            "evidence": "StateBootstrapTransformation.java:187-194 builds a bare PartitionTransformation, and transform() on a plain DataStream sets no state key selector. That batch sorting is keyed on the selector is from my knowledge of BatchExecutionUtils; I did not re-read it here.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Reader input formats might not receive a StreamingRuntimeContext and would fail the new precondition",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 151,
+            "reason": "SourceOperator.initReader returns its StreamingRuntimeContext from RichSourceReaderContext.getRuntimeContext (SourceOperator.java:313,383-385). InputFormatSource.java:130-133 and 237 passes it to the format. The writer passes the operator's own getRuntimeContext()."
+          },
+          {
+            "title": "Dropping the keyBy closure cleaning leaves a non-serializable key selector",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 194,
+            "reason": "getConfig runs before the old keyBy and already serializes the raw selector through setStatePartitioner and serializeAllConfigs, so a selector that needed cleaning already failed there."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 22,
+        "output_tokens": 17860,
+        "cache_read_input_tokens": 668278,
+        "cache_creation_input_tokens": 88488,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 22,
+            "outputTokens": 17860,
+            "cacheReadInputTokens": 668278,
+            "cacheCreationInputTokens": 88488,
+            "webSearchRequests": 0,
+            "costUSD": 0.5994238000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 9484,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 88488,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5994238000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 122.374
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StateBootstrapTransformation imports and writeOperatorSubtaskStates (partitioning replacement)",
+            "checked": "Compared with DataStream.keyBy and the KeyedStream constructors: key type validation, closure cleaning, partitioner max parallelism, keyless branch, and the keyed flag on the outer runner. Key type validation is lost (see concern)."
+          },
+          {
+            "location": "SavepointEnvironment fields and imports",
+            "checked": "The new taskManagerRuntimeInfo field is final and assigned once. The old IOManager, MemoryManager and SharedResources construction is fully removed."
+          },
+          {
+            "location": "SavepointEnvironment constructor",
+            "checked": "Traced both callers (BootstrapStreamTaskRunner.open and StreamOperatorContextBuilder.build). The ctx type check rejects non-StreamingRuntimeContext. Production paths pass the operator or source runtime context. Neither caller closes the borrowed managers."
+          },
+          {
+            "location": "SavepointEnvironment.getTaskManagerInfo",
+            "checked": "Now returns the real TaskManagerRuntimeInfo, so the methods that used to throw now work and the configuration is the real one rather than empty."
+          },
+          {
+            "location": "SavepointTaskManagerRuntimeInfo (deleted)",
+            "checked": "Grep shows no remaining references."
+          },
+          {
+            "location": "StreamingRuntimeContext.getMemoryManager/getIOManager/getSharedResources",
+            "checked": "Plain delegation to taskEnvironment."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Replacing keyBy drops key type validation, so unhashable keys (enum, array, POJO without hashCode) are silently accepted",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "trigger": "A bootstrap transformation keyed by an enum or array, e.g. OperatorTransformation.bootstrapWith(stream).keyBy(e -> e.color /* enum */).transform(fn), or a key selector returning byte[]. A POJO key that does not override hashCode() also qualifies.",
+            "wrong_behavior": "Before the commit, stream.keyBy(keySelector) threw InvalidProgramException ('Type ... cannot be used as key') while building the job. Now the job is accepted, and key groups come from key.hashCode(), which is identity-based for these types and differs between JVMs and, for arrays, between equal instances. Across TaskManagers the partitioner's subtask choice can disagree with the key group the state backend computes, failing with a key-group-out-of-range error. In a single JVM the job can succeed and write a savepoint with keys in unstable key groups (duplicated or unfindable state).",
+            "evidence": "DataStream.java:276 `new KeyedStream<>(this, clean(key))` leads to KeyedStream.java:118 and 163 `this.keyType = validateKeyType(keyType)`, which rejects arrays, enums and POJOs using Object.hashCode (KeyedStream.java:225-237). The new code at StateBootstrapTransformation.java:188-194 builds the PartitionTransformation directly. OneInputStateTransformation.java:138-197 does no validation, and a grep finds validateKeyType only in KeyedStream. KeyGroupRangeAssignment.java:65 uses key.hashCode().",
+            "confidence": 0.88
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Dropping keyBy also drops closure cleaning of the key selector",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 194,
+            "reason": "getConfig (line 178, before the partitioning) already stores the selector with setStatePartitioner and calls serializeAllConfigs() at line 247, which serializes it immediately (StreamConfig.java:220-229). A selector that needed cleaning to be serializable already failed there before the old keyBy ran, so no input that used to work now fails."
+          },
+          {
+            "title": "Partitioner max parallelism changes from the default 128 to localMaxParallelism",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 194,
+            "reason": "The same localMaxParallelism is set on the downstream transformation (line 202) and is used by the nested backend (BootstrapStreamTaskRunner → SavepointEnvironment). The partitioner and the state backend therefore agree on the key group count."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 10041,
+        "cache_read_input_tokens": 328172,
+        "cache_creation_input_tokens": 72097,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 10041,
+            "cacheReadInputTokens": 328172,
+            "cacheCreationInputTokens": 72097,
+            "webSearchRequests": 0,
+            "costUSD": 0.4216392,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5141,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 72097,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4216392,
+        "estimated_cost_usd": null,
+        "duration_s": 71.781
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C3",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "KeyedStream's constructor is the only place validateKeyType runs. The new PartitionTransformation path skips it, and OneInputStateTransformation.keyBy does no check of its own."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C4"
+            ],
+            "decision": "report",
+            "reason": "OneInputTransformationTranslator.maybeApplyBatchExecutionSettings only requests SORTED input when getStateKeySelector() is non-null. VariableLengthByteKeyComparator orders by key and then timestamp. The docs require BATCH mode for SavepointWriter, so this is the main path."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1"
+            ],
+            "decision": "report",
+            "reason": "The reader reserves fraction 1.0 of the real slot MemoryManager without declaring a use case. A chained batch hash aggregate is given its own fraction of the same budget and allocates pages when its hash map is constructed. SQL over savepoints runs in batch mode, so the path is reachable."
+          },
+          {
+            "ids": [
+              "runtime-C2"
+            ],
+            "decision": "report",
+            "reason": "BootstrapStreamTaskRunner has no close(), and the nested thread blocks in input.take() with an empty cancelTask(). The thread leak is old, but this commit makes it hold a reservation on the real slot's memory manager instead of a private one."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "runtime-D2",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "getConfig() runs before the partitioning and already serializes the raw selector through setStatePartitioner and serializeAllConfigs (StateBootstrapTransformation.java:235-247)."
+          },
+          {
+            "ids": [
+              "contracts-D2",
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "Two specialists traced the readers through InputFormatSource to SourceOperator's StreamingRuntimeContext, and the writer passes its operator's own getRuntimeContext(). I found nothing that contradicts this."
+          },
+          {
+            "ids": [
+              "contracts-D3",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The partitioner, the runner's setMaxParallelism and the nested environment all use the same localMaxParallelism."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Keyed bootstrap in BATCH mode no longer gets input sorted by key and timestamp",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "failure": "SavepointWriter jobs are documented to run in BATCH mode, where OneInputTransformationTranslator.maybeApplyBatchExecutionSettings requests SORTED input only if the transformation has a state key selector. Building a plain DataStream from a PartitionTransformation leaves that selector null, so the sort by key and then timestamp is silently dropped. A KeyedStateBootstrapFunction that keeps the latest value per key, or appends to list state, now sees timestamped records in network arrival order. It can write stale or misordered state into the savepoint without any error.",
+            "fix": "Keep `stream.keyBy(keySelector)` so the runner stays keyed and its input stays sorted. Solve the memory conflict by giving the nested backend only its share of managed memory: declare the STATE_BACKEND use case on the runner and use the resulting fraction instead of the hard-coded 1.0."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "State readers reserve 100% of the slot's managed memory and collide with chained batch operators",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 158,
+            "failure": "Take a batch SQL query such as `SELECT k, COUNT(*) ... GROUP BY k` over a savepoint table with the RocksDB backend, where a local hash aggregate is chained to the state source. The aggregate allocates pages from the slot's MemoryManager when its hash map is created. StreamOperatorContextBuilder then opens the reader backend with fraction 1.0, which now reserves the entire budget of that same MemoryManager. The reservation fails with \"Not enough memory left to reserve from the slot's managed memory\" and the job fails, whereas the reader previously used its own 64 MB manager.",
+            "fix": "Declare the slot-scope STATE_BACKEND managed memory use case on the reader source transformation, and pass the fraction computed for that operator to `streamOperatorStateContext` instead of the constant 1.0."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Bypassing keyBy drops key type validation, so keys without a stable hashCode are accepted",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java",
+            "line": 188,
+            "failure": "A bootstrap keyed by an array, an enum, or a POJO that does not override hashCode() used to fail at job construction with InvalidProgramException from KeyedStream.validateKeyType. The new code creates the PartitionTransformation directly, and nothing else on this path validates the key type. Key groups are then derived from identity hash codes, which differ between the sender and the nested backend. The job either fails with a key group range error or, for example at parallelism 1, silently writes state into key groups where the restored job cannot find it.",
+            "fix": "Run the KeyedStream key type validation before building the partitioning, either by keeping `stream.keyBy(...)` or by constructing a KeyedStream with keySelector and keyType just for its check."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Cancelled or failed bootstrap tasks leave the slot's managed memory reserved",
+            "file": "flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java",
+            "line": 158,
+            "failure": "If a keyed RocksDB bootstrap task is cancelled or fails before endInput(), BootstrapStreamTaskRunner has no close() to stop its nested thread, which stays blocked in BootstrapStreamTask.processInput on input.take(). The nested backend is therefore never disposed. Since this commit its reservation of 100% of managed memory is held on the real slot's MemoryManager rather than a private one. After a failover that reuses the slot, operators that need managed memory, such as an upstream batch sort, cannot allocate it, so the job can keep failing.",
+            "fix": "Override close() in BootstrapStreamTaskRunner to interrupt or cancel the nested thread if it is still running and join it, so the nested task's cleanUp releases the backend and its memory before the outer task ends."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 8540,
+        "cache_read_input_tokens": 293731,
+        "cache_creation_input_tokens": 85399,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 8540,
+            "cacheReadInputTokens": 293731,
+            "cacheCreationInputTokens": 85399,
+            "webSearchRequests": 0,
+            "costUSD": 0.9127782,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2857,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 85399,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9127782,
+        "estimated_cost_usd": null,
+        "duration_s": 69.986
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:51:03.313913+00:00"
+}

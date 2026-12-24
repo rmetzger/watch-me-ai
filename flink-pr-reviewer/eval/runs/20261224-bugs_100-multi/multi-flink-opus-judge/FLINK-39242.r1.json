@@ -1,0 +1,942 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-39242",
+  "subsystem": "python",
+  "split": "holdout",
+  "introducing_sha": "ea9c8be883e81ed19aa31d5f125acd2a1cf7b0ce",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] get_columns() and get_column() wrap the Java Class instead of the column\n`flink-python/pyflink/table/catalog.py:1525`\n\n- **Failure:** `_from_j_column` passes `j_column.getClass()` to `PhysicalColumn`, `ComputedColumn` and `MetadataColumn`, so each wrapper holds a `java.lang.Class`. For any `table.get_resolved_schema().get_columns()` or `get_column(...)`, `get_name()` silently returns `org.apache.flink.table.catalog.Column$PhysicalColumn` instead of the column name. `get_data_type()`, `get_comment()` and `as_summary_string()` raise a py4j error. All columns of the same kind compare equal.\n- **Fix:** Pass `j_column` itself to the three constructors at lines 1525, 1527 and 1529.\n\n## 2. [BLOCKING] Column.get_data_type() returns a bare DataType and loses the actual type\n`flink-python/pyflink/table/catalog.py:1602`\n\n- **Failure:** `_from_java_data_type` already returns the Python type, but the result is wrapped again in `DataType(...)`, whose first parameter is `nullable`. `Column.physical('a', DataTypes.BIGINT()).get_data_type()` therefore returns a base `DataType` with the `BigIntType` stored in `_nullable`. It does not equal `DataTypes.BIGINT()`, and `_to_java_data_type` rejects it as unsupported.\n- **Fix:** Use `return _from_java_data_type(j_data_type)`.\n\n## 3. [MAJOR] Column.computed() passes the Python ResolvedExpression to Java\n`flink-python/pyflink/table/catalog.py:1552`\n\n- **Failure:** `j_resolved_expression = resolved_expression` does not unwrap the Python object before the py4j call to `Column.computed(String, ResolvedExpression)`. Py4j cannot pass the Python wrapper as a Java `ResolvedExpression`, so every call with the documented argument type raises. Computed columns cannot be created from Python.\n- **Fix:** Use `j_resolved_expression = resolved_expression._j_resolved_expr`, as `WatermarkSpec.of` does.\n\n## 4. [MAJOR] with_comment(), copy() and rename() return raw Java objects, and copy() does not convert its DataType\n`flink-python/pyflink/table/catalog.py:1655`\n\n- **Failure:** In all three column subclasses these methods return the py4j result directly instead of a Python `Column`. `Column.physical('a', t).rename('b').get_name()` fails, and so does passing the result to `ResolvedSchema.of`, which reads `c._j_column`. `copy(DataTypes.STRING())` always raises because the Python `DataType` is handed to Java `copy(DataType)` unconverted.\n- **Fix:** Wrap each result in the matching Python class, e.g. `PhysicalColumn(self._j_physical_column.rename(new_name))`, and call `copy` with `_to_java_data_type(new_data_type)`. Do the same in `ComputedColumn` and `MetadataColumn`.\n\n## 5. [MAJOR] ResolvedSchema constructor passes Java arrays where Java requires Lists\n`flink-python/pyflink/table/catalog.py:1940`\n\n- **Failure:** `ResolvedSchema([Column.physical('a', DataTypes.INT())], [], None)` builds `Column[]` and `WatermarkSpec[]` with `to_jarray`. The only Java constructor is `ResolvedSchema(List<Column>, List<WatermarkSpec>, UniqueConstraint)`, and py4j does not convert Java arrays to `List`. The call always raises a missing-constructor error. This constructor is the only Python way to build a resolved schema with watermarks or a primary key.\n- **Fix:** Pass Python lists, `[c._j_column for c in columns]` and `[w._j_watermark_spec for w in watermark_specs]`. The gateway is created with `auto_convert=True` and converts them to `java.util.List`.\n\n## 6. [MAJOR] UniqueConstraint.primary_key() calls a constructor that does not exist\n`flink-python/pyflink/table/catalog.py:1884`\n\n- **Failure:** The method calls `UniqueConstraint(name, columns)` on the Java class. Java has only a private four-argument constructor; the public factory is the static `primaryKey(String, List<String>)`. Every call to `UniqueConstraint.primary_key('pk', ['a'])` raises a py4j error, so primary keys cannot be created from Python.\n- **Fix:** Call `gateway.jvm.org.apache.flink.table.catalog.UniqueConstraint.primaryKey(name, columns)`.\n\n## 7. [MAJOR] UniqueConstraint.get_type_string() calls a private Java method\n`flink-python/pyflink/table/catalog.py:1899`\n\n- **Failure:** `UniqueConstraint.getTypeString()` is declared `private` in Java, and py4j can only invoke public methods. `schema.get_primary_key().get_type_string()` therefore always raises a 'method does not exist' error, although the method is listed in the API reference.\n- **Fix:** Compute the string in Python from `self.get_type()` (`PRIMARY_KEY` -> 'PRIMARY KEY', `UNIQUE_KEY` -> 'UNIQUE'), or remove the method and its docs entry.\n\n## 8. [MINOR] ComputedColumn.get_expression() returns an unwrapped Java object\n`flink-python/pyflink/table/catalog.py:1700`\n\n- **Failure:** `get_expression()` returns the raw Java expression and is annotated `-> None`. Python methods such as `as_summary_string()` and `get_output_data_type()` are missing on the result. Passing it to `WatermarkSpec.of` also fails, because that reads `_j_resolved_expr`.\n- **Fix:** Return `ResolvedExpression(self._j_computed_column.getExpression())` and annotate the method with `-> ResolvedExpression`.\n\n## 9. [MINOR] UniqueConstraint compares by identity, so equal primary keys are unequal\n`flink-python/pyflink/table/catalog.py:1869`\n\n- **Failure:** `Constraint` and `UniqueConstraint` do not define `__eq__`, `__hash__` or `__str__`, unlike `Column`, `WatermarkSpec` and `ResolvedSchema` in this commit. `get_primary_key()` creates a new wrapper on every call, so `schema.get_primary_key() == schema.get_primary_key()` is `False`. `str()` prints the default Python object representation instead of the constraint.\n- **Fix:** Add `__eq__`, `__hash__` and `__str__` to `Constraint` that delegate to `_j_constraint.equals`, `hashCode` and `toString`.\n\n## 10. [MINOR] get_column_names(), get_primary_key_indexes() and get_columns() on the constraint return py4j containers\n`flink-python/pyflink/table/catalog.py:2002`\n\n- **Failure:** These methods are annotated as returning `List` but return a py4j `JavaList`, or a `JavaArray` for `get_primary_key_indexes()` (line 2047); `UniqueConstraint.get_columns()` (line 1893) does the same. `schema.get_column_names() == ['a', 'b']` is therefore silently `False`, and code that needs a real `list` breaks. The deprecated `TableSchema.get_field_names()` returns a real list, so users who migrate as instructed hit this.\n- **Fix:** Wrap the three results in `list(...)`.\n\n## 11. [MINOR] Operators inherited by ResolvedExpression always fail, including ==\n`flink-python/pyflink/table/resolved_expression.py:41`\n\n- **Failure:** `ResolvedExpression` extends the Python `Expression`, whose operators call methods such as `isEqual`, `plus` and `as` by name on `_j_expr`. Here `_j_expr` is a plain Java `ResolvedExpression`, which does not have these methods; only `ApiExpression` does. For an expression from `get_watermark_expression()`, `expr == other`, `expr + 1` and `expr.alias('w')` all raise a py4j error.\n- **Fix:** Pass an `ApiExpression` to the superclass, e.g. `super().__init__(get_gateway().jvm.Expressions.lit(j_resolved_expr))` if `valueLiteral` accepts expressions, or otherwise through a small Java helper that wraps it. Keep `_j_resolved_expr` for the resolved accessors. If only value comparison is intended, override `__eq__` and `__hash__` to delegate to Java `equals` and `hashCode`.",
+  "review_usage": {
+    "input_tokens": 46,
+    "output_tokens": 36009,
+    "cache_read_input_tokens": 1302104,
+    "cache_creation_input_tokens": 282990,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 36,
+        "outputTokens": 28373,
+        "cacheReadInputTokens": 989377,
+        "cacheCreationInputTokens": 194914,
+        "webSearchRequests": 0,
+        "costUSD": 1.1623957,
+        "thinkingTokens": 9674,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 194914
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 10508,
+        "cacheReadInputTokens": 312727,
+        "cacheCreationInputTokens": 88076,
+        "webSearchRequests": 0,
+        "costUSD": 0.9773534,
+        "thinkingTokens": 2726,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 88076
+      }
+    },
+    "reported_cost_usd": 2.1397491,
+    "estimated_cost_usd": null,
+    "duration_s": 327.845
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`_from_j_column` passes `j_column.getClass()` to `PhysicalColumn`, `ComputedColumn` and `MetadataColumn`, so each wrapper holds a `java.lang.Class`.",
+    "reasoning": "Finding #1 identifies the exact root cause in catalog.py: all three column wrappers receive j_column.getClass() instead of j_column. It also describes the resulting failures and proposes the same fix as the ground truth.\n\nThe other ten findings are concrete and actionable, mostly describing specific py4j and type-conversion failures. I have not verified them against the source. Finding #9 (identity equality on UniqueConstraint) is a minor API-consistency point and is the only one counted as likely noise.",
+    "total_findings": 11,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 411,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4231,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 411,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4231,
+          "webSearchRequests": 0,
+          "costUSD": 0.0213161,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4231,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0213161,
+      "estimated_cost_usd": null,
+      "duration_s": 3.153
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "007c05d2d133",
+  "scoring_hash": "3356e2ba1dfa",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "pyflink/table/__init__.py __all__",
+            "checked": "Only a trailing comma added. ResolvedExpression is not exported, which affects docs references only."
+          },
+          {
+            "location": "catalog.py imports and __all__",
+            "checked": "Import chain catalog -> resolved_expression -> pyflink.table.Expression: the same partial-package dependency already existed through schema.py, and __init__ imports expression early."
+          },
+          {
+            "location": "Column.__init__/__eq__/__hash__/__str__",
+            "checked": "Delegate to Java equals/hashCode/toString, which Java Column implements."
+          },
+          {
+            "location": "Column._from_j_column",
+            "checked": "Broken: wraps j_column.getClass() rather than the column."
+          },
+          {
+            "location": "Column.physical",
+            "checked": "Converts the DataType and calls the existing Java factory."
+          },
+          {
+            "location": "Column.computed",
+            "checked": "Passes the Python wrapper to Java."
+          },
+          {
+            "location": "Column.metadata",
+            "checked": "Argument order and nullable metadata key match the Java factory."
+          },
+          {
+            "location": "Column.get_data_type",
+            "checked": "Double-wraps the converted type."
+          },
+          {
+            "location": "Column.get_name/get_comment/as_summary_string",
+            "checked": "Delegate to Java with Optional unwrapped. Correct on a correctly wrapped column."
+          },
+          {
+            "location": "PhysicalColumn/ComputedColumn/MetadataColumn with_comment/copy/rename",
+            "checked": "Return raw Java objects; copy passes a Python DataType."
+          },
+          {
+            "location": "PhysicalColumn/ComputedColumn/MetadataColumn accessors, eq, hash",
+            "checked": "explainExtras, isVirtual, getMetadataKey and isPersisted exist on the Java side; get_expression returns a raw Java object."
+          },
+          {
+            "location": "WatermarkSpec (all methods)",
+            "checked": "of() passes _j_resolved_expr to the Java factory; getters and eq/hash delegate correctly."
+          },
+          {
+            "location": "Constraint, ConstraintType",
+            "checked": "Enum names PRIMARY_KEY and UNIQUE_KEY are looked up by name; getters delegate."
+          },
+          {
+            "location": "UniqueConstraint.__init__/primary_key/get_columns/get_type_string",
+            "checked": "Java constructor is private with 4 parameters and getTypeString is private. No eq/str overrides."
+          },
+          {
+            "location": "ResolvedSchema.__init__",
+            "checked": "Passes Java arrays to a constructor taking Lists."
+          },
+          {
+            "location": "ResolvedSchema.of/physical",
+            "checked": "Java varargs of(Column...) and physical(String[], DataType[]) overloads accept arrays."
+          },
+          {
+            "location": "ResolvedSchema get_* and to_*_row_data_type",
+            "checked": "getColumn has int and String overloads; get_columns goes through the broken _from_j_column; get_column_names and get_primary_key_indexes return Java containers."
+          },
+          {
+            "location": "resolved_expression.py ResolvedExpression",
+            "checked": "__init__ and __getattr__ give _j_expr; the inherited Expression operators expect an ApiExpression."
+          },
+          {
+            "location": "schema.py Builder.from_resolved_schema",
+            "checked": "Java Builder.fromResolvedSchema receives the underlying Java schema."
+          },
+          {
+            "location": "table.py get_schema docstring and get_resolved_schema",
+            "checked": "Java Table.getResolvedSchema exists and is wrapped correctly."
+          },
+          {
+            "location": "table_result.py get_table_schema docstring and get_resolved_schema",
+            "checked": "Java TableResult.getResolvedSchema exists; get_table_schema behavior is unchanged."
+          },
+          {
+            "location": "TableResult.java, Constraint.java",
+            "checked": "Javadoc only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "_from_j_column wraps the column's Java Class instead of the column",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1525,
+            "trigger": "table.get_resolved_schema().get_columns() or get_column(0), then get_name(), get_data_type(), ==, or str().",
+            "wrong_behavior": "Every returned wrapper holds a java.lang.Class. get_name() returns the class name (org.apache.flink.table.catalog.Column$PhysicalColumn) instead of the column name. get_data_type, get_comment and is_persisted raise, and all physical columns compare equal to each other.",
+            "evidence": "catalog.py _from_j_column: PhysicalColumn(j_physical_column=j_column.getClass()), and the same for computed and metadata. get_columns and get_column both go through it.",
+            "confidence": 0.99
+          },
+          {
+            "title": "get_data_type double-wraps the converted type",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1586,
+            "trigger": "Column.physical('a', DataTypes.BIGINT()).get_data_type()",
+            "wrong_behavior": "Returns a bare DataType whose _nullable is the BigIntType object, not BigIntType. isinstance checks, equality and converting it back to Java are all wrong.",
+            "evidence": "`return DataType(_from_java_data_type(j_data_type))`; types.py:60 is DataType.__init__(self, nullable=True). The sibling TableSchema returns _from_java_data_type directly.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Column.computed passes the Python ResolvedExpression to Java",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1550,
+            "trigger": "Column.computed('c', some_resolved_expression)",
+            "wrong_behavior": "The call fails in py4j instead of creating a computed column: the Python object is not a Java ResolvedExpression.",
+            "evidence": "`j_resolved_expression = resolved_expression` is handed to Column.computed (Column.java:64). The sibling WatermarkSpec.of uses watermark_expression._j_resolved_expr.",
+            "confidence": 0.95
+          },
+          {
+            "title": "with_comment, copy and rename return raw Java objects, and copy passes a Python DataType",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1642,
+            "trigger": "Column.physical('a', t).with_comment('x').get_name(); or col.copy(DataTypes.INT()); or col.rename('b') passed into ResolvedSchema.of.",
+            "wrong_behavior": "with_comment and rename return a JavaObject instead of a Python Column, so get_name() and use in ResolvedSchema.of (c._j_column) fail. copy() fails because the Python DataType is never converted with _to_java_data_type. This affects all three column subclasses.",
+            "evidence": "`return self._j_physical_column.withComment(comment)`, `.copy(new_data_type)`, `.rename(new_name)`, repeated in ComputedColumn and MetadataColumn.",
+            "confidence": 0.97
+          },
+          {
+            "title": "ResolvedSchema constructor passes Java arrays where Java expects Lists",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1955,
+            "trigger": "ResolvedSchema([Column.physical('a', DataTypes.INT())], [], None)",
+            "wrong_behavior": "py4j finds no matching constructor and raises, so a schema with watermarks or a primary key cannot be built from Python.",
+            "evidence": "to_jarray produces Column[] and WatermarkSpec[] (util/java_utils.py:27-38). ResolvedSchema.java:67 takes (List<Column>, List<WatermarkSpec>, UniqueConstraint) and has no array overload.",
+            "confidence": 0.95
+          },
+          {
+            "title": "UniqueConstraint.primary_key calls a non-existent constructor",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1870,
+            "trigger": "UniqueConstraint.primary_key('pk', ['a'])",
+            "wrong_behavior": "Always raises a py4j constructor error.",
+            "evidence": "It calls JUniqueConstraint(name, columns). UniqueConstraint.java:46 has only a private 4-argument constructor; the factory is the static primaryKey(name, columns) at line 42.",
+            "confidence": 0.98
+          },
+          {
+            "title": "get_type_string calls a private Java method",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1886,
+            "trigger": "schema.get_primary_key().get_type_string()",
+            "wrong_behavior": "py4j raises because the method is not accessible.",
+            "evidence": "UniqueConstraint.java:59 declares `private String getTypeString()`.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Inherited Expression operations on ResolvedExpression fail",
+            "file": "flink-python/pyflink/table/resolved_expression.py",
+            "line": 26,
+            "trigger": "expr = schema.get_watermark_specs()[0].get_watermark_expression(), then expr.alias('w'), expr == other, or expr.cast(...)",
+            "wrong_behavior": "The calls go to isEqual, as or cast on a Java ResolvedExpression, which has none of these methods, so py4j raises. == between two resolved expressions does not compare them.",
+            "evidence": "resolved_expression.py subclasses Expression and sets the Java ResolvedExpression as _j_expr. expression.py:275-280 invokes ApiExpression methods by name on _j_expr, and Java ResolvedExpression extends Expression, not ApiExpression.",
+            "confidence": 0.7
+          },
+          {
+            "title": "UniqueConstraint lacks equality and string forwarding, unlike its sibling wrappers",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1855,
+            "trigger": "schema.get_primary_key() == schema.get_primary_key()",
+            "wrong_behavior": "Returns False because it compares object identity, although the Java constraints are equal.",
+            "evidence": "Constraint and UniqueConstraint define no __eq__, __hash__ or __str__. Column, WatermarkSpec and ResolvedSchema all forward them, and Java UniqueConstraint.java:97 implements equals.",
+            "confidence": 0.85
+          },
+          {
+            "title": "List-returning accessors hand back py4j containers",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 2002,
+            "trigger": "schema.get_column_names() == ['a', 'b']; also get_primary_key_indexes() and UniqueConstraint.get_columns().",
+            "wrong_behavior": "A JavaList or JavaArray is returned despite the List annotation, so comparing with a Python list is False and the result fails in code that requires a real list.",
+            "evidence": "`return self._j_resolved_schema.getColumnNames()` with no list(). The sibling TableSchema.get_field_names (table_schema.py:89) and Catalog.list_databases (catalog.py:67) wrap with list().",
+            "confidence": 0.65
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Circular import through resolved_expression importing pyflink.table",
+            "file": "flink-python/pyflink/table/resolved_expression.py",
+            "line": 20,
+            "reason": "schema.py, already imported by catalog.py before this commit, does the same `from pyflink.table import Expression`, and pyflink/table/__init__.py imports expression before the modules that reach catalog."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9462,
+        "cache_read_input_tokens": 283454,
+        "cache_creation_input_tokens": 65528,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10659,
+            "cacheReadInputTokens": 283454,
+            "cacheCreationInputTokens": 65528,
+            "webSearchRequests": 0,
+            "costUSD": 0.3970674,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3774,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 65528,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3970674,
+        "estimated_cost_usd": null,
+        "duration_s": 248.077
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "catalog.py Column.__init__/__eq__/__hash__/__str__",
+            "checked": "Delegates to the Java object; no shared mutable state or resources."
+          },
+          {
+            "location": "catalog.py Column._from_j_column",
+            "checked": "Wrapper receives getClass() rather than the column: broken."
+          },
+          {
+            "location": "catalog.py Column.physical/computed/metadata",
+            "checked": "Compared with the Java factories; computed passes the Python wrapper to Java."
+          },
+          {
+            "location": "catalog.py Column.get_data_type/get_name/get_comment/as_summary_string",
+            "checked": "get_data_type double-wraps; Optional handling is fine."
+          },
+          {
+            "location": "catalog.py Physical/Computed/MetadataColumn",
+            "checked": "with_comment/copy/rename/get_expression return raw Java objects; copy takes a Python DataType; the boolean accessors are fine."
+          },
+          {
+            "location": "catalog.py WatermarkSpec",
+            "checked": "of() unwraps the expression; accessors, equality and hash are fine."
+          },
+          {
+            "location": "catalog.py Constraint",
+            "checked": "Accessors and the enum name mapping match Java."
+          },
+          {
+            "location": "catalog.py UniqueConstraint",
+            "checked": "primary_key calls a private constructor; get_type_string calls a private method."
+          },
+          {
+            "location": "catalog.py ResolvedSchema __init__/of/physical",
+            "checked": "__init__ passes arrays where Java takes Lists; of and physical match the varargs/array overloads."
+          },
+          {
+            "location": "catalog.py ResolvedSchema accessors/row types",
+            "checked": "Java methods exist; column wrapping goes through the broken _from_j_column."
+          },
+          {
+            "location": "resolved_expression.py",
+            "checked": "Constructor and delegation are fine. Import order: pyflink.table loads expression (line 119) before anything that pulls in catalog, so no cycle."
+          },
+          {
+            "location": "schema.py from_resolved_schema and TYPE_CHECKING import",
+            "checked": "No runtime cycle; delegates to the Java builder."
+          },
+          {
+            "location": "table.py get_resolved_schema, table_result.py get_resolved_schema",
+            "checked": "Plain wrapper of the Java call; no resources or lifecycle effect."
+          },
+          {
+            "location": "TableResult.java, Constraint.java",
+            "checked": "Javadoc only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "_from_j_column wraps the Java Class object instead of the column",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1524,
+            "trigger": "table.get_resolved_schema().get_columns()[0].get_name(), or get_column('a').",
+            "wrong_behavior": "The returned wrapper holds a java.lang.Class. get_name() returns the class name, get_data_type/get_comment/as_summary_string fail, and str/eq/hash act on the Class, so all columns of one kind compare equal.",
+            "evidence": "catalog.py:1523-1528 passes j_column.getClass() to all three wrapper constructors.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Column.get_data_type wraps a DataType inside DataType",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1599,
+            "trigger": "get_data_type() on any column, e.g. one built with Column.physical('a', DataTypes.INT()).",
+            "wrong_behavior": "Returns a bare DataType whose _nullable is the real DataType, so the type is lost and comparison with DataTypes.INT() fails.",
+            "evidence": "catalog.py get_data_type: `return DataType(_from_java_data_type(j_data_type))`; types.py:60 DataType.__init__(self, nullable=True).",
+            "confidence": 0.99
+          },
+          {
+            "title": "Column.computed passes the Python ResolvedExpression to Java",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1556,
+            "trigger": "Column.computed('c', resolved_expression).",
+            "wrong_behavior": "Py4J cannot convert the wrapper and the call raises. The wrapper's __getattr__ even resolves unknown names such as _get_object_id to expressions.",
+            "evidence": "`j_resolved_expression = resolved_expression` without ._j_resolved_expr, unlike WatermarkSpec.of.",
+            "confidence": 0.97
+          },
+          {
+            "title": "with_comment/copy/rename return raw Java objects; copy passes a Python DataType",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1657,
+            "trigger": "col.rename('b').get_data_type(), or col.copy(DataTypes.STRING()).",
+            "wrong_behavior": "rename and with_comment return a JavaObject without the Python API. copy raises because the Python DataType is not converted. ComputedColumn.get_expression also returns a raw Java object. The same applies to all three subclasses.",
+            "evidence": "e.g. `return self._j_physical_column.copy(new_data_type)` and `.rename(new_name)`, with no wrapping and no _to_java_data_type.",
+            "confidence": 0.98
+          },
+          {
+            "title": "UniqueConstraint.primary_key calls a non-existent public constructor",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1897,
+            "trigger": "UniqueConstraint.primary_key('pk', ['a']).",
+            "wrong_behavior": "Py4J raises because there is no matching constructor.",
+            "evidence": "UniqueConstraint.java:42-47: the constructor is private and takes 4 arguments; the public factory is primaryKey(String, List).",
+            "confidence": 0.97
+          },
+          {
+            "title": "UniqueConstraint.get_type_string calls a private Java method",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1913,
+            "trigger": "schema.get_primary_key().get_type_string().",
+            "wrong_behavior": "Py4J raises 'method does not exist'.",
+            "evidence": "UniqueConstraint.java:59 `private String getTypeString()`.",
+            "confidence": 0.95
+          },
+          {
+            "title": "ResolvedSchema constructor passes Java arrays where List is required",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1957,
+            "trigger": "ResolvedSchema(columns=[Column.physical('a', DataTypes.INT())], watermark_specs=[]).",
+            "wrong_behavior": "Py4J finds no matching constructor and raises.",
+            "evidence": "ResolvedSchema.java:67-70 takes (List<Column>, List<WatermarkSpec>, UniqueConstraint); Python builds them with to_jarray.",
+            "confidence": 0.95
+          },
+          {
+            "title": "ResolvedSchema data types lose timestamp precision and time attributes",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 2036,
+            "trigger": "get_column_data_types() or to_physical_row_data_type() on a schema with a TIMESTAMP(6) column.",
+            "wrong_behavior": "Reports TIMESTAMP(3), so declaring a table from the returned types reduces precision.",
+            "evidence": "types.py:1709-1710 forces precision=3 for TimestampType; the new accessors rely on that converter. The converter itself is unchanged by this commit.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Circular import catalog -> resolved_expression -> pyflink.table",
+            "file": "flink-python/pyflink/table/resolved_expression.py",
+            "line": 20,
+            "reason": "pyflink/table/__init__.py imports Expression at line 119. The first chain that reaches catalog starts at statement_set (line 124), and schema.py imports catalog only under TYPE_CHECKING."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 7553,
+        "cache_read_input_tokens": 377428,
+        "cache_creation_input_tokens": 53044,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 7553,
+            "cacheReadInputTokens": 377428,
+            "cacheCreationInputTokens": 53044,
+            "webSearchRequests": 0,
+            "costUSD": 0.3254768,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2814,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 53044,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3254768,
+        "estimated_cost_usd": null,
+        "duration_s": 70.247
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "catalog.py imports/__all__",
+            "checked": "Import order with resolved_expression and pyflink.table __init__ traced; no cycle found."
+          },
+          {
+            "location": "Column __init__/__eq__/__hash__/__str__",
+            "checked": "Delegate to Java equals/hashCode/toString; subclasses inherit correctly."
+          },
+          {
+            "location": "Column._from_j_column",
+            "checked": "Passes getClass() into wrappers (bug)."
+          },
+          {
+            "location": "Column.physical / metadata",
+            "checked": "Java signatures match; null metadata key passes through."
+          },
+          {
+            "location": "Column.computed",
+            "checked": "Passes the Python wrapper to Java (bug)."
+          },
+          {
+            "location": "Column.get_data_type",
+            "checked": "Wraps the converted type in DataType() (bug)."
+          },
+          {
+            "location": "Column.get_name/get_comment/as_summary_string",
+            "checked": "Java methods and Optional handling correct."
+          },
+          {
+            "location": "PhysicalColumn/ComputedColumn/MetadataColumn",
+            "checked": "with_comment, copy, rename, get_expression return raw Java or pass Python types (bugs). is_physical, is_persisted, explain_extras, is_virtual and get_metadata_key correct."
+          },
+          {
+            "location": "WatermarkSpec",
+            "checked": "of() unwraps _j_resolved_expr; getters, eq and hash correct."
+          },
+          {
+            "location": "Constraint / ConstraintType",
+            "checked": "Enum names match Java; nested Enum lookup works."
+          },
+          {
+            "location": "UniqueConstraint",
+            "checked": "Constructor and get_type_string target private Java members; no __eq__."
+          },
+          {
+            "location": "ResolvedSchema.__init__",
+            "checked": "Passes arrays where the Java constructor takes List."
+          },
+          {
+            "location": "ResolvedSchema.of / physical",
+            "checked": "Arrays match the of(Column...) and physical(String[], DataType[]) overloads."
+          },
+          {
+            "location": "ResolvedSchema getters",
+            "checked": "List-returning getters hand back py4j collections; get_column overloads and primary key Optional are handled."
+          },
+          {
+            "location": "ResolvedSchema to_*_row_data_type",
+            "checked": "Java methods exist; uses the existing type converter."
+          },
+          {
+            "location": "resolved_expression.py ResolvedExpression",
+            "checked": "_j_expr resolves through __getattr__; accessors map to Java methods."
+          },
+          {
+            "location": "schema.py from_resolved_schema",
+            "checked": "Calls Builder.fromResolvedSchema and returns self."
+          },
+          {
+            "location": "table.py get_resolved_schema; table_result.py get_resolved_schema",
+            "checked": "Wrap the Java ResolvedSchema correctly."
+          },
+          {
+            "location": "TableResult.java, Constraint.java",
+            "checked": "Javadoc only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "_from_j_column wraps the Java Class instead of the column",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1525,
+            "trigger": "table.get_resolved_schema().get_columns() or get_column('a'), then get_name(), str(), == or any other method.",
+            "wrong_behavior": "The wrapper holds a java.lang.Class. get_name() returns the class name (Class.getName), get_data_type() and get_comment() fail with a Py4J 'method does not exist' error, and columns of the same kind compare equal.",
+            "evidence": "catalog.py _from_j_column: PhysicalColumn(j_physical_column=j_column.getClass()), and likewise for ComputedColumn and MetadataColumn.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Column.get_data_type builds a bogus DataType",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1601,
+            "trigger": "Column.physical('a', DataTypes.BIGINT()).get_data_type()",
+            "wrong_behavior": "Returns a base DataType whose _nullable is the BigIntType object, instead of BigIntType. It does not equal DataTypes.BIGINT() and cannot be converted back to Java.",
+            "evidence": "`return DataType(_from_java_data_type(j_data_type))`; DataType.__init__(self, nullable=True) at types.py:60.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Column.computed passes the Python expression to Java",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1553,
+            "trigger": "Column.computed('c', resolved_expr) with a ResolvedExpression.",
+            "wrong_behavior": "The call fails, because the Python wrapper is handed to py4j instead of the Java ResolvedExpression.",
+            "evidence": "`j_resolved_expression = resolved_expression`; WatermarkSpec.of correctly uses ._j_resolved_expr. Expression.__getattr__ (expression.py:505-512) turns unknown attributes such as _get_object_id into self.get(name).",
+            "confidence": 0.97
+          },
+          {
+            "title": "with_comment, copy and rename return raw Java objects",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1661,
+            "trigger": "Column.physical('a', DataTypes.INT()).with_comment('x').get_comment(), or .rename('b').get_name(). The same applies to Computed and Metadata columns.",
+            "wrong_behavior": "A Java object is returned rather than a Python Column. get_comment() and similar calls raise, and passing the result into ResolvedSchema.of fails on c._j_column.",
+            "evidence": "`return self._j_physical_column.withComment(comment)` / `.rename(new_name)` with no wrapping, in all three subclasses.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Column.copy passes a Python DataType to Java",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1673,
+            "trigger": "column.copy(DataTypes.STRING()) on any of the three column kinds.",
+            "wrong_behavior": "py4j cannot pass the Python DataType to Java copy(DataType), so the call raises.",
+            "evidence": "`return self._j_physical_column.copy(new_data_type)` without _to_java_data_type; the same in the Computed and Metadata classes.",
+            "confidence": 0.97
+          },
+          {
+            "title": "ComputedColumn.get_expression returns an unwrapped Java object",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1713,
+            "trigger": "computed_column.get_expression().as_summary_string()",
+            "wrong_behavior": "Returns a JavaObject rather than a pyflink ResolvedExpression, so the Python methods are missing. The annotation says None.",
+            "evidence": "`return self._j_computed_column.getExpression()`; compare WatermarkSpec.get_watermark_expression, which wraps in ResolvedExpression.",
+            "confidence": 0.9
+          },
+          {
+            "title": "UniqueConstraint.primary_key calls a private Java constructor with the wrong arity",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1982,
+            "trigger": "UniqueConstraint.primary_key('pk', ['a'])",
+            "wrong_behavior": "Always raises a Py4JError, so a primary key cannot be constructed from Python.",
+            "evidence": "Python calls UniqueConstraint(name, columns). UniqueConstraint.java has only a private 4-arg constructor and a public static primaryKey(String, List<String>).",
+            "confidence": 0.99
+          },
+          {
+            "title": "get_type_string invokes a private Java method",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1999,
+            "trigger": "resolved_schema.get_primary_key().get_type_string()",
+            "wrong_behavior": "Raises a Py4JError because py4j only exposes public methods.",
+            "evidence": "UniqueConstraint.java declares `private String getTypeString()`.",
+            "confidence": 0.97
+          },
+          {
+            "title": "ResolvedSchema constructor passes Java arrays where List is required",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 2030,
+            "trigger": "ResolvedSchema([Column.physical('a', DataTypes.INT())], [], None)",
+            "wrong_behavior": "Raises 'Constructor ResolvedSchema does not exist'. Schemas with watermarks or a primary key cannot be built from Python.",
+            "evidence": "to_jarray creates Column[] and WatermarkSpec[]; ResolvedSchema.java's constructor takes (List<Column>, List<WatermarkSpec>, UniqueConstraint). py4j does not convert arrays to List.",
+            "confidence": 0.97
+          },
+          {
+            "title": "UniqueConstraint wrapper has no value equality",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1964,
+            "trigger": "schema.get_primary_key() == schema.get_primary_key()",
+            "wrong_behavior": "Returns False for identical constraints because it compares identity; str() also shows the default object repr. The sibling wrappers Column, WatermarkSpec and ResolvedSchema delegate to Java.",
+            "evidence": "Neither Constraint nor UniqueConstraint defines __eq__, __hash__ or __str__.",
+            "confidence": 0.85
+          },
+          {
+            "title": "List-returning getters return py4j collections rather than Python lists",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 2095,
+            "trigger": "resolved_schema.get_column_names() == ['a','b'], or get_primary_key_indexes() == [0]; also UniqueConstraint.get_columns().",
+            "wrong_behavior": "JavaList and JavaArray objects are returned despite the List annotations, so comparison with a Python list is False.",
+            "evidence": "`return self._j_resolved_schema.getColumnNames()` / `getPrimaryKeyIndexes()` without list(). Open step: I did not read py4j's JavaList/JavaArray to confirm they lack __eq__.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Circular import catalog -> resolved_expression -> pyflink.table",
+            "file": "flink-python/pyflink/table/resolved_expression.py",
+            "line": 20,
+            "reason": "pyflink/table/__init__.py imports Expression (line 119) before any module that imports catalog (statement_set and table, lines 124-125)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 8486,
+        "cache_read_input_tokens": 328495,
+        "cache_creation_input_tokens": 76342,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 10161,
+            "cacheReadInputTokens": 328495,
+            "cacheCreationInputTokens": 76342,
+            "webSearchRequests": 0,
+            "costUSD": 0.4398515,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3086,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 76342,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4398515,
+        "estimated_cost_usd": null,
+        "duration_s": 246.905
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "catalog.py:1525/1527/1529 pass j_column.getClass() to the wrappers. get_columns() and get_column() both go through this method, and nothing unwraps the Class later."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "catalog.py:1602 wraps an already converted Python DataType in DataType(nullable=...), so the real type ends up in _nullable. The other accessors return _from_java_data_type directly."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "catalog.py:1552 passes the Python wrapper itself. WatermarkSpec.of at line 1787 correctly passes _j_resolved_expr. Python Expression is not a JavaObject, so the call cannot succeed."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "statements-C4",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "All three subclasses return the raw py4j result, and copy() passes an unconverted Python DataType. Same methods and same missing Python/Java conversion, so merged into one finding."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "catalog.py:1700 returns the raw Java expression, while get_watermark_expression at line 1805 wraps it in ResolvedExpression. The result cannot be used with the new Python API, including WatermarkSpec.of."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C7",
+              "statements-C9"
+            ],
+            "decision": "report",
+            "reason": "The only ResolvedSchema constructor takes two Lists. to_jarray creates Java arrays, which py4j does not convert to List. The array overloads exist only on the static of() and physical()."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C5",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "UniqueConstraint.java has only a private 4-argument constructor. The public factory is primaryKey(String, List)."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C6",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "UniqueConstraint.java declares getTypeString() private, and py4j resolves public methods only. The new method is listed in the docs and can never succeed."
+          },
+          {
+            "ids": [
+              "contracts-C8"
+            ],
+            "decision": "report",
+            "reason": "Expression operators call isEqual, plus, as and so on by name on _j_expr. Java Expression/ResolvedExpression do not declare them; only ApiExpression does. The object is reachable through get_watermark_expression(), and even == raises."
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "statements-C10"
+            ],
+            "decision": "report",
+            "reason": "Neither Constraint nor UniqueConstraint defines __eq__, __hash__ or __str__, and get_primary_key() creates a new wrapper on every call. Equal keys therefore silently compare unequal, although Java implements equals."
+          },
+          {
+            "ids": [
+              "contracts-C10",
+              "statements-C11"
+            ],
+            "decision": "report",
+            "reason": "Lines 1893, 2002 and 2047 return py4j containers despite the List annotations. Comparison with a Python list is silently False, and the replaced TableSchema.get_field_names wraps with list()."
+          },
+          {
+            "ids": [
+              "runtime-C8"
+            ],
+            "decision": "drop",
+            "reason": "The precision=3 conversion is in the unchanged _from_java_data_type (types.py:1710). The existing TableSchema accessors have the same limitation in the same form."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal is correct. pyflink/table/__init__.py binds Expression at line 119, before schema, statement_set and table are imported, and schema.py imports catalog only under TYPE_CHECKING."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "get_columns() and get_column() wrap the Java Class instead of the column",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1525,
+            "failure": "`_from_j_column` passes `j_column.getClass()` to `PhysicalColumn`, `ComputedColumn` and `MetadataColumn`, so each wrapper holds a `java.lang.Class`. For any `table.get_resolved_schema().get_columns()` or `get_column(...)`, `get_name()` silently returns `org.apache.flink.table.catalog.Column$PhysicalColumn` instead of the column name. `get_data_type()`, `get_comment()` and `as_summary_string()` raise a py4j error. All columns of the same kind compare equal.",
+            "fix": "Pass `j_column` itself to the three constructors at lines 1525, 1527 and 1529."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Column.get_data_type() returns a bare DataType and loses the actual type",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1602,
+            "failure": "`_from_java_data_type` already returns the Python type, but the result is wrapped again in `DataType(...)`, whose first parameter is `nullable`. `Column.physical('a', DataTypes.BIGINT()).get_data_type()` therefore returns a base `DataType` with the `BigIntType` stored in `_nullable`. It does not equal `DataTypes.BIGINT()`, and `_to_java_data_type` rejects it as unsupported.",
+            "fix": "Use `return _from_java_data_type(j_data_type)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Column.computed() passes the Python ResolvedExpression to Java",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1552,
+            "failure": "`j_resolved_expression = resolved_expression` does not unwrap the Python object before the py4j call to `Column.computed(String, ResolvedExpression)`. Py4j cannot pass the Python wrapper as a Java `ResolvedExpression`, so every call with the documented argument type raises. Computed columns cannot be created from Python.",
+            "fix": "Use `j_resolved_expression = resolved_expression._j_resolved_expr`, as `WatermarkSpec.of` does."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "with_comment(), copy() and rename() return raw Java objects, and copy() does not convert its DataType",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1655,
+            "failure": "In all three column subclasses these methods return the py4j result directly instead of a Python `Column`. `Column.physical('a', t).rename('b').get_name()` fails, and so does passing the result to `ResolvedSchema.of`, which reads `c._j_column`. `copy(DataTypes.STRING())` always raises because the Python `DataType` is handed to Java `copy(DataType)` unconverted.",
+            "fix": "Wrap each result in the matching Python class, e.g. `PhysicalColumn(self._j_physical_column.rename(new_name))`, and call `copy` with `_to_java_data_type(new_data_type)`. Do the same in `ComputedColumn` and `MetadataColumn`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ResolvedSchema constructor passes Java arrays where Java requires Lists",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1940,
+            "failure": "`ResolvedSchema([Column.physical('a', DataTypes.INT())], [], None)` builds `Column[]` and `WatermarkSpec[]` with `to_jarray`. The only Java constructor is `ResolvedSchema(List<Column>, List<WatermarkSpec>, UniqueConstraint)`, and py4j does not convert Java arrays to `List`. The call always raises a missing-constructor error. This constructor is the only Python way to build a resolved schema with watermarks or a primary key.",
+            "fix": "Pass Python lists, `[c._j_column for c in columns]` and `[w._j_watermark_spec for w in watermark_specs]`. The gateway is created with `auto_convert=True` and converts them to `java.util.List`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "UniqueConstraint.primary_key() calls a constructor that does not exist",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1884,
+            "failure": "The method calls `UniqueConstraint(name, columns)` on the Java class. Java has only a private four-argument constructor; the public factory is the static `primaryKey(String, List<String>)`. Every call to `UniqueConstraint.primary_key('pk', ['a'])` raises a py4j error, so primary keys cannot be created from Python.",
+            "fix": "Call `gateway.jvm.org.apache.flink.table.catalog.UniqueConstraint.primaryKey(name, columns)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "UniqueConstraint.get_type_string() calls a private Java method",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1899,
+            "failure": "`UniqueConstraint.getTypeString()` is declared `private` in Java, and py4j can only invoke public methods. `schema.get_primary_key().get_type_string()` therefore always raises a 'method does not exist' error, although the method is listed in the API reference.",
+            "fix": "Compute the string in Python from `self.get_type()` (`PRIMARY_KEY` -> 'PRIMARY KEY', `UNIQUE_KEY` -> 'UNIQUE'), or remove the method and its docs entry."
+          },
+          {
+            "severity": "MINOR",
+            "title": "ComputedColumn.get_expression() returns an unwrapped Java object",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1700,
+            "failure": "`get_expression()` returns the raw Java expression and is annotated `-> None`. Python methods such as `as_summary_string()` and `get_output_data_type()` are missing on the result. Passing it to `WatermarkSpec.of` also fails, because that reads `_j_resolved_expr`.",
+            "fix": "Return `ResolvedExpression(self._j_computed_column.getExpression())` and annotate the method with `-> ResolvedExpression`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "UniqueConstraint compares by identity, so equal primary keys are unequal",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 1869,
+            "failure": "`Constraint` and `UniqueConstraint` do not define `__eq__`, `__hash__` or `__str__`, unlike `Column`, `WatermarkSpec` and `ResolvedSchema` in this commit. `get_primary_key()` creates a new wrapper on every call, so `schema.get_primary_key() == schema.get_primary_key()` is `False`. `str()` prints the default Python object representation instead of the constraint.",
+            "fix": "Add `__eq__`, `__hash__` and `__str__` to `Constraint` that delegate to `_j_constraint.equals`, `hashCode` and `toString`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "get_column_names(), get_primary_key_indexes() and get_columns() on the constraint return py4j containers",
+            "file": "flink-python/pyflink/table/catalog.py",
+            "line": 2002,
+            "failure": "These methods are annotated as returning `List` but return a py4j `JavaList`, or a `JavaArray` for `get_primary_key_indexes()` (line 2047); `UniqueConstraint.get_columns()` (line 1893) does the same. `schema.get_column_names() == ['a', 'b']` is therefore silently `False`, and code that needs a real `list` breaks. The deprecated `TableSchema.get_field_names()` returns a real list, so users who migrate as instructed hit this.",
+            "fix": "Wrap the three results in `list(...)`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Operators inherited by ResolvedExpression always fail, including ==",
+            "file": "flink-python/pyflink/table/resolved_expression.py",
+            "line": 41,
+            "failure": "`ResolvedExpression` extends the Python `Expression`, whose operators call methods such as `isEqual`, `plus` and `as` by name on `_j_expr`. Here `_j_expr` is a plain Java `ResolvedExpression`, which does not have these methods; only `ApiExpression` does. For an expression from `get_watermark_expression()`, `expr == other`, `expr + 1` and `expr.alias('w')` all raise a py4j error.",
+            "fix": "Pass an `ApiExpression` to the superclass, e.g. `super().__init__(get_gateway().jvm.Expressions.lit(j_resolved_expr))` if `valueLiteral` accepts expressions, or otherwise through a small Java helper that wraps it. Keep `_j_resolved_expr` for the resolved accessors. If only value comparison is intended, override `__eq__` and `__hash__` to delegate to Java `equals` and `hashCode`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 10508,
+        "cache_read_input_tokens": 312727,
+        "cache_creation_input_tokens": 88076,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10508,
+            "cacheReadInputTokens": 312727,
+            "cacheCreationInputTokens": 88076,
+            "webSearchRequests": 0,
+            "costUSD": 0.9773534,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2726,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 88076,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9773534,
+        "estimated_cost_usd": null,
+        "duration_s": 79.768
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:56:20.165652+00:00"
+}

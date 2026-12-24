@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-28843",
+  "subsystem": "state",
+  "split": "holdout",
+  "introducing_sha": "798d83a0fb4b5faa16cb57c93eebb88093613fbc",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I'm checking which checkpoint state files are written with relative paths, and I have enough to write up the review now.\n\n## Review of `798d83a0` (FLINK-25872)\n\nI found these by reading the code. I ran no tests, and a later shell command was denied by the permission mode, so I finished with the file read and search tools.\n\n### MAJOR 1: Ordinary incremental checkpoints are no longer discarded on subsumption\n\n**Where:** `SharedStateRegistryImpl.unregisterUnusedState` (the `checkpointInUse.add(entry.createdByCheckpointID)` branch) and `CheckpointsCleaner.cleanSubsumedCheckpoints`.\n\n**Mechanism:** a subsumed checkpoint is kept if it *created* any registry entry that is still live. This applies to every entry, including the SST files of normal incremental RocksDB checkpoints with changelog disabled.\n\n- With `num-retained=1`, chk-1 uploads `000001.sst`, and chk-2 to chk-100 keep referencing it.\n- chk-1 is subsumed, but it stays in `stillInUse`, so it is never discarded.\n- Its `_metadata`, private state and `chk-1/` directory stay on storage, and its `CompletedCheckpoint` stays on the JobManager heap.\n- The same happens to every checkpoint that first uploaded a file that is still live. The number kept is unrelated to `num-retained`.\n\nKeeping these checkpoints serves no purpose for SST files. Discarding an `IncrementalRemoteKeyedStateHandle` that is already registered leaves shared state alone.\n\n**Fix:** only hold back checkpoints whose *private* state is still referenced, meaning the handles wrapped as changelog materialized state. Track those entries separately, and don't add the creators of ordinary shared-state entries to the returned set. Add a store test with overlapping incremental handles that checks the older checkpoint is discarded.\n\n### MAJOR 2: Deferred checkpoints are orphaned on JobManager failover\n\n**Where:** `DefaultCompletedCheckpointStore.addCheckpointAndSubsumeOldestOne`.\n\n**Mechanism:** `tryRemove(...)` deletes the checkpoint from ZooKeeper or Kubernetes immediately. The discard is now postponed, and the only record of it is the in-memory `CheckpointsCleaner.subsumedCheckpoints` list.\n\n- A deferral can last many checkpoint intervals. Before this change, discard was scheduled straight away.\n- If the JobManager fails over during that time, the new one never learns about these checkpoints, so their `_metadata` and directories are never deleted.\n- `closeAsync()` also clears the list.\n- Some private files may still be reclaimed later through the registry, but the checkpoint-level cleanup is lost.\n\n**Fix:** keep the store entry until the checkpoint is actually discarded, or persist the pending-discard set and recover it. Fixing MAJOR 1 greatly reduces how often this happens.\n\n### MAJOR 3: Relative file handles can be written into a new checkpoint and then fail to resolve\n\n**Where:** `ChangelogStateBackendHandleImpl.castToAbsolutePath`.\n\n**Mechanism:** only non-savepoint `KeyGroupsStateHandle`s are converted to absolute paths. The metadata serializer writes a `RelativeFileStateHandle` as its relative path only. On restore, it resolves that path against the directory of the checkpoint being read.\n\nThe code comment says incremental handles need no conversion because their state is in the shared scope. That isn't true for all of them:\n\n- **Native savepoints:** this change newly allows restoring them with changelog enabled; previously it threw `IllegalStateException`. They upload SST and misc files with `EXCLUSIVE` scope (`RocksIncrementalSnapshotStrategy`, `NO_SHARING`), which produces relative handles unless entropy injection is on.\n- **Ordinary incremental checkpoints:** `metaStateHandle` is always `EXCLUSIVE`. It is relative whenever it is too large to be stored inline.\n\nIn both cases, the first changelog checkpoint references these files as materialized state. Restoring from that checkpoint looks for them under its own `chk-N/` directory and should fail with a file-not-found error. The new ITCase wouldn't exercise either case: it uses no native savepoint, and its metadata is probably small enough to be inline.\n\n**Fix:** also convert the `metaStateHandle`, `privateState` and `sharedState` entries of `IncrementalRemoteKeyedStateHandle`, keeping the same `StateHandleID`. Add a restore test from a native savepoint that goes through two restores.\n\n**Related, existing before this commit:** `KeyGroupsSavepointStateHandle` (canonical savepoints) is explicitly skipped by the conversion. It was also wrapped without conversion before, so it looks exposed to the same problem. It is worth fixing at the same time, keeping the savepoint subclass.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 15715,
+    "cache_read_input_tokens": 389478,
+    "cache_creation_input_tokens": 86467,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 15715,
+        "cacheReadInputTokens": 389478,
+        "cacheCreationInputTokens": 86467,
+        "webSearchRequests": 0,
+        "costUSD": 0.5419898,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 10303,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 86467,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5419898,
+    "estimated_cost_usd": null,
+    "duration_s": 101.584
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "only non-savepoint `KeyGroupsStateHandle`s are converted to absolute paths. The metadata serializer writes a `RelativeFileStateHandle` as its relative path only.",
+    "reasoning": "MAJOR 3 names the same method, `ChangelogStateBackendHandleImpl.castToAbsolutePath`, and the same root cause. Incremental handles are left unconverted on the wrong assumption that all their state is in shared scope. It says that the meta state handle, which is exclusive, and private state can be relative. It also describes the same failure: a later changelog checkpoint keeps the references, restore resolves them under the new chk-N directory, and the files are not found. It proposes converting the meta, private and shared state handles.\n\nThe review has four distinct items: MAJOR 1, MAJOR 2, MAJOR 3, and the related note on KeyGroupsSavepointStateHandle. MAJOR 1 and 2 concern checkpoint discard behaviour. They have concrete mechanisms and are plausible real defects, so they are not counted as noise. The savepoint note is speculative (\"looks exposed\"). Canonical savepoints are generally self-contained with absolute or non-relative handles depending on layout, and the reviewer did not prove the problem, so it is counted as noise.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 598,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2928,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 598,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2928,
+          "webSearchRequests": 0,
+          "costUSD": 0.0179741,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2928,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0179741,
+      "estimated_cost_usd": null,
+      "duration_s": 4.203
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "275c2b91cb74",
+  "scoring_hash": "8945111d470b",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:20:39.851167+00:00"
+}

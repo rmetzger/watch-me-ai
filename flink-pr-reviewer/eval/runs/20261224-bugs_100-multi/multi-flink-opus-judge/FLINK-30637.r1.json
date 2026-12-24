@@ -1,0 +1,737 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-30637",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "749f70d30c0a2d825e2a97e0487de879441c9da6",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] ROWS frames ending at N PRECEDING use a negative slice end\n`flink-python/pyflink/fn_execution/beam/beam_operations_fast.pyx:276`\n\n- **Failure:** With ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING, or BETWEEN 3 PRECEDING AND 2 PRECEDING, upper_boundary is -2. For the first row of a partition, end = min(0 - 2 + 1, n) = -1. s.iloc[:-1] then aggregates every row except the last instead of an empty frame. The result is silently wrong for the leading rows of each partition; the sliding branch (line 292) and beam_operations_slow.py (lines 259 and 275) have the same bug.\n- **Fix:** Clamp the end in both branches of both files: end = max(min(j + window_end + 1, input_cnt), 0).\n\n## 2. [BLOCKING] RANGE frames read the first ORDER BY key as TIMESTAMP(3) whatever its type\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala:210`\n\n- **Failure:** mean_udaf(b) OVER (PARTITION BY a ORDER BY c) uses the default frame RANGE UNBOUNDED PRECEDING..CURRENT ROW, which the operator treats as a bounded range window. The node passes only orderKeyIndices(0), and BatchArrowPythonOverWindowAggregateFunctionOperator (lines 192 and 332) reads it with getTimestamp(idx, 3). For a STRING, TIMESTAMP(6) or negative INT key this interprets the raw binary slot as milliseconds, and for ORDER BY k1, k2 it ignores k2 when finding peers. Frames and aggregates are silently wrong, whereas the Java node uses typed and multi-field comparators.\n- **Fix:** For bounded RANGE frames, compute boundaries with the generated range comparators used by BatchExecOverAggregate. At minimum, throw a TableException during planning unless there is exactly one order key of type TIMESTAMP with precision <= 3.\n\n## 3. [BLOCKING] Bounded RANGE frames are wrong for ORDER BY ... DESC\n`flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java:334`\n\n- **Failure:** The planner now passes orders(0) = false for ORDER BY rowtime DESC, but isInCurrentOverWindow only advances on diff > 0 when asc is true. With RANGE BETWEEN INTERVAL '20' MINUTE PRECEDING AND CURRENT ROW, the lower boundary never moves, so every frame starts at the first row of the partition. The boundary offset is also added with the ascending sign. The query returns wrong aggregates without an error.\n- **Fix:** Add the descending case `(diff < 0 && !asc)` to isInCurrentOverWindow, and subtract instead of add lowerBoundary/upperBoundary from curMills when asc is false.\n\n## 4. [BLOCKING] Pandas UDAF with OVER but no ORDER BY crashes during translation\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala:210`\n\n- **Failure:** For SELECT mean_udaf(b) OVER (PARTITION BY a) FROM T, or OVER (), the group has no order keys, so orderKeyIndices and orders are empty arrays. orderKeyIndices(0) and orders(0) throw ArrayIndexOutOfBoundsException while the plan is translated. The query is valid and works with Java aggregates.\n- **Fix:** When orderKeyIndices is empty, pass a placeholder index and order, and translate RANGE groups to an unbounded window (Long.MinValue, Long.MaxValue, true), since all rows are peers. A placeholder index alone is not enough, because a CURRENT ROW bound would still make the operator read a timestamp.\n\n## 5. [MAJOR] RANGE lower bound of N FOLLOWING runs past the end of the queue\n`flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java:198`\n\n- **Failure:** With RANGE BETWEEN INTERVAL '1' HOUR FOLLOWING AND UNBOUNDED FOLLOWING, the last rows of a partition have no row at or after curMills + 1h. The lower-bound loop keeps advancing without a size check and calls forwardedInputQueue.get(size()). This throws IndexOutOfBoundsException and fails the job on every attempt. The upper-bound loop at line 208 has the guard.\n- **Fix:** Add `curLowerBoundaryPos < forwardedInputQueue.size() &&` to the while condition at line 198.\n\n## 6. [MAJOR] Literal arguments to a Pandas UDAF in OVER become invalid input offsets\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala:151`\n\n- **Failure:** In my_udaf(b, 2) OVER (PARTITION BY a ORDER BY rowtime), the literal is stored in logicWindow.constants and the aggregate refers to it by an index at or beyond the input field count. extractPythonAggregateFunctionInfos treats every argument as an input column and puts that index into udafInputOffsets. AbstractStatelessFunctionOperator.open then calls inputType.getFields().get(i) and fails with an index-out-of-bounds error. The Java node handles these arguments through inputTypeWithConstants and withConstants.\n- **Fix:** When building the PythonFunctionInfo inputs, map argument indexes that refer to logicWindow.constants to constant inputs instead of offsets. The Python worker already supports these through inputConstant.\n\n## 7. [MAJOR] General Python UDAFs in OVER are silently executed with pandas semantics\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchExecOverAggregateRule.scala:139`\n\n- **Failure:** udaf(CountAgg(), result_type=..., accumulator_type=...) defaults to func_type=\"general\" and registers as PythonFunctionKind.GENERAL; the 'pandas' assertion in udf.py only covers plain callables. The rule computes existGeneralPythonFunction but still creates BatchExecPythonOverAggregate, which always runs the Arrow/pandas operator. accumulate is then called once per frame with whole Series instead of once per row. A row-counting aggregate returns 1 for every row, and other functions fail in the worker.\n- **Fix:** Throw a TableException in the rule when existGeneralPythonFunction is true, stating that only Pandas UDAFs are supported in batch OVER windows.\n\n## 8. [MINOR] Range boundary computation is quadratic because it indexes a LinkedList\n`flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java:209`\n\n- **Failure:** forwardedInputQueue is a LinkedList, and the boundary loops at lines 198 and 209 call get(index) at least once per row and window. Each call walks up to half the list, so a partition of n rows costs O(n^2) node visits on the task thread. This also applies to the default ORDER BY frame. A partition with hundreds of thousands of rows can stall the task for a long time.\n- **Fix:** Keep the current partition's rows, or just their order-key values, in an ArrayList and index into that when computing boundaries.",
+  "review_usage": {
+    "input_tokens": 56,
+    "output_tokens": 57472,
+    "cache_read_input_tokens": 2315632,
+    "cache_creation_input_tokens": 396084,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 40,
+        "outputTokens": 43429,
+        "cacheReadInputTokens": 1541138,
+        "cacheCreationInputTokens": 277421,
+        "webSearchRequests": 0,
+        "costUSD": 1.6981678000000002,
+        "thinkingTokens": 22547,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 277421
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 16,
+        "outputTokens": 14043,
+        "cacheReadInputTokens": 774494,
+        "cacheCreationInputTokens": 118663,
+        "webSearchRequests": 0,
+        "costUSD": 1.3851268,
+        "thinkingTokens": 3967,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 118663
+      }
+    },
+    "reported_cost_usd": 3.0832946000000003,
+    "estimated_cost_usd": null,
+    "duration_s": 206.84300000000002
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.97,
+    "matched_excerpt": "",
+    "reasoning": "The ground-truth bug is that window types were compared with `is` instead of `==` in operations.py (the OverWindow aggregation path), which can fail to match on Linux-arch64. None of the eight findings mentions operations.py, identity comparison, or window-type matching. The findings about frame boundaries concern other files and other mechanisms: negative slice ends, ORDER BY key typing, DESC ordering, and queue bounds. \n\nOn noise, finding 8 is a performance concern (quadratic LinkedList indexing) that is real but minor. The other findings are concrete, specific failure claims. They cannot be verified from the text, but they do not appear pedantic or stylistic. Only finding 8 is counted as likely noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 416,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4140,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 416,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4140,
+          "webSearchRequests": 0,
+          "costUSD": 0.021002099999999996,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4140,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.021002099999999996,
+      "estimated_cost_usd": null,
+      "duration_s": 3.592
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "3e67f4ca9358",
+  "scoring_hash": "0207b9902484",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "beam_coder_impl_slow.py ArrowCoderImpl.decode_from_stream/_decode_one_batch_from_stream",
+            "checked": "read_var_int64 + read(size) matches the old read_all(True) framing; the callers found in pyflink pass the new size argument."
+          },
+          {
+            "location": "beam_coder_impl_slow.py OverWindowArrowCoderImpl",
+            "checked": "Int layout matches the Java serialisation order (window count, then size and values, then arrow data)."
+          },
+          {
+            "location": "beam_coders.py OverWindowArrowCoder; coders.py URN",
+            "checked": "URN string matches the Java operator constant; uses the same Schema proto as ArrowCoder."
+          },
+          {
+            "location": "beam_operations_fast.pxd/.pyx and beam_operations_slow.py",
+            "checked": "_is_python_coder includes the new coder; proto has windows and window_index; window type enum matches; frame slicing checked against Java sibling semantics."
+          },
+          {
+            "location": "beam_operations_*.py create_pandas_over_window_aggregate_function; operation_utils.py",
+            "checked": "URN matches Java; extract helper returns window_index."
+          },
+          {
+            "location": "BatchArrowPythonOverWindowAggregateFunctionOperator.invokeCurrentBatch",
+            "checked": "Partition-relative offsets; order key type, direction and bounds handling, newly reachable from the planner."
+          },
+          {
+            "location": "BatchExecOverAggregate / BatchExecOverAggregateBase",
+            "checked": "Moved members (cost, explain, traits, split, dam behaviour) are unchanged; init order of constants and inputTypeWithConstants is fine."
+          },
+          {
+            "location": "BatchExecPythonOverAggregate copy/translateToPlanInternal/operator construction",
+            "checked": "Constructor argument order matches Java; ORDER BY and constant arguments checked; metadata handlers only typed to BatchExecOverAggregate fall back to RelNode/SingleRel defaults."
+          },
+          {
+            "location": "BatchExecOverAggregateRule",
+            "checked": "Python/Java/pandas dispatch compared with the sibling Python aggregate rules."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Pandas UDAF OVER without ORDER BY crashes the planner",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 210,
+            "trigger": "SELECT a, mean_udaf(b) OVER (PARTITION BY a) FROM T on the batch blink planner.",
+            "wrong_behavior": "orderKeyIndices is empty, so orderKeyIndices(0) (and orders(0)) throws an index-out-of-bounds exception during translation. The query fails, although an unbounded frame needs no order key.",
+            "evidence": "BatchExecPythonOverAggregate.scala:210-211 reads element 0 unconditionally. The rule takes orderKeyIndexes from lastGroup.orderKeys (BatchExecOverAggregateRule.scala:73), which may be empty. OverAggregateUtil.createCollation handles the empty case, and the Java sibling supports it.",
+            "confidence": 0.92
+          },
+          {
+            "title": "RANGE frames assume a millisecond TIMESTAMP(3) order key",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 192,
+            "trigger": "mean_udaf(c) OVER (PARTITION BY a ORDER BY b) with b INT (default frame RANGE UNBOUNDED PRECEDING..CURRENT ROW), or ORDER BY a TIMESTAMP(6) column, or ORDER BY ts, b with the default frame.",
+            "wrong_behavior": "A CURRENT ROW bound is 0, not MAX, so the window counts as bounded and the operator calls getTimestamp(orderField, 3) on the first order column. An INT key is read as a timestamp (garbage or wrong peers), and a precision above 3 is decoded with the compact layout (wrong frame). With multiple order keys only the first decides peers. Decimal offsets for numeric RANGE also hit asInstanceOf[Long] in getLongBoundary.",
+            "evidence": "Operator lines 192 and 332 hard-code getTimestamp(..,3). BatchExecPythonOverAggregate.scala:210 passes only orderKeyIndices(0) with no type check. The Java sibling BatchExecOverAggregate uses RangeBoundComparator / MultiFieldRangeBoundComparator code generators over all key types.",
+            "confidence": 0.88
+          },
+          {
+            "title": "RANGE frames are wrong for descending order",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 334,
+            "trigger": "ORDER BY rowtime DESC with RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1' HOUR PRECEDING, or RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING.",
+            "wrong_behavior": "isInCurrentOverWindow never advances on diff<0 when asc=false, only on exact equality. A lower bound (includeEqual=false) stays at the partition start, so CURRENT ROW AND UNBOUNDED FOLLOWING aggregates the whole partition. Offset bounds are also added with the ascending sign (curMills + boundary).",
+            "evidence": "Operator lines 196-214 and 331-334 `return (diff > 0 && asc) || (diff == 0 && includeEqual);`. The planner now passes orders(0) here (BatchExecPythonOverAggregate.scala:211).",
+            "confidence": 0.85
+          },
+          {
+            "title": "Constant arguments to a pandas UDAF in OVER break the input projection",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 150,
+            "trigger": "weighted_udaf(b, 2) OVER (PARTITION BY a ORDER BY rowtime): a literal argument to the aggregate.",
+            "wrong_behavior": "Calcite's Window moves the literal into `constants` and the argList points at index >= input field count. extractPythonAggregateFunctionInfos copies that index into udafInputOffsets, and the operator's projection over the input type fails with index out of bounds.",
+            "evidence": "CommonPythonAggregate.extractPythonAggregateFunctionInfos treats every arg as an input offset. AbstractArrowPythonAggregateFunctionOperator.java:161-167 projects from inputType only. The Java sibling builds inputTypeWithConstants for this case (BatchExecOverAggregateBase). The one step not read in code is Calcite's literal-to-constant rewrite, which is library behaviour.",
+            "confidence": 0.75
+          },
+          {
+            "title": "ROWS frame ending n PRECEDING gets a negative slice end",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_operations_fast.pyx",
+            "line": 276,
+            "trigger": "ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING, or BETWEEN 3 PRECEDING AND 2 PRECEDING, for row j=0.",
+            "wrong_behavior": "end = min(j + window_end + 1, n) = -1, so iloc[:-1] aggregates nearly the whole partition where the frame is empty. Silent wrong results. The same applies to the sliding branch and to the slow operations file.",
+            "evidence": "beam_operations_fast.pyx:276-277 and 292; beam_operations_slow.py:259-260 and 275. upper_boundary is negative for PRECEDING (OverAggregateUtil.getBoundary), and there is no max(end, 0).",
+            "confidence": 0.9
+          },
+          {
+            "title": "RANGE lower bound FOLLOWING can run past the partition end",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 198,
+            "trigger": "RANGE BETWEEN INTERVAL '1' HOUR FOLLOWING AND UNBOUNDED FOLLOWING, ascending, on the last row of a partition.",
+            "wrong_behavior": "The lower-bound while loop has no size check, so it calls forwardedInputQueue.get(size()) and throws IndexOutOfBoundsException.",
+            "evidence": "Operator line ~198 `while (isInCurrentOverWindow(forwardedInputQueue.get(curLowerBoundaryPos), ...))`. The upper-bound loop just below checks `< forwardedInputQueue.size()`.",
+            "confidence": 0.75
+          },
+          {
+            "title": "General (non-pandas) Python UDAF in OVER is routed to the pandas operator",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchExecOverAggregateRule.scala",
+            "line": 124,
+            "trigger": "A PythonAggregateFunction of kind GENERAL used in a batch OVER clause.",
+            "wrong_behavior": "The rule builds BatchExecPythonOverAggregate, whose operator runs the function with pandas/Arrow semantics, so it fails at runtime instead of being rejected at planning time.",
+            "evidence": "BatchExecOverAggregateRule.scala:107-138: only existJavaFunction selects the node. The sibling Python aggregate rules have a similar gap. Whether a general UDAF can be registered end to end in this version was not verified.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 15471,
+        "cache_read_input_tokens": 702896,
+        "cache_creation_input_tokens": 108566,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15471,
+            "cacheReadInputTokens": 702896,
+            "cacheCreationInputTokens": 108566,
+            "webSearchRequests": 0,
+            "costUSD": 0.6592956,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7275,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 108566,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6592956,
+        "estimated_cost_usd": null,
+        "duration_s": 98.079
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "beam_coder_impl_slow.py ArrowCoderImpl.decode_from_stream/_decode_one_batch_from_stream",
+            "checked": "Reading the varint and then read(size) matches the old read_all(True) framing; the shared Arrow reader consumes one batch per call."
+          },
+          {
+            "location": "beam_coder_impl_slow.py OverWindowArrowCoderImpl",
+            "checked": "Byte accounting of the int32 header and boundaries matches the Java IntSerializer layout; output delegates to ArrowCoderImpl."
+          },
+          {
+            "location": "beam_coders.py OverWindowArrowCoder; coders.py URN",
+            "checked": "URN matches the Java operator; the coder impl is built per coder and holds no shared state."
+          },
+          {
+            "location": "beam_operations_fast.pxd/.pyx BeamStatelessFunctionOperation.__init__",
+            "checked": "The new coder is treated as a python coder. generate_func runs inside super().__init__ and does not depend on self.windows."
+          },
+          {
+            "location": "PandasBatchOverWindowAggregateFunctionOperation (fast and slow): __init__, generate_func",
+            "checked": "Bounded-window numbering matches Java's boundedRangeWindowIndex; UDFs are returned for open/close."
+          },
+          {
+            "location": "wrapped_over_window_function (fast and slow)",
+            "checked": "No state kept across batches; slicing with a negative end is wrong (reported)."
+          },
+          {
+            "location": "create_pandas_over_window_aggregate_function; operation_utils",
+            "checked": "Registration and window_index extraction are consistent with the proto."
+          },
+          {
+            "location": "BatchArrowPythonOverWindowAggregateFunctionOperator.invokeCurrentBatch",
+            "checked": "Position initialization and rebasing, lastKeyDataStartPos across emitResult, finish-bundle, endInput and close, boundary list clearing, loop bounds and cost."
+          },
+          {
+            "location": "BatchExecOverAggregate / BatchExecOverAggregateBase",
+            "checked": "Moved code (cost, explain, splitting, traits, ExecNode methods) matches the removed code; visibility changes only."
+          },
+          {
+            "location": "BatchExecPythonOverAggregate.copy/translateToPlanInternal",
+            "checked": "Boundary and window index mapping, managed memory weight."
+          },
+          {
+            "location": "BatchExecPythonOverAggregate.createPythonOneInputTransformation/getPythonOverWindowAggregateFunctionOperator",
+            "checked": "Reflective constructor signature matches; orderKeyIndices(0) is unguarded (reported)."
+          },
+          {
+            "location": "BatchExecOverAggregateRule",
+            "checked": "Java-only windows still go to BatchExecOverAggregate; mixed Java/Python is rejected."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Lower-boundary scan runs past the end of the queue for FOLLOWING lower bounds",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 198,
+            "trigger": "Ascending RANGE frame whose lower bound is FOLLOWING, e.g. RANGE BETWEEN INTERVAL '1' MINUTE FOLLOWING AND UNBOUNDED FOLLOWING, processing the last rows of a partition.",
+            "wrong_behavior": "lowerBoundaryTime exceeds every row time, so the position reaches forwardedInputQueue.size() and get() throws IndexOutOfBoundsException. The task fails on every restart. For an earlier key with a later key's rows still unemitted this is not an issue at invoke time, since the new key's row is not yet queued.",
+            "evidence": "The lower while loop at line 198 has no `< forwardedInputQueue.size()` check, unlike the upper loop at lines 208-209.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Bounded RANGE frames are wrong with ORDER BY ... DESC",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 327,
+            "trigger": "ORDER BY rowtime DESC RANGE BETWEEN INTERVAL '20' MINUTE PRECEDING AND CURRENT ROW, or CURRENT ROW AND UNBOUNDED FOLLOWING.",
+            "wrong_behavior": "isInCurrentOverWindow is true only on equality when asc=false, and the offset sign is not flipped. The lower boundary never advances, so the frame starts at the first row of the partition. The job returns wrong aggregates without error.",
+            "evidence": "`(diff > 0 && asc) || (diff == 0 && includeEqual)`; BatchExecPythonOverAggregate passes orders(0) as asc, so this is newly reachable from the planner.",
+            "confidence": 0.8
+          },
+          {
+            "title": "RANGE frames assume a single timestamp ORDER BY key",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 209,
+            "trigger": "Pandas UDAF with OVER (PARTITION BY a ORDER BY c) where c is INT or STRING (default frame RANGE UNBOUNDED PRECEDING..CURRENT ROW), or ORDER BY two columns.",
+            "wrong_behavior": "Only orderKeyIndices(0) is passed, and the operator reads it with getTimestamp(idx, 3). Non-timestamp keys are reinterpreted (negative ints or strings give wrong frames or errors), and ties are judged on the first key only.",
+            "evidence": "Operator invokeCurrentBatch line 194 and isInCurrentOverWindow line 325 call getTimestamp; the default frame counts as bounded (upperBoundary 0 != MAX_VALUE). No type check in the rule or the node.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Planning fails for a Pandas UDAF OVER without ORDER BY",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 209,
+            "trigger": "SQL `SELECT mean_udaf(b) OVER (PARTITION BY a) FROM T` in batch mode.",
+            "wrong_behavior": "orderKeyIndices is empty, so orderKeyIndices(0) throws ArrayIndexOutOfBoundsException during translation. The same query works with a Java aggregate.",
+            "evidence": "Unconditional `java.lang.Integer.valueOf(orderKeyIndices(0))` and `orders(0)`. The base class explainTerms explicitly handles an empty orderKeyIndices.",
+            "confidence": 0.8
+          },
+          {
+            "title": "ROWS frames ending in PRECEDING produce negative slice ends",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_operations_fast.pyx",
+            "line": 294,
+            "trigger": "ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING, or UNBOUNDED PRECEDING AND 2 PRECEDING, on the first row of a partition.",
+            "wrong_behavior": "end = min(j + window_end + 1, n) is -1 for j=0, and s.iloc[0:-1] selects all rows but the last instead of an empty frame. Results are silently wrong.",
+            "evidence": "No max(..., 0) on end in the ROW_UNBOUNDED_PRECEDING and sliding branches, in both fast.pyx and beam_operations_slow.py; start is clamped but end is not.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Range boundary computation is quadratic on a LinkedList",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 208,
+            "trigger": "A bounded RANGE frame (including the default frame) over a large partition, e.g. several hundred thousand rows for one key.",
+            "wrong_behavior": "Every boundary step calls LinkedList.get(index), which is O(n), so a partition costs O(n^2) on the task thread. The job appears hung and cancellation or checkpoints are delayed.",
+            "evidence": "forwardedInputQueue is a LinkedList (AbstractStatelessFunctionOperator.open); lines 198 and 209 index into it inside per-row loops. The operator code largely predates this commit, which makes it reachable.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "lastKeyDataStartPos corrupted when emitResult runs during invokeCurrentBatch",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 225,
+            "reason": "Positions are computed before checkInvokeFinishBundleByCount, and lastKeyDataStartPos is reassigned to queue.size() afterwards. Timer and endInput flushes only poll completed batches from the head and decrement it in step."
+          },
+          {
+            "title": "ArrowCoderImpl framing change breaks other Arrow operators",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_coder_impl_slow.py",
+            "line": 581,
+            "reason": "The old read_all(True) read a varint length followed by that many bytes, which is what the new read_var_int64 plus read(size) does."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 12964,
+        "cache_read_input_tokens": 499173,
+        "cache_creation_input_tokens": 86169,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 12964,
+            "cacheReadInputTokens": 499173,
+            "cacheCreationInputTokens": 86169,
+            "webSearchRequests": 0,
+            "costUSD": 0.5242613,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6683,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 86169,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5242613,
+        "estimated_cost_usd": null,
+        "duration_s": 82.812
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "beam_coder_impl_slow.py ArrowCoderImpl.decode_from_stream/_decode_one_batch_from_stream",
+            "checked": "Explicit varint length plus read(size) frames each batch the same way as the earlier read_all(True)."
+          },
+          {
+            "location": "beam_coder_impl_slow.py OverWindowArrowCoderImpl",
+            "checked": "Int32 reads and remaining_size arithmetic match the Java serialization (count, then per-window size and elements, then arrow bytes)."
+          },
+          {
+            "location": "beam_coders.py OverWindowArrowCoder",
+            "checked": "URN registration and delegation to ArrowCoder construction."
+          },
+          {
+            "location": "beam_operations_fast.pxd/.pyx __init__ (both classes)",
+            "checked": "isinstance covers the new coder; generate_func runs inside super().__init__ without needing self.windows; is_bounded_range_window matches the Java classification."
+          },
+          {
+            "location": "beam_operations_fast.pyx generate_func/wrapped_over_window_function and factory",
+            "checked": "Traced every window type, including empty, negative and out-of-range slice bounds; enum 'is' comparisons are safe for small ints."
+          },
+          {
+            "location": "beam_operations_slow.py PandasBatchOverWindowAggregateFunctionOperation and factory",
+            "checked": "Same logic as the pyx version, with the same negative-slice issue."
+          },
+          {
+            "location": "coders.py / operation_utils.py URNs and extract_over_window_user_defined_function",
+            "checked": "URN strings match the Java constants; tuple unpacking and window_index are correct."
+          },
+          {
+            "location": "BatchArrowPythonOverWindowAggregateFunctionOperator.invokeCurrentBatch",
+            "checked": "Position initialisation and relative offsets, interaction with emitResult; traced ASC, DESC, FOLLOWING-lower and non-timestamp order keys."
+          },
+          {
+            "location": "BatchExecOverAggregate / BatchExecOverAggregateBase",
+            "checked": "Moved methods match the originals; val and lazy val initialisation order is safe."
+          },
+          {
+            "location": "BatchExecPythonOverAggregate copy/translateToPlanInternal",
+            "checked": "Boundary tuples per mode and window index mapping; getLongBoundary casts."
+          },
+          {
+            "location": "BatchExecPythonOverAggregate createPythonOneInputTransformation/getPythonOverWindowAggregateFunctionOperator",
+            "checked": "Constructor signature matches; orderKeyIndices(0), orders(0) and argument offsets for constant arguments."
+          },
+          {
+            "location": "BatchExecOverAggregateRule.generatorOverAggregate",
+            "checked": "Java/Python/pandas classification and node selection."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Pandas over aggregate without ORDER BY crashes at plan translation",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 211,
+            "trigger": "SELECT mean_udaf(b) OVER (PARTITION BY a) FROM T (or OVER ()), in batch mode.",
+            "wrong_behavior": "orderKeyIndices is empty, so orderKeyIndices(0) and orders(0) throw ArrayIndexOutOfBoundsException. This is a valid query that should aggregate over the whole partition.",
+            "evidence": "BatchExecPythonOverAggregate.scala:211-212 index element 0 unconditionally. BatchExecOverAggregateRule passes SortUtil.getKeysAndOrders of the group's (empty) collation, and nothing rejects an empty ORDER BY for Python.",
+            "confidence": 0.92
+          },
+          {
+            "title": "ROWS frame ending at N PRECEDING uses a negative iloc end and wraps around",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_operations_fast.pyx",
+            "line": 274,
+            "trigger": "ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING, or ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING, on a partition of 5 rows, for row j=0.",
+            "wrong_behavior": "end = min(0 + (-2) + 1, 5) = -1, so s.iloc[:-1] (or iloc[0:-1]) aggregates every row but the last, including future rows, instead of an empty frame. The result is silently wrong.",
+            "evidence": "pyx ROW_UNBOUNDED_PRECEDING and row sliding branches compute end = min(j + window_end + 1, input_cnt) with no max(..., 0), while start is clamped. window_end is negative for PRECEDING (OverAggregateUtil.getBoundary flag -1). beam_operations_slow.py has the same code in both branches.",
+            "confidence": 0.92
+          },
+          {
+            "title": "RANGE frames are wrong for ORDER BY ... DESC",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 334,
+            "trigger": "mean_udaf(c) OVER (PARTITION BY a ORDER BY rowtime DESC RANGE BETWEEN INTERVAL '20' MINUTE PRECEDING AND CURRENT ROW).",
+            "wrong_behavior": "With asc=false, (diff > 0 && asc) is always false. The lower-boundary loop never advances, so the frame starts at the partition start and the 20-minute limit is ignored. The offset sign is also not flipped for descending order, and bounded FOLLOWING includes only equal timestamps.",
+            "evidence": "isInCurrentOverWindow returns (diff > 0 && asc) || (diff == 0 && includeEqual); there is no diff < 0 && !asc case. Lines 196-214 compute curMills + boundary regardless of direction. This commit makes the operator reachable from the planner.",
+            "confidence": 0.88
+          },
+          {
+            "title": "RANGE frame with a FOLLOWING lower bound reads past the end of the queue",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 198,
+            "trigger": "RANGE BETWEEN INTERVAL '1' HOUR FOLLOWING AND UNBOUNDED FOLLOWING (or AND INTERVAL '2' HOUR FOLLOWING), ascending, where the last rows of a partition have no row at least 1h later.",
+            "wrong_behavior": "The loop advances curLowerBoundaryPos while the row time is below the threshold, with no size check, so forwardedInputQueue.get(size) throws IndexOutOfBoundsException and the job fails.",
+            "evidence": "Line 198 while(isInCurrentOverWindow(forwardedInputQueue.get(curLowerBoundaryPos), ...)) lacks the curUpperBoundaryPos < size() guard that the upper loop has at line 208. The planner passes a positive lower boundary unchanged.",
+            "confidence": 0.85
+          },
+          {
+            "title": "RANGE frames assume the first ORDER BY key is a TIMESTAMP(3)",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 192,
+            "trigger": "Batch query mean_udaf(b) OVER (PARTITION BY a ORDER BY str_col) (default RANGE UNBOUNDED PRECEDING..CURRENT ROW), or ORDER BY a DOUBLE, DECIMAL or TIMESTAMP(9) column, or ORDER BY k1, k2.",
+            "wrong_behavior": "The default frame counts as bounded, so getTimestamp(idx, 3) reinterprets the raw slot of a string, double or other column as milliseconds, giving wrong frames or a crash. With several order keys, peers are decided by the first key only. A numeric RANGE offset returns a BigDecimal, which fails the cast to Long in getLongBoundary.",
+            "evidence": "Lines 192 and 332 call getTimestamp(inputTimeFieldIndex, 3) with no type check. BatchExecPythonOverAggregate.scala:211 passes only orderKeyIndices(0), and no validation of the order key type exists in the rule or node. The Java sibling builds a typed or multi-field range comparator.",
+            "confidence": 0.82
+          },
+          {
+            "title": "Literal arguments to a Pandas UDAF in OVER produce out-of-range input offsets",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 142,
+            "trigger": "my_pandas_udaf(b, 1) OVER (PARTITION BY a ORDER BY rowtime).",
+            "wrong_behavior": "Calcite's Window moves literal operands into logicWindow.constants and refers to them by index >= the input field count. That index goes into udafInputOffsets, and the operator's projection over inputType fails with an index-out-of-bounds error when the operator opens.",
+            "evidence": "CommonPythonAggregate.extractPythonAggregateFunctionInfos treats every argList entry as an input column. AbstractArrowPythonAggregateFunctionOperator.createUdafInputProjection projects those offsets from inputType. The Java node handles this with inputTypeWithConstants, which the Python node ignores. The open step is that Calcite's constant extraction was not re-read here.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Range boundary computation uses LinkedList.get(i) per row",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 198,
+            "trigger": "A large partition (for example 1e5 rows or more) with any bounded RANGE frame, including the default ORDER BY frame.",
+            "wrong_behavior": "Each row calls forwardedInputQueue.get(pos) at least once, and each call is O(n) on a linked list, so the task thread spends quadratic time and can appear hung.",
+            "evidence": "Lines 198 and 209 call forwardedInputQueue.get(...) inside the per-row loop. The queue is used with poll() and listIterator, consistent with a LinkedList (its declaration in the base operator was not re-read).",
+            "confidence": 0.45
+          },
+          {
+            "title": "Pandas UDAF receives slices whose index does not start at 0",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_operations_fast.pyx",
+            "line": 297,
+            "trigger": "A UDAF using label access such as v[0], on a sliding or FOLLOWING frame where start > 0.",
+            "wrong_behavior": "The iloc slice keeps the original labels, so v[0] raises KeyError. Group and group-window pandas UDAFs get zero-based series.",
+            "evidence": "series_slices = [s.iloc[start: end] for s in input_series] with no reset_index, in both the pyx and slow implementations.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "General (non-pandas) Python UDAF routed to the Arrow pandas over operator",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchExecOverAggregateRule.scala",
+            "line": 138,
+            "reason": "In pyflink/table/udf.py the aggregate wrapper's delegate creation asserts func_type == 'pandas' (line 472), so a general Python aggregate cannot be created from the Python API at this commit."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14994,
+        "cache_read_input_tokens": 339069,
+        "cache_creation_input_tokens": 82686,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14994,
+            "cacheReadInputTokens": 339069,
+            "cacheCreationInputTokens": 82686,
+            "webSearchRequests": 0,
+            "costUSD": 0.5146109,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8589,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 82686,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5146109,
+        "estimated_cost_usd": null,
+        "duration_s": 98.271
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "BatchExecPythonOverAggregate.scala:210-211 indexes orderKeyIndices(0) and orders(0) unconditionally. The rule passes the group's possibly empty collation and nothing rejects it. OVER () and OVER (PARTITION BY c) are supported and tested for Java aggregates."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "The operator reads the key with getTimestamp(idx, 3) at lines 192 and 332, and only the first order key is passed. BinaryRowData.getTimestamp with compact precision returns the raw 8-byte slot, with no type check. Neither the rule nor the node validates the key type or count. The Java node uses typed and multi-field comparators."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C2",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "isInCurrentOverWindow (line 334) has no branch for diff < 0 with asc=false, and the offsets are always added with the ascending sign. The planner added in this commit passes orders(0), so DESC reaches it."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "extractPythonAggregateFunctionInfos treats every arg as an input column. The Java and stream nodes in this repository handle aggregate args that point into logicWindow.constants (LEAD offset lookup, inputTypeWithConstants, RelExplainUtil line 511). AbstractStatelessFunctionOperator.open calls inputType.getFields().get(i) with that index and fails."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C5",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "end = min(j + window_end + 1, input_cnt) has no lower clamp in either implementation, and getBoundary returns negative values for PRECEDING. A negative iloc end counts from the back."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C1",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "The lower-bound loop at line 198 has no size check, while the upper loop at line 208 has one. A positive lower boundary is passed through by the planner."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-D1"
+            ],
+            "decision": "report",
+            "reason": "The dismissal is wrong. The assertion at udf.py:472 only runs for plain callables, because java_user_defined_function skips _create_delegate_function for UserDefinedFunction instances. udaf(MyAgg(), accumulator_type=...) with the default func_type 'general' therefore registers as GENERAL. The new rule routes it to the pandas operator, which calls accumulate once with whole Series."
+          },
+          {
+            "ids": [
+              "runtime-C6",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "forwardedInputQueue is declared as a LinkedList (AbstractStatelessFunctionOperator:88), and lines 198 and 209 call get(index) at least once per row. This commit makes the path reachable, and it also covers the default frame."
+          },
+          {
+            "ids": [
+              "statements-C8"
+            ],
+            "decision": "drop",
+            "reason": "Slices that keep their original labels are normal pandas behavior. No zero-based index is promised to UDAFs, and positional access through iloc works."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. Boundaries are computed before checkInvokeFinishBundleByCount, line 236 resets lastKeyDataStartPos to the queue size, and emitResult decrements it once per polled row."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. A nested read_all(True) reads a varint length and then that many bytes, which is what the new read_var_int64 plus read(size) does."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "ROWS frames ending at N PRECEDING use a negative slice end",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_operations_fast.pyx",
+            "line": 276,
+            "failure": "With ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING, or BETWEEN 3 PRECEDING AND 2 PRECEDING, upper_boundary is -2. For the first row of a partition, end = min(0 - 2 + 1, n) = -1. s.iloc[:-1] then aggregates every row except the last instead of an empty frame. The result is silently wrong for the leading rows of each partition; the sliding branch (line 292) and beam_operations_slow.py (lines 259 and 275) have the same bug.",
+            "fix": "Clamp the end in both branches of both files: end = max(min(j + window_end + 1, input_cnt), 0)."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "RANGE frames read the first ORDER BY key as TIMESTAMP(3) whatever its type",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 210,
+            "failure": "mean_udaf(b) OVER (PARTITION BY a ORDER BY c) uses the default frame RANGE UNBOUNDED PRECEDING..CURRENT ROW, which the operator treats as a bounded range window. The node passes only orderKeyIndices(0), and BatchArrowPythonOverWindowAggregateFunctionOperator (lines 192 and 332) reads it with getTimestamp(idx, 3). For a STRING, TIMESTAMP(6) or negative INT key this interprets the raw binary slot as milliseconds, and for ORDER BY k1, k2 it ignores k2 when finding peers. Frames and aggregates are silently wrong, whereas the Java node uses typed and multi-field comparators.",
+            "fix": "For bounded RANGE frames, compute boundaries with the generated range comparators used by BatchExecOverAggregate. At minimum, throw a TableException during planning unless there is exactly one order key of type TIMESTAMP with precision <= 3."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Bounded RANGE frames are wrong for ORDER BY ... DESC",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 334,
+            "failure": "The planner now passes orders(0) = false for ORDER BY rowtime DESC, but isInCurrentOverWindow only advances on diff > 0 when asc is true. With RANGE BETWEEN INTERVAL '20' MINUTE PRECEDING AND CURRENT ROW, the lower boundary never moves, so every frame starts at the first row of the partition. The boundary offset is also added with the ascending sign. The query returns wrong aggregates without an error.",
+            "fix": "Add the descending case `(diff < 0 && !asc)` to isInCurrentOverWindow, and subtract instead of add lowerBoundary/upperBoundary from curMills when asc is false."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Pandas UDAF with OVER but no ORDER BY crashes during translation",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 210,
+            "failure": "For SELECT mean_udaf(b) OVER (PARTITION BY a) FROM T, or OVER (), the group has no order keys, so orderKeyIndices and orders are empty arrays. orderKeyIndices(0) and orders(0) throw ArrayIndexOutOfBoundsException while the plan is translated. The query is valid and works with Java aggregates.",
+            "fix": "When orderKeyIndices is empty, pass a placeholder index and order, and translate RANGE groups to an unbounded window (Long.MinValue, Long.MaxValue, true), since all rows are peers. A placeholder index alone is not enough, because a CURRENT ROW bound would still make the operator read a timestamp."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "RANGE lower bound of N FOLLOWING runs past the end of the queue",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 198,
+            "failure": "With RANGE BETWEEN INTERVAL '1' HOUR FOLLOWING AND UNBOUNDED FOLLOWING, the last rows of a partition have no row at or after curMills + 1h. The lower-bound loop keeps advancing without a size check and calls forwardedInputQueue.get(size()). This throws IndexOutOfBoundsException and fails the job on every attempt. The upper-bound loop at line 208 has the guard.",
+            "fix": "Add `curLowerBoundaryPos < forwardedInputQueue.size() &&` to the while condition at line 198."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Literal arguments to a Pandas UDAF in OVER become invalid input offsets",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonOverAggregate.scala",
+            "line": 151,
+            "failure": "In my_udaf(b, 2) OVER (PARTITION BY a ORDER BY rowtime), the literal is stored in logicWindow.constants and the aggregate refers to it by an index at or beyond the input field count. extractPythonAggregateFunctionInfos treats every argument as an input column and puts that index into udafInputOffsets. AbstractStatelessFunctionOperator.open then calls inputType.getFields().get(i) and fails with an index-out-of-bounds error. The Java node handles these arguments through inputTypeWithConstants and withConstants.",
+            "fix": "When building the PythonFunctionInfo inputs, map argument indexes that refer to logicWindow.constants to constant inputs instead of offsets. The Python worker already supports these through inputConstant."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "General Python UDAFs in OVER are silently executed with pandas semantics",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchExecOverAggregateRule.scala",
+            "line": 139,
+            "failure": "udaf(CountAgg(), result_type=..., accumulator_type=...) defaults to func_type=\"general\" and registers as PythonFunctionKind.GENERAL; the 'pandas' assertion in udf.py only covers plain callables. The rule computes existGeneralPythonFunction but still creates BatchExecPythonOverAggregate, which always runs the Arrow/pandas operator. accumulate is then called once per frame with whole Series instead of once per row. A row-counting aggregate returns 1 for every row, and other functions fail in the worker.",
+            "fix": "Throw a TableException in the rule when existGeneralPythonFunction is true, stating that only Pandas UDAFs are supported in batch OVER windows."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Range boundary computation is quadratic because it indexes a LinkedList",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/arrow/batch/BatchArrowPythonOverWindowAggregateFunctionOperator.java",
+            "line": 209,
+            "failure": "forwardedInputQueue is a LinkedList, and the boundary loops at lines 198 and 209 call get(index) at least once per row and window. Each call walks up to half the list, so a partition of n rows costs O(n^2) node visits on the task thread. This also applies to the default ORDER BY frame. A partition with hundreds of thousands of rows can stall the task for a long time.",
+            "fix": "Keep the current partition's rows, or just their order-key values, in an ArrayList and index into that when computing boundaries."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 14043,
+        "cache_read_input_tokens": 774494,
+        "cache_creation_input_tokens": 118663,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 14043,
+            "cacheReadInputTokens": 774494,
+            "cacheCreationInputTokens": 118663,
+            "webSearchRequests": 0,
+            "costUSD": 1.3851268,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3967,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 118663,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.3851268,
+        "estimated_cost_usd": null,
+        "duration_s": 108.572
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:33:10.120329+00:00"
+}

@@ -1,0 +1,978 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-37437",
+  "subsystem": "state/forst",
+  "split": "holdout",
+  "introducing_sha": "9878e561af30a90dd5491e9df9c99c8c17734a82",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] open() throws NPE for a linked or renamed remote file once the source name is removed\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java:188`\n\n- **Failure:** Call link(a.sst, b.sst) then delete(a.sst), or rename(a.sst, b.sst), and then open(b.sst). open() resolves b to the physical path a and calls this.getFileStatus(a), which looks a up in the mapping table again. That key is gone, so checkNotNull throws an NPE although the physical file still exists. Ingest restore links SSTs from temporary directories into the DB and then deletes those directories, so later reads or checkpoint uploads of these SSTs fail.\n- **Fix:** In both open() overloads, call delegateFS.getFileStatus(realPath.path) instead of the mapping-aware getFileStatus(realPath.path).\n\n## 2. [BLOCKING] FileMappingManager's HashMap is accessed by many threads without synchronization\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java:64`\n\n- **Failure:** ForStStateDataTransfer downloads restore files on a 4-thread pool, and each task calls create() and so mappingTable.put on the same instance. At runtime ForSt flush and compaction threads create, rename and delete files while checkpoint upload threads call open(). Concurrent puts can lose entries, so a live file later fails with an NPE in open(), and the iterations in listByPrefix and deleteFile can throw ConcurrentModificationException. The check-then-act sequences in link, rename and delete can also unbalance reference counts and delete files that are still in use.\n- **Fix:** Guard all FileMappingManager operations with one lock, for example by making its public methods synchronized. A ConcurrentHashMap alone does not make the compound operations atomic.\n\n## 3. [BLOCKING] Linked SSTs can read another file's data from the cache\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java:195`\n\n- **Failure:** This needs the SST cache enabled (size-based-limit or reserve-size) and an SST linked under a new number, for example db/000009.sst linked to <uuid>/000050.sst during ingest restore. open() now calls fileBasedCache.open with the source path, and FileBasedCache.getCachePath keeps only the basename. Once the DB writes its own db/000050.sst, that file occupies cache entry 000050.sst. New read streams for db/000009.sst then hit this entry and silently return the wrong file's bytes.\n- **Fix:** Make the cache key unique per physical file, for example by deriving it from the full source path instead of only getName(), and use the same key in create, open and delete.\n\n## 4. [MAJOR] clearDirectories looks for the local base directory on the remote file system, so it is never deleted\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/ForStResourceContainer.java:400`\n\n- **Failure:** With a remote directory on HDFS or S3, dispose() or a failed build calls clearDirectories(localBasePath) while forStFileSystem is non-null. ForStFlinkFileSystem.exists() finds no mapping for the directory and asks the remote delegate about a TaskManager-local path. It returns false, or throws an error that the caller only logs. The local working directory, including the default SST cache directory, stays on the TaskManager disk after each attempt.\n- **Fix:** Use forStFileSystem only for remoteBasePath, and delete localBasePath through localBasePath.getFileSystem() as before.\n\n## 5. [MAJOR] listStatus returns physical source paths instead of the names in the listed directory\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java:277`\n\n- **Failure:** ForSt writes a .dbtmp file, renames it to CURRENT and lists the DB directory. renameFile only moves the map key, and listStatus adds getFileStatus(mappingFile), whose getPath() is the physical source path. The listing therefore shows <localBase>/00000N.dbtmp instead of <remote>/db/CURRENT, and a linked SST appears under its source's directory and number. ForSt gets wrong child names, so it misses live files and sees names that do not exist in the directory; subdirectories are not listed at all.\n- **Fix:** Wrap each returned FileStatus so that getPath() returns the logical path (mappingFile), as the removed code did for local files, and add the subdirectories reported by the delegate.\n\n## 6. [MAJOR] getFileStatus throws NPE for every directory and for missing files\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java:244`\n\n- **Failure:** Call getFileStatus on the DB directory, on any path created with mkdirs, or on a file that does not exist. Directories are never keys of the mapping table by design, so realPath() returns null and checkNotNull throws an NPE. Callers, including ForSt through StringifiedForStFileSystem, get neither the directory status nor a FileNotFoundException. open() has the same problem for missing files.\n- **Fix:** When realPath is null, return delegateFS.getFileStatus(path), which handles directories and throws FileNotFoundException for missing paths. In open(), throw FileNotFoundException instead of calling checkNotNull.\n\n## 7. [MAJOR] Misc files of a temporary restore DB can collide with the base DB's local files\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java:74`\n\n- **Failure:** remoteBase is '<base>/db' and is matched with a plain startsWith, so a temporary restore directory '<base>/<uuid>' whose random UUID starts with 'db' also matches. createFile then maps its non-SST files to localBase/<file name>, dropping the directory, so its CURRENT or MANIFEST uses the same local file as the base DB. In a rescaling restore the second NO_OVERWRITE download fails with FileAlreadyExistsException, and with ingest restore one DB can overwrite or delete the other's metadata. The removed code kept the relative path, so these files stayed separate.\n- **Fix:** Match remoteBase only at a path separator (remoteBase + \"/\"), and build the local path from the path relative to remoteBase instead of file.getName().\n\n## 8. [MAJOR] Re-creating a renamed or deleted name overwrites a physical file that is still in use\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java:149`\n\n- **Failure:** Rename a to b and create a again, as happens when a log file is rolled, or link a to b, delete a and create a again. The entry for b keeps sourcePath a, while createFile only checks that the logical key a is free and writes to the same physical path. The new content silently replaces the data of b. Deleting b later also removes the physical file behind the new a.\n- **Fix:** In createFile, check whether a live entry still uses the target physical path, and if so choose a unique physical name for the new file.\n\n## 9. [MAJOR] Deleting a directory a second time removes files that are still linked\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java:214`\n\n- **Failure:** Call link(dir/a.sst, other/a.sst), then delete(dir, true), which is correctly deferred, and then delete(dir, true) again or delete a subdirectory of dir that holds linked sources. The entry already has a parentDir for the same or a higher path, so the new parentEntry is never retained. Its reference count of 0 is taken to mean an empty directory, and fileSystem.delete(dir, true) runs. This destroys the source file that other/a.sst still needs, and exists(dir) returns true after the first delete, so a caller can easily repeat it.\n- **Fix:** Track whether any remaining entry has its sourcePath under the directory, and delete physically only if there is none, instead of relying on parentEntry's reference count.\n\n## 10. [MAJOR] create() ignores OVERWRITE and cannot be retried after a failure\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java:72`\n\n- **Failure:** Call create(path) or create(path, OVERWRITE) on a file that already exists, or retry a create after the underlying file system threw a transient error. createFile runs checkState(!containsKey) without looking at the write mode, and it registers the entry before the stream is opened, with no rollback. Both cases throw IllegalStateException, although create(Path) is documented to use OVERWRITE. After a failed create the phantom entry also makes listStatus fail on the missing file.\n- **Fix:** Pass the WriteMode to createFile, replace and release the old entry for OVERWRITE, and throw FileAlreadyExistsException for NO_OVERWRITE. Remove the new entry if opening the stream fails.\n\n## 11. [MINOR] Non-recursive delete of a missing file or empty directory throws 'is a directory'\n`flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java:194`\n\n- **Failure:** Call delete(path, false) on a file that is already gone, or on an empty directory created with mkdirs. deleteFile treats every path without a mapping entry as a directory and throws an IOException without asking the file system. The removed code passed the call to the delegate, which reports a missing file or removes an empty directory. Callers now get a misleading I/O error for a legal call.\n- **Fix:** If there is no mapping entry and recursive is false, return false when the path does not exist, and throw only if the directory still has mapped children. Otherwise call fileSystem.delete(file, false).",
+  "review_usage": {
+    "input_tokens": 38,
+    "output_tokens": 61871,
+    "cache_read_input_tokens": 1172729,
+    "cache_creation_input_tokens": 328528,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 26,
+        "outputTokens": 43931,
+        "cacheReadInputTokens": 708023,
+        "cacheCreationInputTokens": 218189,
+        "webSearchRequests": 0,
+        "costUSD": 1.3829203,
+        "thinkingTokens": 24461,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 218189
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 17940,
+        "cacheReadInputTokens": 464706,
+        "cacheCreationInputTokens": 110339,
+        "webSearchRequests": 0,
+        "costUSD": 1.3345012,
+        "thinkingTokens": 8653,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 110339
+      }
+    },
+    "reported_cost_usd": 2.7174215000000004,
+    "estimated_cost_usd": null,
+    "duration_s": 246.022
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.68,
+    "matched_excerpt": "With a remote directory on HDFS or S3, dispose() or a failed build calls clearDirectories(localBasePath) while forStFileSystem is non-null.",
+    "reasoning": "The ground-truth bug is that ForSt deletes the primary (remote) directory when it should not. The fix moves remote-directory clearing into an explicit forceClearRemoteDirectories() method, with changes in the builder, resource container and FileMappingManager.\n\nNo finding says that dispose or cleanup wrongly deletes the remote primary directory.\n\nThe review does touch the right code paths:\n- Finding 4 examines clearDirectories in ForStResourceContainer during dispose or a failed build. It complains that the local directory is never deleted, and it suggests keeping forStFileSystem for remoteBasePath, so it accepts the remote deletion as correct.\n- Finding 9 concerns FileMappingManager directory deletion destroying files that are still linked. This is a related symptom (unwanted directory deletion), but it comes from a repeated-delete reference-count problem, not from the primary-directory cleanup.\n\nThis is the right area without the actual root cause, so the verdict is partial. Most findings are concrete and plausible. Finding 11, a minor edge case about error semantics, is the one counted as likely noise.",
+    "total_findings": 11,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1145,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4701,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1145,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4701,
+          "webSearchRequests": 0,
+          "costUSD": 0.030536100000000004,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 550,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4701,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.030536100000000004,
+      "estimated_cost_usd": null,
+      "duration_s": 7.961
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "3c364fae36d7",
+  "scoring_hash": "f9699c71ab03",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "ForStResourceContainer.clearDirectories",
+            "checked": "Now routes both the remote and the local base path through ForStFlinkFileSystem. Wrong for the local path."
+          },
+          {
+            "location": "ForStFlinkFileSystem constructor, fields and get()",
+            "checked": "One FileMappingManager per instance. Found callers that build a second instance with an empty table (sync snapshot)."
+          },
+          {
+            "location": "ForStFlinkFileSystem.create",
+            "checked": "Compared with the FileSystem WriteMode contract and the restore transfer, which uses NO_OVERWRITE. checkState rejects overwrite."
+          },
+          {
+            "location": "ForStFlinkFileSystem.open (both overloads)",
+            "checked": "Null realPath handling and the cache keying by real path."
+          },
+          {
+            "location": "ForStFlinkFileSystem.rename",
+            "checked": "Delegates to renameFile. Compared return and failure behavior with the old code."
+          },
+          {
+            "location": "ForStFlinkFileSystem.exists",
+            "checked": "Unmapped files are reported absent and directories fall through to the delegate. Checked the clearDirectories caller."
+          },
+          {
+            "location": "ForStFlinkFileSystem.getFileStatus / getFileBlockLocations",
+            "checked": "Directories and missing files give an NPE. The status path is the physical path."
+          },
+          {
+            "location": "ForStFlinkFileSystem.listStatus",
+            "checked": "Lists only the mapping table and returns physical paths. Checked the restore export caller."
+          },
+          {
+            "location": "ForStFlinkFileSystem.delete / mkdirs / link",
+            "checked": "Delete of unmapped paths, cache eviction, the JNI link wrapper, and that mkdirs no longer creates local directories (local create makes parents)."
+          },
+          {
+            "location": "FileMappingManager fields and constructor",
+            "checked": "Plain HashMap with no synchronization; callers include a 4-thread transfer pool and ForSt native threads."
+          },
+          {
+            "location": "FileMappingManager.createFile",
+            "checked": "Local path flattening by file name, and the precondition against re-creation."
+          },
+          {
+            "location": "FileMappingManager.link / realPath / listByPrefix",
+            "checked": "Reference counts, a source that does not exist, and prefix matching."
+          },
+          {
+            "location": "FileMappingManager.renameFile",
+            "checked": "File and directory branches, including that local and remote files are not physically renamed."
+          },
+          {
+            "location": "FileMappingManager.deleteFile",
+            "checked": "File, directory and parent-reference branches, and behavior for unmapped paths."
+          },
+          {
+            "location": "MappingEntry",
+            "checked": "ReferenceCounted semantics, order of parent release and file delete, equals use."
+          },
+          {
+            "location": "ForStIncrementalRestoreOperation (getFileSystem and its call sites)",
+            "checked": "Uses the same ForStFlinkFileSystem instance as the DB env, both keyed backend builders, the temp-DB destinations outside db/, and the export listStatus."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "clearDirectories sends the local base path to the remote file system, so local files are never deleted",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/ForStResourceContainer.java",
+            "line": 400,
+            "trigger": "A remote dir is configured, so forStFileSystem is non-null, and the backend is disposed or its build fails. clearDirectories(localBasePath) then runs through ForStFlinkFileSystem.",
+            "wrong_behavior": "exists(localBasePath) finds no mapping and asks delegateFS (HDFS/S3) about a local path. It returns false, or fails with a wrong-FS error that the caller only logs. The local working directory, including local DB files and the default cache directory, is left on the TaskManager disk after every task attempt.",
+            "evidence": "ForStResourceContainer.java:387-405 calls clearDirectories for both remoteBasePath and localBasePath, and picks forStFileSystem for both. ForStFlinkFileSystem.exists returns delegateFS.exists(f) && isDir when realPath is null. Before the commit this used basePath.getFileSystem(). prepareDirectories still creates the local dirs on the local FS.",
+            "confidence": 0.9
+          },
+          {
+            "title": "FileMappingManager uses an unsynchronized HashMap although the FileSystem is used from many threads",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 74,
+            "trigger": "Restore downloads files with 4 transfer threads, each calling forStFs.create which calls createFile and mappingTable.put. At runtime, ForSt flush and compaction threads create, delete and rename while state read threads call open and checkpoint upload threads open files.",
+            "wrong_behavior": "Concurrent HashMap modification can lose entries or corrupt the map. A lost entry makes open or getFileStatus throw an NPE and exists report false. listByPrefix iterating during a put or remove throws ConcurrentModificationException. Restore or the DB fails.",
+            "evidence": "FileMappingManager.java:74 is a HashMap and no method is synchronized. ForStStateDataTransfer.DEFAULT_THREAD_NUM = 4, and transferDataFromStateHandle calls targetFs.create on that pool with targetFs = the ForStFlinkFileSystem (ForStIncrementalRestoreOperation.java:256). The old FS held no mutable mapping state.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Sync backend checkpoints use a second ForStFlinkFileSystem with an empty mapping table",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/sync/ForStSyncKeyedStateBackendBuilder.java",
+            "line": 457,
+            "trigger": "Sync ForSt backend with a remote dir takes a checkpoint. The snapshot ForStStateDataTransfer gets ForStFlinkFileSystem.get(remoteForStPath.toUri()), a new instance that never saw any create.",
+            "wrong_behavior": "transferFile calls open(liveFile), realPath returns null, and checkNotNull throws an NPE, so the checkpoint fails for every live file, SSTs included. Before the commit SSTs passed through to delegateFS. Non-SST files were already routed to java.io.tmpdir by this instance, so this path was likely already broken for MANIFEST.",
+            "evidence": "ForStSyncKeyedStateBackendBuilder.java:455-460 (unchanged) versus ForStKeyedStateBackendBuilder.java:422, which uses optionsContainer.getFileSystem(). ForStFlinkFileSystem.open does checkNotNull(realPath).",
+            "confidence": 0.75
+          },
+          {
+            "title": "listStatus returns physical source paths instead of the logical names",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 278,
+            "trigger": "A file is renamed, for example CURRENT written as 000001.dbtmp and then renamed to CURRENT (or LOG renamed to LOG.old.*), and the directory is then listed, as ForSt GetChildren does.",
+            "wrong_behavior": "The listing reports 000001.dbtmp, or a localBase/... path, and not CURRENT under the remote dir. ForSt sees missing files and phantom ones. A linked file is reported under its source directory. Directories and subdirectories are never listed.",
+            "evidence": "listStatus adds getFileStatus(new Path(mappingFile)), and getFileStatus returns localFS or delegateFS status of realPath.path (the entry's sourcePath). renameFile only moves the map key. The old code rewrote local paths back to remoteBase. ForStFileStatus.getPath passes this path to JNI.",
+            "confidence": 0.8
+          },
+          {
+            "title": "getFileStatus and open throw NullPointerException for directories and missing files",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 246,
+            "trigger": "getFileStatus on the db directory or any directory, or getFileStatus/open on a file that does not exist, for example via StringifiedForStFileSystem from ForSt.",
+            "wrong_behavior": "An NPE is thrown instead of returning the directory status or throwing FileNotFoundException. ForSt cannot tell not-found from a failure, and a directory status query always fails. Directories are never in the mapping table by design.",
+            "evidence": "ForStFlinkFileSystem.getFileStatus and both open methods call Preconditions.checkNotNull(fileMappingManager.realPath(path)). The class Javadoc of FileMappingManager says directories are never keys. exists() has a directory fallback but getFileStatus has none. The old code delegated to delegateFS. Whether ForSt queries directory status is not verified, since the native code is not in the repo.",
+            "confidence": 0.65
+          },
+          {
+            "title": "create fails with IllegalStateException when the file already exists, even with OVERWRITE",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 89,
+            "trigger": "create(path, OVERWRITE), or the single-argument create used by the JNI wrapper, on a path that was already created and not deleted.",
+            "wrong_behavior": "An unchecked IllegalStateException is thrown instead of truncating the file as the FileSystem contract requires. With NO_OVERWRITE the expected IOException is replaced too.",
+            "evidence": "createFile does Preconditions.checkState(!mappingTable.containsKey(fileName)). ForStFlinkFileSystem.create(Path) passes WriteMode.OVERWRITE. Whether ForSt re-creates an existing file in practice is not verified.",
+            "confidence": 0.5
+          },
+          {
+            "title": "A renamed local file shares its physical file with a later create of the old name",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 91,
+            "trigger": "A non-SST file under db/ is renamed (LOG to LOG.old.x) and a new file is then created under the old name (LOG).",
+            "wrong_behavior": "The rename only moves the map key, so LOG.old.x still points to localBase/LOG. The new create overwrites it, and deleting either entry later removes the file the other one uses.",
+            "evidence": "createFile picks localBase/file.getName(), and renameFile does remove(src) then put(dst, srcEntry) with no physical rename. The same holds for remote non-renamed sources. The old code renamed the local file physically.",
+            "confidence": 0.6
+          },
+          {
+            "title": "delete of an unmapped path with recursive=false throws instead of deleting or returning false",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 199,
+            "trigger": "A non-recursive delete of a file that does not exist (or was already deleted), or of an empty directory, such as ForSt DeleteFile or DeleteDir.",
+            "wrong_behavior": "IOException '... is a directory, delete failed.' is thrown. FileSystem.delete previously returned false for a missing file and removed an empty directory.",
+            "evidence": "deleteFile: entry == null && !recursive throws unconditionally, without asking the delegate whether the path is a directory or exists.",
+            "confidence": 0.65
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Temp-DB restore directories collide after local paths are flattened by file name",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 90,
+            "reason": "Temp transfer destinations are forstBasePath/<uuid> (ForStIncrementalRestoreOperation.java:217), while the mapping's remoteBase is remoteForStPath = remoteBasePath/db. Their files do not match startsWith(remoteBase) and stay remote under their full paths."
+          },
+          {
+            "title": "Restore cleanup now uses a different file system for transfer destinations",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/restore/ForStIncrementalRestoreOperation.java",
+            "line": 966,
+            "reason": "getFileSystem returns the same ForStFlinkFileSystem that wrote the files when a remote dir is set, and path.getFileSystem() otherwise."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 14586,
+        "cache_read_input_tokens": 204202,
+        "cache_creation_input_tokens": 74445,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 14586,
+            "cacheReadInputTokens": 204202,
+            "cacheCreationInputTokens": 74445,
+            "webSearchRequests": 0,
+            "costUSD": 0.4640762,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8697,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 74445,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4640762,
+        "estimated_cost_usd": null,
+        "duration_s": 96.379
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "ForStResourceContainer.clearDirectories(Path)",
+            "checked": "Local base path is now routed through the remote-backed forStFileSystem; local cleanup is broken."
+          },
+          {
+            "location": "ForStFlinkFileSystem constructor / fields",
+            "checked": "One FileMappingManager per instance, in memory only; the sync builder creates a second instance with an empty table."
+          },
+          {
+            "location": "ForStFlinkFileSystem.create",
+            "checked": "Mapping is inserted before the stream is created and never rolled back; an existing key throws despite OVERWRITE."
+          },
+          {
+            "location": "ForStFlinkFileSystem.open(x2)",
+            "checked": "The source path is looked up again through getFileStatus, so it NPEs once the source key is gone."
+          },
+          {
+            "location": "ForStFlinkFileSystem.rename",
+            "checked": "Delegates to the manager; traced ForSt's rename of CURRENT/LOG and directory renames."
+          },
+          {
+            "location": "ForStFlinkFileSystem.exists",
+            "checked": "Unmapped files report false; directories are delegated."
+          },
+          {
+            "location": "ForStFlinkFileSystem.getFileStatus / getFileBlockLocations",
+            "checked": "checkNotNull fails for directories and unmapped paths."
+          },
+          {
+            "location": "ForStFlinkFileSystem.listStatus",
+            "checked": "Returns only mapped direct files, with source-path names."
+          },
+          {
+            "location": "ForStFlinkFileSystem.delete",
+            "checked": "Unmapped path with recursive=false throws; cache eviction uses the logical path."
+          },
+          {
+            "location": "ForStFlinkFileSystem.mkdirs",
+            "checked": "No local mkdirs; local create makes parent directories, and local misc files are flat."
+          },
+          {
+            "location": "ForStFlinkFileSystem.link",
+            "checked": "Now enables ForSt linking; creates shared entries."
+          },
+          {
+            "location": "FileMappingManager fields",
+            "checked": "Unsynchronized HashMap reached from native, transfer and async snapshot threads."
+          },
+          {
+            "location": "FileMappingManager.createFile",
+            "checked": "Local path keeps only the file name, so different directories collide."
+          },
+          {
+            "location": "FileMappingManager.link",
+            "checked": "Reference counts balance for new and existing sources."
+          },
+          {
+            "location": "FileMappingManager.realPath / listByPrefix",
+            "checked": "Unsynchronized reads and iteration."
+          },
+          {
+            "location": "FileMappingManager.renameFile",
+            "checked": "Physical name stays the old name; directory rename overwrites destination keys without releasing them."
+          },
+          {
+            "location": "FileMappingManager.deleteFile",
+            "checked": "Deferred directory deletion, parentDir retain/release and the non-recursive path."
+          },
+          {
+            "location": "MappingEntry",
+            "checked": "Releases the parent, then deletes the file; failures are only logged; reference count itself is atomic."
+          },
+          {
+            "location": "ForStIncrementalRestoreOperation finally / transferAllStateHandles",
+            "checked": "Downloads now go through the mapping FS from parallel threads; multiple handles collide on misc files."
+          },
+          {
+            "location": "ForStIncrementalRestoreOperation cleanUpPathQuietly / export paths / getFileSystem",
+            "checked": "Falls back to the path's FS when there is no remote dir; export-cfs deletion interacts with links."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "open() NPEs for linked or renamed remote files once the source key is gone",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 164,
+            "trigger": "link(a.sst, b.sst), delete(a.sst), open(b.sst). Or rename a remote (.sst) file or a directory and open the new name. In restore, SSTs are linked from a temp or export dir into db/ and that dir is then deleted; the next compaction read or checkpoint upload opens them.",
+            "wrong_behavior": "realPath(b) returns sourcePath a. open() then calls getFileStatus(a), which looks a up in the mapping table again, finds nothing and fails checkNotNull with an NPE. The physical file exists but is unreadable, so reads and checkpoints fail.",
+            "evidence": "ForStFlinkFileSystem.java open() (both overloads) does checkNotNull(getFileStatus(realPath.path)); getFileStatus does Preconditions.checkNotNull(fileMappingManager.realPath(path)). FileMappingManager.deleteFile and renameFile remove the source key while entry.sourcePath is unchanged.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Local misc files are mapped by file name only, so files in different directories share one local file",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 78,
+            "trigger": "Rescaling restore with two or more state handles: each has CURRENT, MANIFEST-*, OPTIONS-* downloaded into db/ and <uuid>/ through forStFs. Temporary DB instances also write LOG, CURRENT and so on.",
+            "wrong_behavior": "All map to localBase/<name>. The download uses NO_OVERWRITE, so the second create fails with file-already-exists and restore fails. ForSt's own overwriting creates clobber another DB's MANIFEST, CURRENT or LOG, and releasing one entry deletes the file the other still uses. The old tryBuildLocalPath kept the relative path.",
+            "evidence": "createFile: new Path(localBase, file.getName()). ForStStateDataTransfer.transferDataFromStateHandle: targetFs.create(targetPath, NO_OVERWRITE) with targetFs=forStFs. ForStIncrementalRestoreOperation.transferAllStateHandles now passes optionsContainer.getFileSystem().",
+            "confidence": 0.95
+          },
+          {
+            "title": "Mapping table is an unsynchronized HashMap accessed from many threads",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 59,
+            "trigger": "ForSt flush and compaction threads call create, delete and rename through JNI while other native threads and the async checkpoint or transfer threads call open and exists. Restore downloads call create from several executor threads at once.",
+            "wrong_behavior": "Entries can be lost or a resize corrupted, giving later NPEs on open. listByPrefix and deleteFile iteration can throw ConcurrentModificationException. createFile, link, rename and delete are non-atomic check-then-act, which can unbalance reference counts and delete live files or leak them. The old path translation was stateless.",
+            "evidence": "mappingTable = new HashMap<>() with no locking in any method. ForStStateDataTransfer.transferAllStateDataToDirectoryAsync uses CompletableFuture.runAsync on a multi-thread executor, each calling targetFs.create.",
+            "confidence": 0.92
+          },
+          {
+            "title": "clearDirectories sends the local base path to the remote file system",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/ForStResourceContainer.java",
+            "line": 400,
+            "trigger": "Remote dir on HDFS or S3, backend disposed, so clearDirectories(localBasePath) runs with a non-null forStFileSystem.",
+            "wrong_behavior": "exists(localBasePath) finds no mapping and asks delegateFS about a local path. It returns false (or fails with a wrong-FS error for a file: URI), so the local directory with misc files and cache is never deleted and leaks on every restart or cancel.",
+            "evidence": "clearDirectories(Path) picks forStFileSystem for every basePath; ForStFlinkFileSystem.exists returns delegateFS.exists(f) && ...isDir() for unmapped paths; before this commit it was basePath.getFileSystem().",
+            "confidence": 0.88
+          },
+          {
+            "title": "getFileStatus throws NPE for directories and unmapped paths",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 245,
+            "trigger": "ForSt, or any caller, asks for the status of a directory (for example db/ for an is-directory check), of a path created by mkdirs, or of a missing file.",
+            "wrong_behavior": "NullPointerException instead of the directory status or FileNotFoundException. Directories are never put in the mapping table by design. open() of a missing file also NPEs.",
+            "evidence": "getFileStatus: realPath(path) returns null for unmapped paths, then Preconditions.checkNotNull. mkdirs only calls delegateFS.mkdirs.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Non-recursive delete of an unmapped path now throws",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 202,
+            "trigger": "delete(path,false) on a file that does not exist or was already deleted, or on an empty directory (a ForSt DeleteFile or DeleteDir).",
+            "wrong_behavior": "Throws IOException('... is a directory, delete failed.') where the old code returned false or removed the empty directory. It surfaces to ForSt as an IO error. Which of these calls ForSt actually makes was not verified.",
+            "evidence": "deleteFile: if entry == null and !recursive, throw IOException.",
+            "confidence": 0.55
+          },
+          {
+            "title": "listStatus reports source-path names and omits subdirectories",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 276,
+            "trigger": "listStatus(db/) when it contains a renamed local file (CURRENT from 000001.dbtmp), a linked file whose source has another path, or a subdirectory. A mapped local file also reports its local path.",
+            "wrong_behavior": "The returned FileStatus.getPath() is the physical or source path, not the listed name, so ForSt's GetChildren sees wrong or missing children (it sees 000001.dbtmp, not CURRENT). For remote linked files whose source key is gone, getFileStatus(mappingFile) resolves to the source status with the source name. Subdirectories are never listed.",
+            "evidence": "listStatus adds getFileStatus(new Path(mappingFile)), which returns localFS or delegateFS getFileStatus(realPath.path). ForStFileStatus.getPath() exposes that path to JNI.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Renamed file keeps its old physical file, which a later create of the old name overwrites",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 150,
+            "trigger": "ForSt rolls the info log: rename LOG to LOG.old.N, then create LOG. Later LOG.old.N is purged.",
+            "wrong_behavior": "The entry for LOG.old.N still points at localBase/LOG. The new create overwrites that file, and purging LOG.old.N deletes the live LOG. The same happens for any remote file whose old name is reused.",
+            "evidence": "renameFile only moves the MappingEntry, leaving sourcePath unchanged; createFile checks keys only and targets localBase/name.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Sync backend uses a second ForStFlinkFileSystem with an empty mapping table for snapshot uploads",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/sync/ForStSyncKeyedStateBackendBuilder.java",
+            "line": 455,
+            "trigger": "Sync ForSt backend with a remote dir takes a checkpoint; the upload calls forStFs.open(dbPath/x.sst) on the instance from ForStFlinkFileSystem.get(uri).",
+            "wrong_behavior": "realPath returns null and checkNotNull fails, so every file upload and checkpoint fails. SST reads worked before this commit; misc files were already mis-resolved to java.io.tmpdir.",
+            "evidence": "ForStSyncKeyedStateBackendBuilder creates ForStFlinkFileSystem.get(remoteForStPath.toUri()) instead of optionsContainer.getFileSystem() (the async builder uses the latter). open() requires a mapping entry.",
+            "confidence": 0.8
+          },
+          {
+            "title": "create() leaves a mapping behind on failure and rejects re-creating an existing file",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 76,
+            "trigger": "delegateFS.create or localFS.create throws (transient remote error) and the same path is created again, or a caller creates an existing file with OVERWRITE.",
+            "wrong_behavior": "The stale entry makes checkState throw IllegalStateException on the retry, ignoring WriteMode. The phantom file also shows up in exists and listStatus.",
+            "evidence": "createFile does checkState(!containsKey) and put before ForStFlinkFileSystem.create opens the stream; there is no rollback.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Deleting restore temp directories destroys SSTs linked into the base DB",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 208,
+            "reason": "deleteFile assigns a parentDir to entries whose sourcePath is under the directory and only releases the keys under it. A linked entry keeps a reference, so physical deletion is deferred. (Reading those files afterwards is a separate defect, reported above.)"
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 13634,
+        "cache_read_input_tokens": 207076,
+        "cache_creation_input_tokens": 64027,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 13634,
+            "cacheReadInputTokens": 207076,
+            "cacheCreationInputTokens": 64027,
+            "webSearchRequests": 0,
+            "costUSD": 0.4131716,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7770,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 64027,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4131716,
+        "estimated_cost_usd": null,
+        "duration_s": 91.223
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "ForStResourceContainer.clearDirectories(Path)",
+            "checked": "Traced remote and local base paths through ForStFlinkFileSystem.exists and delete. The local path is broken; see concerns."
+          },
+          {
+            "location": "ForStFlinkFileSystem constructor and fields",
+            "checked": "Wiring of delegate, local FS, remoteBase and localBase into FileMappingManager; argument order is correct."
+          },
+          {
+            "location": "ForStFlinkFileSystem.create",
+            "checked": "Local and remote branches, re-create of an existing key, failure after the mapping is added."
+          },
+          {
+            "location": "ForStFlinkFileSystem.open (both overloads)",
+            "checked": "Tracked, linked, renamed and untracked paths; second lookup through getFileStatus(realPath.path)."
+          },
+          {
+            "location": "ForStFlinkFileSystem.rename",
+            "checked": "Delegates to renameFile; see that entry."
+          },
+          {
+            "location": "ForStFlinkFileSystem.exists",
+            "checked": "Null, local and remote entries; untracked files and directories."
+          },
+          {
+            "location": "ForStFlinkFileSystem.getFileStatus",
+            "checked": "Directory, missing and tracked paths."
+          },
+          {
+            "location": "ForStFlinkFileSystem.getFileBlockLocations",
+            "checked": "FileStatus whose path is a local physical path."
+          },
+          {
+            "location": "ForStFlinkFileSystem.listStatus",
+            "checked": "Names returned for renamed, linked and local entries; subdirectories; missing directory."
+          },
+          {
+            "location": "ForStFlinkFileSystem.delete",
+            "checked": "Return value and exceptions from deleteFile; cache delete by basename."
+          },
+          {
+            "location": "ForStFlinkFileSystem.mkdirs",
+            "checked": "Local mkdirs was dropped. Local files are flattened under localBase and localFS.create makes parent directories."
+          },
+          {
+            "location": "ForStFlinkFileSystem.link",
+            "checked": "Return codes and the JNI caller StringifiedForStFileSystem.link."
+          },
+          {
+            "location": "FileMappingManager fields and constructor",
+            "checked": "Plain HashMap shared by all operations, with no synchronization."
+          },
+          {
+            "location": "FileMappingManager.createFile",
+            "checked": "checkState, local path construction, suffix and prefix conditions."
+          },
+          {
+            "location": "FileMappingManager.link",
+            "checked": "src==dst, dst present, src tracked or untracked, reference counts."
+          },
+          {
+            "location": "FileMappingManager.realPath / listByPrefix / isParentDir",
+            "checked": "Null return, trailing slash, empty directory string."
+          },
+          {
+            "location": "FileMappingManager.renameFile",
+            "checked": "File rename, dst present, directory rename, untracked source."
+          },
+          {
+            "location": "FileMappingManager.deleteFile",
+            "checked": "File, untracked file, directory, repeated directory delete, parentDir reference counting."
+          },
+          {
+            "location": "FileMappingManager.mappingEntry / RealPath",
+            "checked": "Trivial accessor and holder."
+          },
+          {
+            "location": "MappingEntry constructor, referenceCountReachedZero, equals",
+            "checked": "ReferenceCounted semantics, which FS deletes, parent release order. The missing hashCode has no effect because entries are not hashed."
+          },
+          {
+            "location": "ForStIncrementalRestoreOperation finally block and transferAllStateHandles",
+            "checked": "FS selection with and without forStFileSystem; recursive delete of temporary directories."
+          },
+          {
+            "location": "ForStIncrementalRestoreOperation.cleanUpPathQuietly / mergeStateHandlesWithClipAndIngest / exportColumnFamilies",
+            "checked": "FS selection; listStatus now returns an empty array instead of null or throwing."
+          },
+          {
+            "location": "ForStIncrementalRestoreOperation.getFileSystem",
+            "checked": "Falls back to path.getFileSystem when there is no ForSt FS."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "open() of a linked or renamed remote file throws NPE once the original key is gone",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 164,
+            "trigger": "create a.sst; link(a.sst, b.sst) then delete(a.sst), or rename(a.sst, b.sst); then open(b.sst).",
+            "wrong_behavior": "open resolves b to a, then calls getFileStatus(a). That looks a up in the mapping again, finds nothing and fails checkNotNull, so the live file cannot be read. This happens with restored or ingested SSTs after their temporary directory is deleted.",
+            "evidence": "ForStFlinkFileSystem.java:164 and :188 call this.getFileStatus(realPath.path); :243-244 does realPath(path) then checkNotNull. FileMappingManager.java:162-163 removes the old key on rename and :195 removes it on delete.",
+            "confidence": 0.97
+          },
+          {
+            "title": "FileMappingManager's HashMap is used concurrently without synchronization",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 54,
+            "trigger": "Restore downloads files with 4 threads, each calling forStFs.create, which calls createFile and mappingTable.put. ForSt flush and compaction threads also create, delete and list through JNI at the same time.",
+            "wrong_behavior": "HashMap puts can be lost or the table corrupted, so later open or getFileStatus throws NPE. listByPrefix and deleteFile iteration can throw ConcurrentModificationException. The check-then-act sequences in link, rename and delete can also double-release entries.",
+            "evidence": "FileMappingManager.java:54,73 uses new HashMap<>() with no locks. ForStStateDataTransfer.java:351 runs runAsync on a pool of DEFAULT_THREAD_NUM=4, and :372 calls targetFs.create.",
+            "confidence": 0.93
+          },
+          {
+            "title": "getFileStatus and open throw NPE for directories and missing or untracked files",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 244,
+            "trigger": "getFileStatus(dbDir), for example ForSt's IsDirectory or a stat on the DB directory; or getFileStatus/open of a nonexistent file.",
+            "wrong_behavior": "A NullPointerException is thrown instead of returning the directory status or raising FileNotFoundException. The old code delegated to the underlying file system. Directories are never in the mapping table by design.",
+            "evidence": "ForStFlinkFileSystem.java:243-244 (also :157 and :181) use checkNotNull(realPath). The FileMappingManager class javadoc says directories are never keys.",
+            "confidence": 0.9
+          },
+          {
+            "title": "listStatus returns physical names, not the logical names, for renamed, linked and local files",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 277,
+            "trigger": "ForSt writes 000001.dbtmp, renames it to CURRENT, then lists the DB directory. The same applies to any local file or any link whose name differs from its source.",
+            "wrong_behavior": "The listing shows <localBase>/000001.dbtmp rather than <remote>/db/CURRENT. ForSt misses CURRENT or sees unknown files, and deleting a listed name that is not a key throws. Previously local paths were translated back to remote paths.",
+            "evidence": "ForStFlinkFileSystem.java:277 adds getFileStatus(new Path(mappingFile)), whose getPath() is that of realPath.path (:245-248). FileMappingManager.java:162-163 moves only the key on rename.",
+            "confidence": 0.9
+          },
+          {
+            "title": "clearDirectories no longer deletes the local base directory",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/ForStResourceContainer.java",
+            "line": 401,
+            "trigger": "Remote dir on HDFS or S3 plus a local dir, so forStFileSystem is non-null; dispose the backend and clearDirectories(localBasePath) runs.",
+            "wrong_behavior": "exists(localBasePath) finds no mapping and asks the remote delegate FS about the local path, which returns false. The local directory (misc files and the default cache dir localBase/cache) is never removed and leaks on the TaskManager disk. If delete were reached, it would also go to the delegate.",
+            "evidence": "ForStResourceContainer.java:400-403 uses forStFileSystem for any path. ForStFlinkFileSystem.java:225-227 returns delegateFS.exists(f) && isDir. ForStResourceContainer.java:394-395 passes localBasePath.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Directory rename of content not in the mapping deletes it and leaves an empty destination",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 180,
+            "trigger": "rename(src, dst) where src is not a key: a file or directory that exists on the delegate FS but was not created through this instance, or a nonexistent path.",
+            "wrong_behavior": "It goes down the directory branch: mkdirs(dst), then a recursive delete of src. Because nothing is tracked, fileSystem.delete(src, true) runs, the data is destroyed, dst is an empty directory and true is returned. The old code did delegateFS.rename.",
+            "evidence": "FileMappingManager.java:164-182 handles any untracked src as a directory. deleteFile:217-222 deletes physically when parentEntry has zero references.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Deleting an already-deferred directory again physically removes files that are still linked",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 219,
+            "trigger": "link(dir/a.sst, other/a.sst); delete(dir, true), which is deferred; then delete(dir, true) again, or delete a subdirectory after its ancestor was already marked.",
+            "wrong_behavior": "The linked entry already has a parentDir for the same or a higher path, so the new parentEntry is never retained. Its count is 0, so fileSystem.delete(dir, true) deletes the source file that other/a.sst still references.",
+            "evidence": "FileMappingManager.java:209-222: parentEntry.retain() is skipped when oldParentDir is non-null and not under fileStr, and count==0 is taken to mean an empty directory.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Deleting a missing or untracked file non-recursively now throws 'is a directory'",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 202,
+            "trigger": "delete(path, false) on a file that does not exist, was already deleted, or was not created through this instance.",
+            "wrong_behavior": "An IOException is thrown instead of the delegate returning false or deleting the file. ForSt gets an I/O error for an ordinary missing-file delete, and an untracked physical file is never removed.",
+            "evidence": "FileMappingManager.java:194-203 treats every key miss as a directory. The old delete delegated to delegateFS.delete.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Re-creating an existing path throws IllegalStateException despite OVERWRITE",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 83,
+            "trigger": "create(p) a second time without a delete, for example ForSt reopening a file for writing, or a retry after localFS or delegateFS.create threw (the mapping was already inserted).",
+            "wrong_behavior": "checkState fails with IllegalStateException, although create(path) defaults to WriteMode.OVERWRITE and overwriting used to work.",
+            "evidence": "FileMappingManager.java:83 checkState(!containsKey). ForStFlinkFileSystem.java:134-135 passes OVERWRITE, and :141 inserts the mapping before the stream is opened.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Local misc files are flattened by basename or keep the old physical name after rename, so different logical files share one physical file",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 85,
+            "trigger": "create LOG, rename LOG to LOG.old, create LOG again (local key). Or two non-SST files with the same name in different subdirectories under remoteBase.",
+            "wrong_behavior": "The second create overwrites localBase/LOG, which LOG.old still maps to. Deleting LOG.old then deletes the live LOG's data.",
+            "evidence": "FileMappingManager.java:85 uses new Path(localBase, file.getName()); :162-163 keeps the sourcePath on rename. The old code preserved the relative path and renamed physically. It is open whether ForSt routes its info LOG through this env.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Snapshot file system in the sync backend has an empty mapping table, so opening DB files would NPE",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 180,
+            "trigger": "Sync ForSt backend with a remote dir: snapshot upload uses a fresh ForStFlinkFileSystem.get(uri) instance to open SST files.",
+            "wrong_behavior": "The new instance has no mapping entries, so open fails checkNotNull and the checkpoint fails. The old code read through to the delegate FS. It is open whether the sync backend can open a DB with a remote dir at all, since its env gets a null forStFileSystem.",
+            "evidence": "ForStSyncKeyedStateBackendBuilder.java:455-460 creates a new instance. ForStStateDataTransfer.java:231-232 calls open. ForStFlinkFileSystem.java:180-181 requires a mapping.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Restore temporary-directory files colliding with base DB misc files under localBase",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 84,
+            "reason": "Only paths starting with remoteBase (the remote db directory) are mapped locally. Temporary restore directories are forstBasePath/<uuid> (ForStIncrementalRestoreOperation.java:217), so they stay remote."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 15711,
+        "cache_read_input_tokens": 296745,
+        "cache_creation_input_tokens": 79717,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 15711,
+            "cacheReadInputTokens": 296745,
+            "cacheCreationInputTokens": 79717,
+            "webSearchRequests": 0,
+            "costUSD": 0.5056725000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7994,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 79717,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5056725000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 101.71
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "open() calls the mapping-aware getFileStatus on the already resolved source path (lines 164 and 188). deleteFile and renameFile remove that source key, so checkNotNull fails while the physical file still exists. Ingest restore links SSTs out of temporary directories and then deletes those directories."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "The mapping table is a plain HashMap with no lock in FileMappingManager or ForStFlinkFileSystem. ForStStateDataTransfer runs targetFs.create on a 4-thread pool against one shared instance, and checkpoint uploads call open from a pool while ForSt background threads mutate the table."
+          },
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "clearDirectories(localBasePath) uses forStFileSystem. exists() has no mapping for the directory and asks the remote delegate about a TaskManager-local path. ForStKeyedStateBackend.dispose and the builder failure path have no other cleanup of the local base directory."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C7",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "listStatus returns the FileStatus of the physical source path. Nothing maps it back to the logical name, unlike the wrapper this commit removed. StringifiedForStFileSystem passes these paths to ForSt."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C5",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Directories are never mapping keys, so getFileStatus always hits checkNotNull(null) for them. A missing file also gives an NPE instead of FileNotFoundException. exists() has a directory fallback, but getFileStatus does not, and the method is exposed to ForSt through StringifiedForStFileSystem."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C10",
+              "statements-C9"
+            ],
+            "decision": "report",
+            "reason": "createFile rejects any known key without looking at the WriteMode. It also inserts the key before the stream is opened and never rolls back, so OVERWRITE and a retry after a failed create both throw IllegalStateException."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C8",
+              "statements-C10"
+            ],
+            "decision": "report",
+            "reason": "renameFile keeps the old sourcePath, and createFile only checks logical keys. Re-creating the old name therefore writes to a physical file that another entry still owns. The basename-flattening part of statements-C10 is covered by the separate finding on local paths."
+          },
+          {
+            "ids": [
+              "runtime-C2",
+              "contracts-D1",
+              "statements-D1"
+            ],
+            "decision": "report",
+            "reason": "The dismissals assume that forstBasePath/<uuid> never matches remoteBase. The check is a raw startsWith on '.../db' without a separator, so a random UUID that starts with 'db' does match. Its misc files are then flattened to localBase/<name>, where they collide with the base DB. The old code kept the relative path. The claim that every rescaling restore collides is not correct, so the finding is narrowed to this case and to subdirectories of db."
+          },
+          {
+            "ids": [
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "On a second delete the entry already has an equal parentDir, so parentEntry is never retained. The zero count is read as an empty directory and the directory is physically deleted, although linked files still reference it. exists(dir) stays true after the deferred delete, so a repeated delete is a legal call."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C6",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "Every key miss with recursive=false throws 'is a directory' without asking the delegate. Deleting a missing file or an empty directory made by mkdirs is legal under the FileSystem API and now fails. The failure is loud, so this is MINOR."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C9",
+              "statements-C11"
+            ],
+            "decision": "drop",
+            "reason": "Not reachable. ForStStateBackend.createKeyedStateBackend passes null as remoteBasePath to the resource container (line 485). getRemoteForStPath() is therefore null in the sync builder, and forStFs is null instead of a second instance."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "No path to untracked content was found. prepareDirectories wipes the remote db directory, and all later files are created or linked through the same instance and so are tracked. No caller was found that renames an untracked file."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct. getFileSystem returns the same instance that wrote the transferred files, or the path's own file system when no remote directory is set."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct for a single delete. Linked entries keep a reference, and the directory delete is deferred through parentDir. The repeated delete is reported separately."
+          },
+          {
+            "ids": [
+              "judge-1"
+            ],
+            "decision": "report",
+            "reason": "Found while reading. open() now looks up the cache with the source path, and FileBasedCache.getCachePath uses only the basename. A linked SST can therefore hit the cache entry of an unrelated SST that has the source's file number."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "open() throws NPE for a linked or renamed remote file once the source name is removed",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 188,
+            "failure": "Call link(a.sst, b.sst) then delete(a.sst), or rename(a.sst, b.sst), and then open(b.sst). open() resolves b to the physical path a and calls this.getFileStatus(a), which looks a up in the mapping table again. That key is gone, so checkNotNull throws an NPE although the physical file still exists. Ingest restore links SSTs from temporary directories into the DB and then deletes those directories, so later reads or checkpoint uploads of these SSTs fail.",
+            "fix": "In both open() overloads, call delegateFS.getFileStatus(realPath.path) instead of the mapping-aware getFileStatus(realPath.path)."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "FileMappingManager's HashMap is accessed by many threads without synchronization",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 64,
+            "failure": "ForStStateDataTransfer downloads restore files on a 4-thread pool, and each task calls create() and so mappingTable.put on the same instance. At runtime ForSt flush and compaction threads create, rename and delete files while checkpoint upload threads call open(). Concurrent puts can lose entries, so a live file later fails with an NPE in open(), and the iterations in listByPrefix and deleteFile can throw ConcurrentModificationException. The check-then-act sequences in link, rename and delete can also unbalance reference counts and delete files that are still in use.",
+            "fix": "Guard all FileMappingManager operations with one lock, for example by making its public methods synchronized. A ConcurrentHashMap alone does not make the compound operations atomic."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Linked SSTs can read another file's data from the cache",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 195,
+            "failure": "This needs the SST cache enabled (size-based-limit or reserve-size) and an SST linked under a new number, for example db/000009.sst linked to <uuid>/000050.sst during ingest restore. open() now calls fileBasedCache.open with the source path, and FileBasedCache.getCachePath keeps only the basename. Once the DB writes its own db/000050.sst, that file occupies cache entry 000050.sst. New read streams for db/000009.sst then hit this entry and silently return the wrong file's bytes.",
+            "fix": "Make the cache key unique per physical file, for example by deriving it from the full source path instead of only getName(), and use the same key in create, open and delete."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "clearDirectories looks for the local base directory on the remote file system, so it is never deleted",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/ForStResourceContainer.java",
+            "line": 400,
+            "failure": "With a remote directory on HDFS or S3, dispose() or a failed build calls clearDirectories(localBasePath) while forStFileSystem is non-null. ForStFlinkFileSystem.exists() finds no mapping for the directory and asks the remote delegate about a TaskManager-local path. It returns false, or throws an error that the caller only logs. The local working directory, including the default SST cache directory, stays on the TaskManager disk after each attempt.",
+            "fix": "Use forStFileSystem only for remoteBasePath, and delete localBasePath through localBasePath.getFileSystem() as before."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "listStatus returns physical source paths instead of the names in the listed directory",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 277,
+            "failure": "ForSt writes a .dbtmp file, renames it to CURRENT and lists the DB directory. renameFile only moves the map key, and listStatus adds getFileStatus(mappingFile), whose getPath() is the physical source path. The listing therefore shows <localBase>/00000N.dbtmp instead of <remote>/db/CURRENT, and a linked SST appears under its source's directory and number. ForSt gets wrong child names, so it misses live files and sees names that do not exist in the directory; subdirectories are not listed at all.",
+            "fix": "Wrap each returned FileStatus so that getPath() returns the logical path (mappingFile), as the removed code did for local files, and add the subdirectories reported by the delegate."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "getFileStatus throws NPE for every directory and for missing files",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/ForStFlinkFileSystem.java",
+            "line": 244,
+            "failure": "Call getFileStatus on the DB directory, on any path created with mkdirs, or on a file that does not exist. Directories are never keys of the mapping table by design, so realPath() returns null and checkNotNull throws an NPE. Callers, including ForSt through StringifiedForStFileSystem, get neither the directory status nor a FileNotFoundException. open() has the same problem for missing files.",
+            "fix": "When realPath is null, return delegateFS.getFileStatus(path), which handles directories and throws FileNotFoundException for missing paths. In open(), throw FileNotFoundException instead of calling checkNotNull."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Misc files of a temporary restore DB can collide with the base DB's local files",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 74,
+            "failure": "remoteBase is '<base>/db' and is matched with a plain startsWith, so a temporary restore directory '<base>/<uuid>' whose random UUID starts with 'db' also matches. createFile then maps its non-SST files to localBase/<file name>, dropping the directory, so its CURRENT or MANIFEST uses the same local file as the base DB. In a rescaling restore the second NO_OVERWRITE download fails with FileAlreadyExistsException, and with ingest restore one DB can overwrite or delete the other's metadata. The removed code kept the relative path, so these files stayed separate.",
+            "fix": "Match remoteBase only at a path separator (remoteBase + \"/\"), and build the local path from the path relative to remoteBase instead of file.getName()."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Re-creating a renamed or deleted name overwrites a physical file that is still in use",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 149,
+            "failure": "Rename a to b and create a again, as happens when a log file is rolled, or link a to b, delete a and create a again. The entry for b keeps sourcePath a, while createFile only checks that the logical key a is free and writes to the same physical path. The new content silently replaces the data of b. Deleting b later also removes the physical file behind the new a.",
+            "fix": "In createFile, check whether a live entry still uses the target physical path, and if so choose a unique physical name for the new file."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Deleting a directory a second time removes files that are still linked",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 214,
+            "failure": "Call link(dir/a.sst, other/a.sst), then delete(dir, true), which is correctly deferred, and then delete(dir, true) again or delete a subdirectory of dir that holds linked sources. The entry already has a parentDir for the same or a higher path, so the new parentEntry is never retained. Its reference count of 0 is taken to mean an empty directory, and fileSystem.delete(dir, true) runs. This destroys the source file that other/a.sst still needs, and exists(dir) returns true after the first delete, so a caller can easily repeat it.",
+            "fix": "Track whether any remaining entry has its sourcePath under the directory, and delete physically only if there is none, instead of relying on parentEntry's reference count."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "create() ignores OVERWRITE and cannot be retried after a failure",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 72,
+            "failure": "Call create(path) or create(path, OVERWRITE) on a file that already exists, or retry a create after the underlying file system threw a transient error. createFile runs checkState(!containsKey) without looking at the write mode, and it registers the entry before the stream is opened, with no rollback. Both cases throw IllegalStateException, although create(Path) is documented to use OVERWRITE. After a failed create the phantom entry also makes listStatus fail on the missing file.",
+            "fix": "Pass the WriteMode to createFile, replace and release the old entry for OVERWRITE, and throw FileAlreadyExistsException for NO_OVERWRITE. Remove the new entry if opening the stream fails."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Non-recursive delete of a missing file or empty directory throws 'is a directory'",
+            "file": "flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/fs/filemapping/FileMappingManager.java",
+            "line": 194,
+            "failure": "Call delete(path, false) on a file that is already gone, or on an empty directory created with mkdirs. deleteFile treats every path without a mapping entry as a directory and throws an IOException without asking the file system. The removed code passed the call to the delegate, which reports a missing file or removes an empty directory. Callers now get a misleading I/O error for a legal call.",
+            "fix": "If there is no mapping entry and recursive is false, return false when the path does not exist, and throw only if the directory still has mapped children. Otherwise call fileSystem.delete(file, false)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 17940,
+        "cache_read_input_tokens": 464706,
+        "cache_creation_input_tokens": 110339,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 17940,
+            "cacheReadInputTokens": 464706,
+            "cacheCreationInputTokens": 110339,
+            "webSearchRequests": 0,
+            "costUSD": 1.3345012,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8653,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 110339,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.3345012,
+        "estimated_cost_usd": null,
+        "duration_s": 144.312
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:00:39.186483+00:00"
+}

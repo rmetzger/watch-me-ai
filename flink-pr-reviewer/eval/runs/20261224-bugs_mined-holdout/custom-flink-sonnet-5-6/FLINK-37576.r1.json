@@ -1,0 +1,139 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-37576",
+  "subsystem": "runtime",
+  "split": "holdout",
+  "introducing_sha": "95f9a1605321a55fc22bb81fa503d2a9eac9d433",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I've finished tracing the broadcast flag through the scheduler paths, and here is the review. It comes from reading the source only; I didn't build or run any tests.\n\n## BLOCKING\n\n**1. `AllToAllBlockingResultInfo.isBroadcast` is never initialized in production, so ordinary broadcast inputs are read with the wrong subpartition ranges**\n`AdaptiveBatchScheduler.createFromIntermediateResult` (~L968) and the 5-arg `AllToAllBlockingResultInfo` constructor that takes the map (L68-75)\n\n- **Cause:** The old code passed `result.isBroadcast()` into the constructor. The new code passes only `isSingleSubpartitionContainsAllData()`, so `isBroadcast` defaults to `false`. The only thing that sets it later is `tryUpdateResultInfo`, which is called only from `onNewJobVerticesAdded`.\n- **`JobGraph` submissions:** `NonAdaptiveExecutionHandler.registerJobGraphUpdateListener` does nothing, so `onNewJobVerticesAdded` never runs and the flag stays `false` for every broadcast result.\n- **Failure:** Take a normal broadcast join (one hash input, one broadcast input, parallelism not set). This goes through `decideParallelismAndEvenlyDistributeData` to `createParallelismAndInputInfos`. There `resultInfo.isBroadcast()` is `false`, so the broadcast input gets `subpartitionRanges.get(i)`, for example `[3,5]`, although it has only subpartition 0. Consumers request subpartitions that don't exist or miss the broadcast data.\n- **Fix:** Set `isBroadcast` from `result.isBroadcast()` in `createFromIntermediateResult`, ideally as a required constructor argument so it can't be left out.\n\n**2. Converting POINTWISE to broadcast loses the broadcast flag and can silently drop data**\n`AdaptiveBatchScheduler.tryUpdateResultInfo` (~L1006-1022)\n\n- **Cause:** A `RescalePartitioner` edge may be changed to `BroadcastPartitioner` (only `ForwardPartitioner` is rejected). The conversion branch then builds a new `AllToAllBlockingResultInfo`. `setBroadcast` is in the `else if`, so it is skipped and the new object has `isBroadcast == false`.\n- **Failure:** If all inputs are all-to-all and parallelism is undecided, `createParallelismAndInputInfos` treats this result like a hash input. Each consumer reads only its own slice instead of all the data, which gives wrong results with no error.\n- **Fix:** The fix for finding 1 covers this too. Add a test for rescale → broadcast that checks the consumer's subpartition ranges.\n\n## MAJOR\n\n**3. Results switched to broadcast after they were written are still sized as partitioned inputs**\n`DefaultVertexParallelismAndInputInfosDecider.getNonBroadcastResultInfos` (~L555) and `decideParallelismAndEvenlyDistributeData`\n\n- **Cause:** The filter is now `!isSingleSubpartitionContainsAllData()`. A hash-written result that is now read as broadcast therefore counts as non-broadcast.\n- **Failure:** Its per-subpartition bytes are added to `bytesBySubpartition` as if consumers split them. In fact `createParallelismAndInputInfos` gives every consumer the full `[0, n-1]` range.\n  - With a 1 GB hash input and a 200 MB late-broadcast input, the decider plans for 1.2 GB split across tasks. Each task actually reads its share of the 1 GB plus the whole 200 MB.\n  - The ranges, and so the parallelism, can be far from the target data volume per task.\n- **Fix:** For splitting bytes into ranges, exclude results where `isBroadcast()` is true. Account for their full size as a fixed cost per task, or deliberately ignore it as for other broadcast inputs. Handle the case where no input is left to split.\n\n## MINOR\n\n**4. Changing an edge away from `BroadcastPartitioner` is accepted but can't work**\n`DefaultStreamGraphContext.validateStreamEdgeUpdateRequest`\n\n- **Cause:** `IntermediateResult.singleSubpartitionContainsAllData` is fixed when the result is constructed. A producer that has already run or been initialized as broadcast keeps one subpartition.\n- **Failure:** A strategy that changes such an edge to hash or rebalance makes `isBroadcast()` false while there is still only one subpartition. With more than one consumer, `computeConsumedSubpartitionRange` fails `checkArgument(numConsumers <= numSubpartitions)`.\n- **Fix:** Reject requests whose original partitioner is broadcast, as is already done for `ForwardPartitioner`.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 11642,
+    "cache_read_input_tokens": 534364,
+    "cache_creation_input_tokens": 106187,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 11642,
+        "cacheReadInputTokens": 534364,
+        "cacheCreationInputTokens": 106187,
+        "webSearchRequests": 0,
+        "costUSD": 0.5946284,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 7943,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 106187,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5946284,
+    "estimated_cost_usd": null,
+    "duration_s": 78.619
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The new code passes only `isSingleSubpartitionContainsAllData()`, so `isBroadcast` defaults to `false`. The only thing that sets it later is `tryUpdateResultInfo`, which is called only from `onNewJobVerticesAdded`.",
+    "reasoning": "Finding 1 states the ground-truth root cause exactly. The five-argument constructor used by createFromIntermediateResult never sets isBroadcast, and the flag is corrected only for dynamically added vertices. It also gives the same consequences: JobGraph submissions keep isBroadcast false, and the decider hands out ordinary subpartition ranges for a result with only one subpartition.\n\nThere are four findings. Finding 2 (rescale converted to broadcast loses the flag) is a concrete, related defect in the same area. Finding 3 (sizing of late-broadcast results) is a plausible design issue about parallelism estimation. Finding 4 (changing an edge away from broadcast) is somewhat speculative, since it depends on a strategy making such a change. I count it as the one likely noise finding.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 528,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2879,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 528,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2879,
+          "webSearchRequests": 0,
+          "costUSD": 0.0170781,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2879,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0170781,
+      "estimated_cost_usd": null,
+      "duration_s": 3.725
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ca7391be92e8",
+  "scoring_hash": "a10f72815e22",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "AllToAllBlockingResultInfo.isBroadcast is never initialized in production, so ordinary broadcast inputs get wrong subpartition ranges",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "AdaptiveBatchScheduler.createFromIntermediateResult (AdaptiveBatchScheduler.java:968-973) passes only isSingleSubpartitionContainsAllData, so isBroadcast stays false. The only production setter is tryUpdateResultInfo (line 1021), called only from onNewJobVerticesAdded. NonAdaptiveExecutionHandler.registerJobGraphUpdateListener and handleJobEvent are no-ops, so for JobGraph submissions the flag is never set. That path is reachable: AdaptiveExecutionHandlerFactory.java:52 handles JobGraph, and AbstractJobClusterExecutor.java:72 still submits one. With a hash input plus a broadcast input and undecided parallelism, DefaultVertexParallelismAndInputInfosDecider.java:471 sees isBroadcast()==false and assigns subpartitionRanges.get(i) to a result that has one subpartition. This is a regression, because the parent passed result.isBroadcast(). StreamGraph submissions are repaired by setBroadcast when the consumer vertex is added."
+      },
+      {
+        "title": "Converting POINTWISE to broadcast loses the broadcast flag and can silently drop data",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In tryUpdateResultInfo (AdaptiveBatchScheduler.java:1011-1022), the POINTWISE to ALL_TO_ALL branch builds a new info through createFromIntermediateResult, which does not set isBroadcast. setBroadcast is in the else-if, so it is skipped. DefaultStreamGraphContext.validateStreamEdgeUpdateRequest rejects only an original ForwardPartitioner, so rescale to broadcast is accepted. With undecided consumer parallelism, createParallelismAndInputInfos (DefaultVertexParallelismAndInputInfosDecider.java:471) then gives each consumer only a slice instead of [0, n-1]. The ITCase misses this because it converts a rebalance edge and its consumer has parallelism 1."
+      },
+      {
+        "title": "Results switched to broadcast after being written are still sized as partitioned inputs",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "getNonBroadcastResultInfos (DefaultVertexParallelismAndInputInfosDecider.java:555-560) filters on !isSingleSubpartitionContainsAllData(), so a late-broadcast result stays in the 'non-broadcast' list. Its bytes are added to bytesBySubpartition in decideParallelismAndEvenlyDistributeData and to totalBytes in decideParallelism. createParallelismAndInputInfos (lines 471-481) nevertheless gives every consumer its full range. This contradicts the method's own comment that sizing uses only non-broadcast results, and it skews ranges and parallelism in the late-broadcast join case this commit targets. The impact is suboptimal sizing, not wrong results."
+      },
+      {
+        "title": "Changing an edge away from BroadcastPartitioner is accepted but cannot work once the producer has been created",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "validateStreamEdgeUpdateRequest in DefaultStreamGraphContext rejects only an original ForwardPartitioner. singleSubpartitionContainsAllData is fixed in the constructor (IntermediateResult.java:107), and IntermediateResultPartition.java:154-157 then produces one subpartition. After a change to hash or rebalance, computeConsumedSubpartitionRange fails checkArgument(numConsumers <= numSubpartitions) when there is more than one consumer. However, it needs a custom strategy on an @Internal API to request un-broadcasting already written data. A search of main sources found no StreamGraphOptimizationStrategy implementation, and the commit targets hash to broadcast. This is optional defensive validation."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 5924,
+      "cache_read_input_tokens": 260060,
+      "cache_creation_input_tokens": 80164,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 5924,
+          "cacheReadInputTokens": 260060,
+          "cacheCreationInputTokens": 80164,
+          "webSearchRequests": 0,
+          "costUSD": 0.811836,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 2310,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 80164,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.811836,
+      "estimated_cost_usd": null,
+      "duration_s": 46.579
+    }
+  },
+  "timestamp": "2026-12-24T14:54:31.725778+00:00"
+}
