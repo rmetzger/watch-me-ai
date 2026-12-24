@@ -189,6 +189,14 @@ def test_queue_page_shows_worker_and_budget(app: WebApp, queue: Queue, config: C
     assert_safe(html)
 
 
+def test_queue_page_shows_all_waiting_jobs(app: WebApp, queue: Queue) -> None:
+    for pr in range(1001, 1101):
+        queue.submit("apache/flink", pr, "x")
+
+    _, html, _ = get(app, "/queue")
+    assert all(f">#{pr}</a>" in html for pr in range(1001, 1101))
+
+
 def test_submit_form_requires_sign_in(app: WebApp, auth: FakeAuth) -> None:
     auth.error = AuthError("Sign-in required.", 401)
 

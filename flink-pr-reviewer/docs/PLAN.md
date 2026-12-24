@@ -333,7 +333,8 @@ come only from environment variables.
   30,000 changed lines.
 - A model usage limit or a GitHub rate limit doesn't fail the review. The
   job goes back to the front of the queue and the worker pauses for 30
-  minutes.
+  minutes, or until the reset time GitHub sent if that is later. The pause is
+  stored in the queue database and survives a worker restart.
 - **Decided (2026-11-24, Q7):** quality work may raise the usage per review
   (verifier, specialist passes, repeated runs).
 - Every run appends to `runs/ledger.jsonl`: tokens in/out, cache hits, model,

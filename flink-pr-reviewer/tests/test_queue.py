@@ -94,6 +94,21 @@ def test_requeue_keeps_place_and_attempts(queue: Queue) -> None:
     assert queue.position(again) == 1 and queue.claim_next().id == a.id
 
 
+def test_overview_keeps_all_active_jobs(queue: Queue) -> None:
+    for pr in range(1, 5):
+        queue.submit("apache/flink", pr, "x")
+    for _ in range(3):
+        queue.finish(queue.claim_next().id, "done", "ok")
+    for pr in range(5, 65):
+        queue.submit("apache/flink", pr, "x")
+    queue.claim_next()
+
+    jobs = queue.overview(finished=2)
+
+    assert [j.pr for j in jobs] == [*range(4, 65), 3, 2]
+    assert jobs[0].status == "running"
+
+
 def test_meta(queue: Queue) -> None:
     assert queue.get_meta("k") is None
     queue.set_meta("k", "1")
