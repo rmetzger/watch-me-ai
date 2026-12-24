@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-20547",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "e17dbab24f4f71c5472d27267e938791686e45c3",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two concurrency problems, both caused by the new `getAvailableFuture().thenRun(...)` subscription, and one smaller listener issue. I traced these by reading the code; I didn't run or reproduce anything.\n\n## BLOCKING\n\n**1. The availability callback can run inline and corrupt the pool state**\n`LocalBufferPool.java`, `requestMemorySegmentFromGlobalWhenAvailable` (L389), with `setNumBuffers` (L549-555) and `requestMemorySegment` (L346-350).\n\n`NetworkBufferPool`'s lock isn't held between the failed `requestMemorySegment()` and `getAvailableFuture()`. If another thread recycles a segment in that window, the future is already complete. `thenRun` then runs `onGlobalPoolAvailable` immediately, on the same thread, in the middle of `checkAvailability()`. The outer call still returns `false`.\n\n- **In `setNumBuffers` with an empty queue:** the inner callback fetches the segment and marks the pool available. The outer code then calls `resetUnavailable()`, and `checkConsistentAvailability()` throws `IllegalStateException`, because there is a segment but the pool says unavailable.\n  - This can escape through `redistributeBuffers()` in the middle of its loop.\n  - From `createBufferPool`, the new pool is then already in `allBufferPools` and counted in `numTotalRequiredBuffers`, but the caller never gets it, so it is never destroyed.\n- **In `requestMemorySegment` after taking the last segment:** the helper hasn't been reset yet, so the inner callback sees \"available\", clears `requestingWhenAvailable` and returns. The outer code then marks the pool unavailable with no subscription left. A blocked `requestBufferBuilderBlocking` can stay blocked while the global pool has free segments, until a recycle or resize happens to wake it.\n\n**Fix:** make sure the callback can't re-enter, for example with `thenRunAsync(this::onGlobalPoolAvailable, executor)`. Alternatively, detect an already-completed future and retry the fetch in a loop instead of registering a callback.\n\n## MAJOR\n\n**2. Other pools' callbacks run while this pool's lock is held**\n`LocalBufferPool.java`, `returnMemorySegment` (L590-594) and `onGlobalPoolAvailable` (L394).\n\n`returnMemorySegment` runs under `availableMemorySegments` and calls `networkBufferPool.recycle()`. That completes the global future on the same thread, which synchronously runs other pools' `onGlobalPoolAvailable`, and each of those takes its own pool lock. The result is nested locking of pool A, then pool B, with no defined order. The callers are `recycle`, `lazyDestroy` and `returnExcessMemorySegments`.\n\nTwo threads returning segments from different pools can therefore acquire these locks in opposite orders. That needs a narrow interleaving, with the global pool emptying and refilling so that two different futures are in play. I haven't shown it with a test, but nothing in the code prevents it.\n\n**Fix:** the asynchronous callback from finding 1 removes this too. Otherwise, return segments to the global pool only after releasing the local lock.\n\n## MINOR\n\n**3. Eagerly fetched segments don't reach waiting listeners**\n`LocalBufferPool.java`, `onGlobalPoolAvailable` (L404) and `setNumBuffers` (L549).\n\n`BufferManager` registers a listener when the queue is empty, then stops requesting while `isWaitingForFloatingBuffers` is set. Both methods above can now put a segment into `availableMemorySegments` without offering it to `registeredListeners`. The pool holds the segment and reports itself available, while the waiting channel is only served by a later `recycle`. If the pool has no floating buffers out, that may never happen.\n\nListeners weren't woken by resizes before this commit either. What's new is that the pool now takes the segment out of the global pool and leaves it idle.\n\n**Fix:** when a segment is fetched from the global pool, offer it to a registered listener first, outside the lock, as `recycle` does.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 11430,
+    "cache_read_input_tokens": 187922,
+    "cache_creation_input_tokens": 62465,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 11430,
+        "cacheReadInputTokens": 187922,
+        "cacheCreationInputTokens": 62465,
+        "webSearchRequests": 0,
+        "costUSD": 0.3829682,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 8720,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 62465,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3829682,
+    "estimated_cost_usd": null,
+    "duration_s": 81.17
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "In `setNumBuffers` with an empty queue: the inner callback fetches the segment and marks the pool available. The outer code then calls `resetUnavailable()`, and `checkConsistentAvailability()` throws `IllegalStateException`",
+    "reasoning": "Finding 1 identifies the same root cause as the ground truth. An already-completed global future makes thenRun execute onGlobalPoolAvailable synchronously inside checkAvailability, which fetches a segment and marks the pool available. checkAvailability still returns the stale false, so the caller calls resetUnavailable and checkConsistentAvailability throws IllegalStateException. It covers both setNumBuffers and requestMemorySegment.\n\nThere are three findings in total. Finding 2, the nested locking between pools, is speculative: the review admits it needs a narrow interleaving and was not demonstrated, so it is counted as likely noise. Finding 3, listeners not being served eagerly fetched segments, is a plausible behavioral concern. It is minor, and the review notes that listeners were not woken by resizes before either. It is not counted as noise, though this is a borderline call.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 545,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2593,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 545,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2593,
+          "webSearchRequests": 0,
+          "costUSD": 0.0161041,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2593,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0161041,
+      "estimated_cost_usd": null,
+      "duration_s": 3.756
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "75a34ce0e125",
+  "scoring_hash": "d59969ee9007",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T13:42:31.454185+00:00"
+}

@@ -1,0 +1,779 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-22993",
+  "subsystem": "table-runtime",
+  "split": "dev",
+  "introducing_sha": "0c7659ed668b0b0d35b08bf01e9d6d04b8833d43",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "9355f6971a56",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Files written after the last completed checkpoint are never compacted at end of input and stay hidden\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactFileWriter.java:52`\n\n- **Failure:** A streaming insert with auto-compaction=true reads a bounded source that ends with records not covered by a completed checkpoint, or checkpointing is disabled. AbstractStreamingWriter.endInput() calls commitUpToCheckpoint(Long.MAX_VALUE), but CompactFileWriter emits EndCheckpoint only in notifyCheckpointComplete, and CompactCoordinator has no end-of-input handling. The files are committed as `.uncompacted-*` and no compaction unit is ever created for them. The job succeeds, but the rows stay in hidden files that readers skip.\n- **Fix:** Override commitUpToCheckpoint in CompactFileWriter, as StreamingFileWriter does, to call super and then emit EndCheckpoint, so endInput also emits EndCheckpoint(Long.MAX_VALUE). In the coordinator, move currentInputFiles into inputFiles under Long.MAX_VALUE before coordinating that id, because no snapshot happens at end of input. Avoid emitting the MAX EndCompaction twice from CompactOperator.\n\n## 2. [BLOCKING] Recovery fails permanently after a single-file unit was renamed\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactCoordinator.java:158`\n\n- **Failure:** On HDFS or a local file system, a unit with one file is compacted by renaming `.uncompacted-x` to `compacted-x` immediately. If the job fails before the next checkpoint completes, the restored coordinator state still lists `.uncompacted-x`. On the next EndCheckpoint, coordinate() calls getFileStatus on that missing path for bin packing and throws UncheckedIOException. Every restart restores the same state and fails again, and CompactOperator's target-exists check is never reached.\n- **Fix:** Keep the source until a later checkpoint completes, by copying bytes to the target for all file systems instead of renaming. The existing expired-files cleanup then deletes the source. Alternatively, store file sizes in the coordinator state so that it does not need to stat restored files.\n\n## 3. [BLOCKING] CompactOperator cannot be restored with higher parallelism and loses cleanup state with lower parallelism\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java:116`\n\n- **Failure:** An auto-compaction job is restored from a checkpoint or savepoint with a different sink parallelism. Each subtask stores one map in split-redistributed list state, so after scaling up some subtasks get an empty list. `expiredFilesState.get().iterator().next()` then throws NoSuchElementException and the job cannot start. After scaling down, only the first of several maps is read, so the other expired `.uncompacted-*` files are never deleted.\n- **Fix:** Iterate over all elements of expiredFilesState.get() and merge their path lists per checkpoint id into expiredFiles. An empty state is then handled as well.\n\n## 4. [BLOCKING] Compaction crashes for DATE, DECIMAL or TIME partition columns with CSV, JSON and Avro\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:248`\n\n- **Failure:** A csv, json or avro table partitioned by a DATE column uses auto-compaction, and a unit contains at least two files. RowDataPartitionComputer writes the partition value as the internal epoch-day integer (e.g. `dt=18500`), but the compaction reader projects partition columns and its open() calls PartitionPathUtils.convertStringToInternalValue, which runs LocalDate.parse on that number and throws. DECIMAL and TIME partitions hit the converter's default branch, which also throws. The job fails again on every restart, although the same sink works without compaction and the writer discards the partition values anyway.\n- **Fix:** Do not parse partition values for compaction. Build the reader and the compaction writer on the non-partition fields only, for example with a reader context whose schema and projection exclude partition keys and a compaction writer without the partition projection.\n\n## 5. [BLOCKING] CSV compaction fails on null numeric, date or timestamp values with default options\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:248`\n\n- **Failure:** A csv sink with auto-compaction=true and no `csv.null-literal` writes a row with a null INT, and that file is compacted with another one. The encoder writes the null as an empty field. The compaction reader sees empty text rather than null, so CsvToRowDataConverters calls Integer.parseInt(\"\") and CsvInputFormat throws \"Failed to deserialize CSV row\". The streaming job fails and hits the same file after every restart, although the sink works without compaction.\n- **Fix:** Make the CSV reader used for compaction accept what the encoder writes, by treating empty text as null for non-string types when no null literal is configured. Another option is to compact CSV files by concatenating bytes instead of parsing them.\n\n## 6. [MAJOR] endInput deletes source files that the last completed checkpoint still references\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java:174`\n\n- **Failure:** In a finite job, checkpoint N completes, its files are compacted, and a CompactOperator subtask reaches endInput. The added snapshotState(Long.MAX_VALUE) followed by clearExpiredFiles(Long.MAX_VALUE) deletes the source files at once, without a later completed checkpoint. If a sibling subtask or the PartitionCommitter then fails, the job restores from N, whose coordinator state still lists those files. The coordinator's getFileStatus call throws on the missing files, so the job cannot recover.\n- **Fix:** Make recovery tolerate sources that were already compacted and deleted. For example, keep file sizes in coordinator state so that packing stays stable without a stat call, and let CompactOperator's target-exists check skip the finished units.\n\n## 7. [MAJOR] An aborted checkpoint makes the partition-time committer fail permanently\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactCoordinator.java:147`\n\n- **Failure:** The table uses compaction with the `partition-time` commit trigger, and the job tolerates failed checkpoints. Checkpoint N is snapshotted by the coordinator but aborted before the PartitionCommitter snapshots it, for example when it expires during a long compaction. When N+1 completes, the coordinator emits EndCompaction for every stored id, including N, and PartitionTimeCommitTrigger.committablePartitions(N) throws \"Checkpoint(N) has not been snapshot\". Checkpoint N+1 contains the same coordinator entry and no watermark for N, so every restart fails the same way.\n- **Fix:** In commitUpToCheckpoint, emit the compaction units of all pending checkpoints but only one EndCompaction, carrying the id of the checkpoint that actually completed. Keep unit ids unique across the merged entries.\n\n## 8. [MAJOR] A failed single-file rename is treated as success and the only copy is deleted\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java:225`\n\n- **Failure:** A unit has one file and FileSystem.rename returns false instead of throwing. LocalFileSystem does this for access-denied and similar errors, and HadoopFileSystem passes through Hadoop's boolean result. doAtomicRename ignores the result, so processElement adds the source to currentExpiredFiles although no compacted file exists. After the next completed checkpoint the source is deleted and its rows are lost.\n- **Fix:** Check the return value of fileSystem.rename and throw an IOException when it is false.\n\n## 9. [MAJOR] CSV compaction ignores disable-quote-character and changes or rejects values\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:248`\n\n- **Failure:** A csv sink sets `csv.disable-quote-character=true` with auto-compaction, and a string value starts with a double quote, such as `\"hello\"`. The encoder writes it raw, but the compaction reader comes from CsvFileSystemFormatFactory.createReader, whose buildCsvSchema never applies that option and keeps the default quote character. The value is parsed as a quoted field, so its quotes are stripped in the compacted file, or parsing fails if the quotes are unbalanced. After a successful rewrite the original files are deleted, so the change is permanent.\n- **Fix:** In CsvFileSystemFormatFactory.buildCsvSchema, call csvBuilder.disableQuoteChar() when DISABLE_QUOTE_CHARACTER is true, and set the quote character only otherwise.",
+  "review_usage": {
+    "input_tokens": 64,
+    "output_tokens": 72693,
+    "cache_read_input_tokens": 2603751,
+    "cache_creation_input_tokens": 410195,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 50,
+        "outputTokens": 54001,
+        "cacheReadInputTokens": 1969771,
+        "cacheCreationInputTokens": 281343,
+        "webSearchRequests": 0,
+        "costUSD": 1.8624591000000001,
+        "thinkingTokens": 30323,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 281343
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 18692,
+        "cacheReadInputTokens": 633980,
+        "cacheCreationInputTokens": 128852,
+        "webSearchRequests": 0,
+        "costUSD": 1.531508,
+        "thinkingTokens": 7499,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 128852
+      }
+    },
+    "reported_cost_usd": 3.3939671000000002,
+    "estimated_cost_usd": null,
+    "duration_s": 293.74199999999996
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "AbstractStreamingWriter.endInput() calls commitUpToCheckpoint(Long.MAX_VALUE), but CompactFileWriter emits EndCheckpoint only in notifyCheckpointComplete, and CompactCoordinator has no end-of-input handling.",
+    "reasoning": "Finding 1 names the same root cause as the ground truth: EndCheckpoint is emitted only from notifyCheckpointComplete, while end of input commits through commitUpToCheckpoint(Long.MAX_VALUE). It also gives the same consequence, that trailing files are never compacted and remain hidden .uncompacted files. Its suggested fix, overriding commitUpToCheckpoint to emit EndCheckpoint, matches the real defect. It further notes that the coordinator needs end-of-input handling.\n\nThe review raises 9 distinct findings. The other eight each describe a concrete failure scenario about recovery, rescaling, format handling or rename errors. They were not verified against the code here, but none reads as pedantic or stylistic, so none is counted as likely noise.",
+    "total_findings": 9,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 690,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4458,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 690,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4458,
+          "webSearchRequests": 0,
+          "costUSD": 0.0250141,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 159,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4458,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0250141,
+      "estimated_cost_usd": null,
+      "duration_s": 5.049
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "61b469b83edf",
+  "scoring_hash": "6dced2ee8167",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FileSystemOptions: AUTO_COMPACTION, COMPACTION_FILE_SIZE",
+            "checked": "Defaults and fallback to rolling file size are applied in FileSystemTableSink; batch sink ignores them; the Hive path (deprecated createStreamingSink) does not use them."
+          },
+          {
+            "location": "FileSystemTableFactory.createDynamicTableSink / optionalOptions",
+            "checked": "Both options are registered; decoding format discovery matches the new constructor argument order; Parquet's createDecodingFormat is safe at sink time."
+          },
+          {
+            "location": "FileSystemTableSink constructor / copy / consume",
+            "checked": "copy() passes bulkReaderFormat and the other fields; the streaming overwrite check is preserved."
+          },
+          {
+            "location": "FileSystemTableSink.createBatchSink",
+            "checked": "Same builder settings as before; the removed setFileSystemFactory call was not checked against the Builder default beyond the diff (FileSystem::get was what was passed)."
+          },
+          {
+            "location": "FileSystemTableSink.createStreamingSink",
+            "checked": "Prefix, rolling policy and writer selection; the non-compaction path keeps the same file names and operators."
+          },
+          {
+            "location": "createCompactReaderFactory / createSourceContext / createReaderContext",
+            "checked": "Compared with FileSystemTableSource; checked the CSV, JSON, Avro, ORC and Parquet readers when opened without configure() and reused across files."
+          },
+          {
+            "location": "deprecated createStreamingSink",
+            "checked": "Signature and behaviour unchanged for HiveTableSink."
+          },
+          {
+            "location": "AbstractStreamingWriter.onPartFileOpened / listener registration",
+            "checked": "Listener is set before the helper restores buckets; compared endInput against the subclasses."
+          },
+          {
+            "location": "StreamingFileWriter.onPartFileOpened",
+            "checked": "No-op, so behaviour is unchanged."
+          },
+          {
+            "location": "StreamingSink.compactionWriter",
+            "checked": "Parallelism, broadcast, suppliers and argument order; traced the end-of-input path through all three operators."
+          },
+          {
+            "location": "CompactFileWriter",
+            "checked": "Checkpoint notification versus end of input, compared with StreamingFileWriter."
+          },
+          {
+            "location": "CompactOperator.snapshotState / endInput / constants",
+            "checked": "Dropping super.snapshotState has no effect for AbstractStreamOperator as far as known (its source was not re-read); checked state restore, which this commit makes reachable."
+          },
+          {
+            "location": "FileInputFormatCompactReader",
+            "checked": "Open, read and close against each FileInputFormat; factory is serializable through the format."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "End of input never compacts the remaining files, so they stay hidden",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactFileWriter.java",
+            "line": 52,
+            "trigger": "A streaming insert with auto-compaction=true from a bounded source. Records arrive after the last completed checkpoint, or the job finishes before any checkpoint or has checkpointing disabled.",
+            "wrong_behavior": "The writer commits the files as .uncompacted-* but sends no EndCheckpoint. The coordinator never emits compaction units for them, the job finishes successfully, and the rows are invisible to readers (silent data loss).",
+            "evidence": "AbstractStreamingWriter.java:148-153: endInput calls commitUpToCheckpoint(Long.MAX_VALUE), not notifyCheckpointComplete. CompactFileWriter emits EndCheckpoint only in its notifyCheckpointComplete override (lines 51-58). CompactCoordinator does not implement BoundedOneInput. CompactOperator.endInput (170-175) only sends commit info. The sibling StreamingFileWriter overrides commitUpToCheckpoint, which does cover end of input. The IT source waits for checkpoints after emitting, which hides this.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Restoring with higher sink parallelism crashes CompactOperator",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 116,
+            "trigger": "An auto-compaction job restored from a checkpoint or savepoint with higher sink parallelism. Scaling down is the related case.",
+            "wrong_behavior": "A new subtask gets an empty list state while isRestored() is true, so iterator().next() throws NoSuchElementException and the job cannot restore. On scale-down only the first list entry is read, so the other subtasks' expired .uncompacted files are never deleted.",
+            "evidence": "CompactOperator.java:111 uses getListState, which redistributes entries between subtasks. Lines 115-117 call .iterator().next() with no emptiness check. Each subtask adds exactly one entry (line 160). StreamingSink.compactionWriter gives the operator the input parallelism, and this commit is what first puts it in a production topology.",
+            "confidence": 0.85
+          },
+          {
+            "title": "CSV compaction re-parses unquoted output with quoting enabled",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 256,
+            "trigger": "format=csv with csv.disable-quote-character=true, auto-compaction on, at least two files in a unit, and a string value that begins with a double quote.",
+            "wrong_behavior": "The compaction rewrite parses the value as a quoted field, so it fails or changes the data, and the original files are then deleted.",
+            "evidence": "CsvFileSystemFormatFactory.createEncoder honours DISABLE_QUOTE_CHARACTER (lines 180-184). buildCsvSchema, used by createReader (lines 135-163), ignores it, so the default quote character stays active. The new code reads files back through createReader. Not run to confirm Jackson's behaviour on such input.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Removing super.snapshotState in CompactOperator loses operator state",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 153,
+            "reason": "The operator's only state is expiredFilesState, which the new private method still writes. AbstractStreamOperator.snapshotState(context) is an empty hook in this version (from knowledge of the class, not re-read)."
+          },
+          {
+            "title": "JSON/Avro/CSV readers break because configure() is never called",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/FileInputFormatCompactReader.java",
+            "line": 68,
+            "reason": "The format factories set paths, delimiter defaults and fields in constructors, and open() initialises the per-split state (JsonInputFormat.open, CsvInputFormat.open, RowDataAvroInputFormat.open, OrcRowDataInputFormat.open)."
+          },
+          {
+            "title": "Compaction reads with the full schema, including partition columns missing from the files",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 243,
+            "reason": "The readers fill partition values from the file path (createPartitionedFormat for Parquet, fillPartitionValueForRecord or the partition spec for the others), and the projection writer strips them again."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 14135,
+        "cache_read_input_tokens": 197232,
+        "cache_creation_input_tokens": 71740,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 14135,
+            "cacheReadInputTokens": 197232,
+            "cacheCreationInputTokens": 71740,
+            "webSearchRequests": 0,
+            "costUSD": 0.44804920000000004,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8947,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 71740,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.44804920000000004,
+        "estimated_cost_usd": null,
+        "duration_s": 91.872
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FileSystemOptions.AUTO_COMPACTION / COMPACTION_FILE_SIZE",
+            "checked": "Static option definitions; no runtime state."
+          },
+          {
+            "location": "FileSystemTableFactory.createDynamicTableSink / optionalOptions",
+            "checked": "Optional bulk reader format is discovered and passed to the sink; no lifecycle concern."
+          },
+          {
+            "location": "FileSystemTableSink constructor, copy()",
+            "checked": "bulkReaderFormat is stored and copied."
+          },
+          {
+            "location": "FileSystemTableSink.consume / createBatchSink",
+            "checked": "Bounded path builds the same output format as before; fsFactory is no longer set explicitly, and I did not check the builder's default (statement-level)."
+          },
+          {
+            "location": "FileSystemTableSink.createStreamingSink",
+            "checked": "Rolling on checkpoint is forced under compaction, so files reported to the coordinator are closed at the barrier; the non-compaction graph is unchanged."
+          },
+          {
+            "location": "createCompactReaderFactory / createSourceContext / createReaderContext",
+            "checked": "The reader format instance is serialized into the operator and reused per file on the task thread; openTimeout has a constructor default, and Delimited/CSV open work without configure()."
+          },
+          {
+            "location": "deprecated static createStreamingSink",
+            "checked": "Same writer and sink path as before."
+          },
+          {
+            "location": "AbstractStreamingWriter listener registration / onPartFileOpened",
+            "checked": "The listener is set before buckets are restored and runs on the task thread before the file is opened. endInput does not call notifyCheckpointComplete (see concern)."
+          },
+          {
+            "location": "StreamingFileWriter.onPartFileOpened",
+            "checked": "No-op, so no behaviour change."
+          },
+          {
+            "location": "StreamingSink.compactionWriter",
+            "checked": "Graph, coordinator parallelism 1, broadcast ordering of units and EndCompaction, watermark forwarding, and serialization of the suppliers. This wires in CompactCoordinator and CompactOperator, so their recovery paths were traced."
+          },
+          {
+            "location": "CompactFileWriter",
+            "checked": "InputFile precedes the barrier and EndCheckpoint follows the commit; there is no final EndCheckpoint at end of input (concern)."
+          },
+          {
+            "location": "CompactCoordinator (newly wired)",
+            "checked": "State put/clear across checkpoints, TaskTracker, and re-coordination after restore (concern on renamed or deleted sources)."
+          },
+          {
+            "location": "CompactOperator.snapshotState / endInput",
+            "checked": "Dropping super.snapshotState is harmless because the hook is empty. endInput deletes sources immediately (concern)."
+          },
+          {
+            "location": "CompactOperator.initializeState (newly wired)",
+            "checked": "Operator ListState restore after rescaling (concern)."
+          },
+          {
+            "location": "CompactOperator.doCompact (newly wired)",
+            "checked": "Idempotence after failover for single-file and multi-file units."
+          },
+          {
+            "location": "FileInputFormatCompactReader and Factory",
+            "checked": "Open and close per file on one thread; try-with-resources closes on success and on read failure."
+          },
+          {
+            "location": "PartitionCommitter / PartitionTimeCommitTrigger consuming CompactOperator output",
+            "checked": "MAX_VALUE goes to trigger.endInput; watermark entries for checkpoint ids from the coordinator are present in the normal and restore orderings traced."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Files not yet compacted at end of input are never compacted and stay hidden",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactFileWriter.java",
+            "line": 52,
+            "trigger": "A finite streaming insert with auto-compaction=true where records are written after the last completed checkpoint, or where checkpointing is disabled. For example, a bounded source that finishes right after emitting.",
+            "wrong_behavior": "The writer commits the files under `.uncompacted-*` names, but no compaction is ever triggered for them. They remain invisible to readers, so data is silently lost while the job reports success. Their partitions are not committed either.",
+            "evidence": "AbstractStreamingWriter.endInput (lines ~147-153) calls commitUpToCheckpoint(Long.MAX_VALUE), not notifyCheckpointComplete. CompactFileWriter emits EndCheckpoint only from notifyCheckpointComplete (lines 51-58) and does not override commitUpToCheckpoint or endInput. CompactCoordinator does not implement BoundedOneInput and coordinates only on EndCheckpoint. CompactOperator.endInput only reports partitions already compacted. The IT source waits for checkpoints after each round, which hides this.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Failover after a single-file compaction fails permanently because the coordinator stats the renamed source",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactCoordinator.java",
+            "line": 142,
+            "trigger": "A FILE_SYSTEM-kind filesystem (HDFS or local). A compaction unit has one file, CompactOperator renames it to `compacted-*`, and the job fails before a later checkpoint drops that file from the coordinator state.",
+            "wrong_behavior": "The restored coordinator still lists the old `.uncompacted-` path. On the next EndCheckpoint, sizeFunc calls getFileStatus on it, gets FileNotFoundException and throws UncheckedIOException. The job restores the same state and fails again, in a permanent restart loop. The target-exists check in CompactOperator is never reached.",
+            "evidence": "CompactOperator.doAtomicRename calls fileSystem.rename(src,dst) immediately, before any checkpoint. CompactCoordinator.coordinate (lines 134-150) calls getFileStatus(path).getLen() for every restored file through BinPacking.pack, which applies weightFunc to each item (BinPacking.java:40-41). This existing operator code is first wired into production by StreamingSink.compactionWriter.",
+            "confidence": 0.92
+          },
+          {
+            "title": "CompactOperator crashes on restore after scaling up",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 123,
+            "trigger": "Restore a checkpoint or savepoint of an auto-compaction job with higher sink parallelism, e.g. 2 to 4.",
+            "wrong_behavior": "Operator list state holds one map per old subtask, so some new subtasks get an empty list. `get().iterator().next()` throws NoSuchElementException and the job cannot restore. When scaling down, only the first map is read, so the other expired temp files are never deleted.",
+            "evidence": "initializeState uses getListState (round-robin redistribution, not union). snapshotState adds exactly one element. The restore branch runs `this.expiredFiles.putAll(this.expiredFilesState.get().iterator().next())` with no emptiness check or merge. The compact operator's parallelism follows the input parallelism (StreamingSink.compactionWriter).",
+            "confidence": 0.92
+          },
+          {
+            "title": "endInput deletes source files that an earlier checkpoint still references",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 174,
+            "trigger": "A bounded job: checkpoint N completes, compaction of N's files runs, CompactOperator reaches endInput, then some task (e.g. the PartitionCommitter or a sibling subtask) fails and the job restores from N.",
+            "wrong_behavior": "endInput has already deleted the source files, but the coordinator state in N still lists them. After restore, coordinate() calls getFileStatus on a missing file and throws, so the job cannot recover.",
+            "evidence": "The added snapshotState(Long.MAX_VALUE) followed by clearExpiredFiles(Long.MAX_VALUE) deletes immediately without any completed checkpoint. CompactCoordinator.snapshotState stores checkpoint N's files before EndCheckpoint N arrives, and coordinate() stats each restored path. Open step: this needs the failure to happen in the short window after endInput.",
+            "confidence": 0.65
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "CompactOperator.snapshotState no longer calls super.snapshotState",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 154,
+            "reason": "AbstractStreamOperator.snapshotState(StateSnapshotContext) has an empty body (AbstractStreamOperator.java:334-335), and CompactOperator extends it directly."
+          },
+          {
+            "title": "PartitionCommitter throws for the Long.MAX_VALUE commit info from CompactOperator.endInput",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/PartitionCommitter.java",
+            "line": 147,
+            "reason": "commitPartitions routes Long.MAX_VALUE to trigger.endInput(), so no watermark lookup happens."
+          },
+          {
+            "title": "FileInputFormat used without configure() may open with a zero timeout",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/FileInputFormatCompactReader.java",
+            "line": 69,
+            "reason": "openTimeout is initialised to DEFAULT_OPENING_TIMEOUT in the field declaration (FileInputFormat.java:222), and DelimitedInputFormat has a default newline delimiter."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 17316,
+        "cache_read_input_tokens": 695924,
+        "cache_creation_input_tokens": 99979,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 17316,
+            "cacheReadInputTokens": 695924,
+            "cacheCreationInputTokens": 99979,
+            "webSearchRequests": 0,
+            "costUSD": 0.6427044000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8667,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 99979,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6427044000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 113.025
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FileSystemOptions: AUTO_COMPACTION, COMPACTION_FILE_SIZE",
+            "checked": "Types and defaults; the fallback to rolling file size is applied in the sink."
+          },
+          {
+            "location": "FileSystemTableFactory.createDynamicTableSink / optionalOptions",
+            "checked": "Argument order matches the constructor. The optional decoding-format lookup swallows ValidationException; both new options are registered."
+          },
+          {
+            "location": "FileSystemTableSink constructor / copy",
+            "checked": "The reader format is stored and copied; the format-presence check is unchanged."
+          },
+          {
+            "location": "FileSystemTableSink.consume / partitionComputer",
+            "checked": "Bounded and streaming branches and the overwrite check are equivalent to before."
+          },
+          {
+            "location": "FileSystemTableSink.createBatchSink",
+            "checked": "Dropping setFileSystemFactory is harmless: the builder defaults to FileSystem::get (FileSystemOutputFormat:155). Other settings are unchanged."
+          },
+          {
+            "location": "FileSystemTableSink.createStreamingSink(private)",
+            "checked": "Roll-on-checkpoint flag, uncompacted prefix, builders, size fallback and the commit-sink arguments."
+          },
+          {
+            "location": "createCompactReaderFactory",
+            "checked": "Reader priority matches writer priority. The full row is produced and then projected by the writer. Partition type conversion per format."
+          },
+          {
+            "location": "createSourceContext",
+            "checked": "Parquet does not call the throwing converter method and takes partition keys from the catalog table."
+          },
+          {
+            "location": "createReaderContext",
+            "checked": "All fields projected, no limit or filters; CSV, JSON, Avro and ORC createReader consume these values correctly."
+          },
+          {
+            "location": "AbstractStreamingWriter.onPartFileOpened / initializeState",
+            "checked": "The listener is set before bucket restore and fires from Bucket.rollPartFile with the final path. endInput does not reach the compaction path."
+          },
+          {
+            "location": "StreamingFileWriter.onPartFileOpened",
+            "checked": "No-op, preserves earlier behavior."
+          },
+          {
+            "location": "StreamingSink.compactionWriter",
+            "checked": "Parallelism, coordinator parallelism 1, broadcast, serializable suppliers."
+          },
+          {
+            "location": "CompactFileWriter (constructor, partitionInactive, onPartFileOpened, notifyCheckpointComplete)",
+            "checked": "Files are committed before EndCheckpoint is emitted and checkpoint assignment is consistent. No end-of-input handling."
+          },
+          {
+            "location": "CompactOperator constants / snapshotState",
+            "checked": "Skipping super.snapshotState is harmless for AbstractStreamOperator. State is rewritten on each snapshot."
+          },
+          {
+            "location": "CompactOperator.endInput and newly wired initializeState / doCompact",
+            "checked": "endInput deletes only already-compacted sources. Restore and rename handling have problems, listed in concerns."
+          },
+          {
+            "location": "FileInputFormatCompactReader (read, close, factory, create)",
+            "checked": "reachedEnd and null-record handling; reused record objects are written immediately; open without configure works for the CSV path, and ORC, Avro and JSON opens were reasoned through."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "End of input never compacts the last files, so their data stays hidden",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactFileWriter.java",
+            "line": 52,
+            "trigger": "A streaming-mode job with auto-compaction=true and a bounded source that finishes. Any file not covered by an earlier completed checkpoint and its EndCheckpoint is affected; with checkpointing off or a short job, that is all files.",
+            "wrong_behavior": "The writer commits the files as '.uncompacted-part-*' but sends no EndCheckpoint. The coordinator never emits units for them, so they are never renamed or merged. They are hidden files, so queries silently miss the rows, while the job succeeds and the partition is committed (e.g. _SUCCESS).",
+            "evidence": "AbstractStreamingWriter.java:148-153 endInput calls commitUpToCheckpoint(Long.MAX_VALUE), not notifyCheckpointComplete. CompactFileWriter emits EndCheckpoint only in notifyCheckpointComplete (lines 52-58) and overrides neither commitUpToCheckpoint nor endInput. CompactCoordinator does not implement BoundedOneInput and coordinates only on EndCheckpoint (CompactCoordinator.java:127-137). CompactOperator.endInput (170-175) only emits PartitionCommitInfo. The ITCase source waits for checkpoints after emitting, which hides this.",
+            "confidence": 0.95
+          },
+          {
+            "title": "CompactOperator restore fails on scale-up and drops state on scale-down",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 116,
+            "trigger": "Restore an auto-compaction job with a different sink parallelism, e.g. 2 -> 4 or 4 -> 2.",
+            "wrong_behavior": "Scale-up: subtasks that receive no list element throw NoSuchElementException from iterator().next(), so the job cannot restore. Scale-down: only the first of several maps is loaded, so the other expired uncompacted files are never deleted.",
+            "evidence": "expiredFilesState is obtained with getListState (line 111), which splits elements among subtasks. Each subtask adds exactly one map (line 160). initializeState takes only iterator().next() when isRestored (lines 115-117). This class existed before, but this commit puts it into the production pipeline.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Compaction crashes for partition column types the FileInputFormat readers cannot parse",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 248,
+            "trigger": "A csv, json or avro sink partitioned by a DECIMAL column (or another type outside the converter's list) with auto-compaction=true, and a compaction unit with two or more files.",
+            "wrong_behavior": "The reader tries to fill the partition value, which the writer then discards, and throws 'Can not convert ... for partition value'. The job fails and keeps failing on restart, although the same sink works without compaction.",
+            "evidence": "createReaderContext projects all fields, including partition keys (lines 299-302). The CSV, JSON and Avro open() methods call PartitionPathUtils.fillPartitionValueForRecord, which calls convertStringToInternalValue. That method has no DECIMAL case and throws by default (PartitionPathUtils.java:266-293).",
+            "confidence": 0.7
+          },
+          {
+            "title": "A failed single-file rename is ignored and the source is later deleted",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 225,
+            "trigger": "A compaction unit with one file, where FileSystem.rename returns false (e.g. an HDFS rename refused without an exception).",
+            "wrong_behavior": "doCompact treats it as success and adds the source to currentExpiredFiles. After the next checkpoint the source is deleted, although no compacted file exists, so the data is lost.",
+            "evidence": "Line 225 discards the boolean result of fileSystem.rename. Line 136 adds all unit paths to currentExpiredFiles, and clearExpiredFiles (lines 177-184) deletes them. The code is unchanged by this commit but newly reachable in production. Which real rename failures return false rather than throw is not verified.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Batch sink lost its FileSystemFactory",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 149,
+            "reason": "FileSystemOutputFormat.Builder defaults fileSystemFactory to FileSystem::get (FileSystemOutputFormat.java:155), the same value that was set before."
+          },
+          {
+            "title": "Readers reuse one record object, so compaction could write duplicated rows",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/FileInputFormatCompactReader.java",
+            "line": 42,
+            "reason": "CompactOperator.doMultiFilesCompact writes each record to the writer before reading the next (lines 249-251), and the writers encode or vectorize at once."
+          },
+          {
+            "title": "Compaction reader rows include partition columns that would be written into the files",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 242,
+            "reason": "The compaction writer comes from the same bucketsBuilder, whose ProjectionEncoder or ProjectionBulkFactory removes partition columns (lines 608-636)."
+          },
+          {
+            "title": "Buckets restored before the file listener is set",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/AbstractStreamingWriter.java",
+            "line": 108,
+            "reason": "setFileLifeCycleListener runs before the StreamingFileSinkHelper is built, and the helper performs the state restore."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 24,
+        "output_tokens": 22550,
+        "cache_read_input_tokens": 1076615,
+        "cache_creation_input_tokens": 109624,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 24,
+            "outputTokens": 22550,
+            "cacheReadInputTokens": 1076615,
+            "cacheCreationInputTokens": 109624,
+            "webSearchRequests": 0,
+            "costUSD": 0.7717055,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 12709,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 109624,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7717055,
+        "estimated_cost_usd": null,
+        "duration_s": 147.72
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. AbstractStreamingWriter.endInput calls only commitUpToCheckpoint(Long.MAX_VALUE), while CompactFileWriter emits EndCheckpoint only from notifyCheckpointComplete. CompactCoordinator has no end-of-input handling."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The state is split-redistributed list state with one element per subtask, and it is read with an unguarded iterator().next(). This commit first deploys the operator, at the input parallelism."
+          },
+          {
+            "ids": [
+              "runtime-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. BinPacking applies the weight function to every file, so the restored coordinator stats a source that was already renamed. The rename happens before any checkpoint removes the file from coordinator state."
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The added snapshotState(MAX) and clearExpiredFiles(MAX) delete sources immediately, while the last completed checkpoint's coordinator state still lists them. A sibling subtask or the committer can still fail afterwards."
+          },
+          {
+            "ids": [
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed, and broader than reported. RowDataPartitionComputer writes the internal toString, so DATE becomes epoch days, which LocalDate.parse rejects. DECIMAL and TIME have no case in the converter."
+          },
+          {
+            "ids": [
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. LocalFileSystem.rename explicitly returns false on several failures and HadoopFileSystem passes through Hadoop's boolean. The result is ignored and the source is then scheduled for deletion."
+          },
+          {
+            "ids": [
+              "contracts-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. createEncoder honours disable-quote-character, but buildCsvSchema, used by createReader, never does. The new compaction path rewrites data through that reader and deletes the originals."
+          },
+          {
+            "ids": [
+              "new-csv-null"
+            ],
+            "decision": "report",
+            "reason": "Found while reading. Without null-literal, CSV writes null as an empty field, and CsvToRowDataConverters parses the empty text as a number and throws. Compaction now reads the sink's own output this way."
+          },
+          {
+            "ids": [
+              "new-aborted-checkpoint"
+            ],
+            "decision": "report",
+            "reason": "Found while reading. The coordinator emits EndCompaction for every checkpoint id it snapshotted, including aborted ones. PartitionTimeCommitTrigger throws for ids it never snapshotted."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "AbstractStreamOperator.snapshotState(StateSnapshotContext) has an empty body, so omitting super has no effect."
+          },
+          {
+            "ids": [
+              "contracts-D2",
+              "runtime-D3"
+            ],
+            "decision": "drop",
+            "reason": "The CSV, JSON and Avro formats set their paths in constructors and initialise per-split state in open(). configure() is not needed for this path."
+          },
+          {
+            "ids": [
+              "contracts-D3",
+              "statements-D3"
+            ],
+            "decision": "drop",
+            "reason": "The projection encoder and bulk factory remove partition columns on write. The separate partition parsing failure is reported under statements-C3."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "PartitionCommitter routes Long.MAX_VALUE to trigger.endInput(), which does no watermark lookup."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The specialist cites FileSystemOutputFormat.Builder defaulting to FileSystem::get, the same value set before. I found nothing contradicting this, but did not re-read that class."
+          },
+          {
+            "ids": [
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "doMultiFilesCompact writes each record before reading the next one, so object reuse is safe."
+          },
+          {
+            "ids": [
+              "statements-D4"
+            ],
+            "decision": "drop",
+            "reason": "setFileLifeCycleListener is called before the StreamingFileSinkHelper is constructed and state is restored."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Files written after the last completed checkpoint are never compacted at end of input and stay hidden",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactFileWriter.java",
+            "line": 52,
+            "failure": "A streaming insert with auto-compaction=true reads a bounded source that ends with records not covered by a completed checkpoint, or checkpointing is disabled. AbstractStreamingWriter.endInput() calls commitUpToCheckpoint(Long.MAX_VALUE), but CompactFileWriter emits EndCheckpoint only in notifyCheckpointComplete, and CompactCoordinator has no end-of-input handling. The files are committed as `.uncompacted-*` and no compaction unit is ever created for them. The job succeeds, but the rows stay in hidden files that readers skip.",
+            "fix": "Override commitUpToCheckpoint in CompactFileWriter, as StreamingFileWriter does, to call super and then emit EndCheckpoint, so endInput also emits EndCheckpoint(Long.MAX_VALUE). In the coordinator, move currentInputFiles into inputFiles under Long.MAX_VALUE before coordinating that id, because no snapshot happens at end of input. Avoid emitting the MAX EndCompaction twice from CompactOperator."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Recovery fails permanently after a single-file unit was renamed",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactCoordinator.java",
+            "line": 158,
+            "failure": "On HDFS or a local file system, a unit with one file is compacted by renaming `.uncompacted-x` to `compacted-x` immediately. If the job fails before the next checkpoint completes, the restored coordinator state still lists `.uncompacted-x`. On the next EndCheckpoint, coordinate() calls getFileStatus on that missing path for bin packing and throws UncheckedIOException. Every restart restores the same state and fails again, and CompactOperator's target-exists check is never reached.",
+            "fix": "Keep the source until a later checkpoint completes, by copying bytes to the target for all file systems instead of renaming. The existing expired-files cleanup then deletes the source. Alternatively, store file sizes in the coordinator state so that it does not need to stat restored files."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "CompactOperator cannot be restored with higher parallelism and loses cleanup state with lower parallelism",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 116,
+            "failure": "An auto-compaction job is restored from a checkpoint or savepoint with a different sink parallelism. Each subtask stores one map in split-redistributed list state, so after scaling up some subtasks get an empty list. `expiredFilesState.get().iterator().next()` then throws NoSuchElementException and the job cannot start. After scaling down, only the first of several maps is read, so the other expired `.uncompacted-*` files are never deleted.",
+            "fix": "Iterate over all elements of expiredFilesState.get() and merge their path lists per checkpoint id into expiredFiles. An empty state is then handled as well."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Compaction crashes for DATE, DECIMAL or TIME partition columns with CSV, JSON and Avro",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 248,
+            "failure": "A csv, json or avro table partitioned by a DATE column uses auto-compaction, and a unit contains at least two files. RowDataPartitionComputer writes the partition value as the internal epoch-day integer (e.g. `dt=18500`), but the compaction reader projects partition columns and its open() calls PartitionPathUtils.convertStringToInternalValue, which runs LocalDate.parse on that number and throws. DECIMAL and TIME partitions hit the converter's default branch, which also throws. The job fails again on every restart, although the same sink works without compaction and the writer discards the partition values anyway.",
+            "fix": "Do not parse partition values for compaction. Build the reader and the compaction writer on the non-partition fields only, for example with a reader context whose schema and projection exclude partition keys and a compaction writer without the partition projection."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "CSV compaction fails on null numeric, date or timestamp values with default options",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 248,
+            "failure": "A csv sink with auto-compaction=true and no `csv.null-literal` writes a row with a null INT, and that file is compacted with another one. The encoder writes the null as an empty field. The compaction reader sees empty text rather than null, so CsvToRowDataConverters calls Integer.parseInt(\"\") and CsvInputFormat throws \"Failed to deserialize CSV row\". The streaming job fails and hits the same file after every restart, although the sink works without compaction.",
+            "fix": "Make the CSV reader used for compaction accept what the encoder writes, by treating empty text as null for non-string types when no null literal is configured. Another option is to compact CSV files by concatenating bytes instead of parsing them."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "endInput deletes source files that the last completed checkpoint still references",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 174,
+            "failure": "In a finite job, checkpoint N completes, its files are compacted, and a CompactOperator subtask reaches endInput. The added snapshotState(Long.MAX_VALUE) followed by clearExpiredFiles(Long.MAX_VALUE) deletes the source files at once, without a later completed checkpoint. If a sibling subtask or the PartitionCommitter then fails, the job restores from N, whose coordinator state still lists those files. The coordinator's getFileStatus call throws on the missing files, so the job cannot recover.",
+            "fix": "Make recovery tolerate sources that were already compacted and deleted. For example, keep file sizes in coordinator state so that packing stays stable without a stat call, and let CompactOperator's target-exists check skip the finished units."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "An aborted checkpoint makes the partition-time committer fail permanently",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactCoordinator.java",
+            "line": 147,
+            "failure": "The table uses compaction with the `partition-time` commit trigger, and the job tolerates failed checkpoints. Checkpoint N is snapshotted by the coordinator but aborted before the PartitionCommitter snapshots it, for example when it expires during a long compaction. When N+1 completes, the coordinator emits EndCompaction for every stored id, including N, and PartitionTimeCommitTrigger.committablePartitions(N) throws \"Checkpoint(N) has not been snapshot\". Checkpoint N+1 contains the same coordinator entry and no watermark for N, so every restart fails the same way.",
+            "fix": "In commitUpToCheckpoint, emit the compaction units of all pending checkpoints but only one EndCompaction, carrying the id of the checkpoint that actually completed. Keep unit ids unique across the merged entries."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "A failed single-file rename is treated as success and the only copy is deleted",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/stream/compact/CompactOperator.java",
+            "line": 225,
+            "failure": "A unit has one file and FileSystem.rename returns false instead of throwing. LocalFileSystem does this for access-denied and similar errors, and HadoopFileSystem passes through Hadoop's boolean result. doAtomicRename ignores the result, so processElement adds the source to currentExpiredFiles although no compacted file exists. After the next completed checkpoint the source is deleted and its rows are lost.",
+            "fix": "Check the return value of fileSystem.rename and throw an IOException when it is false."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "CSV compaction ignores disable-quote-character and changes or rejects values",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 248,
+            "failure": "A csv sink sets `csv.disable-quote-character=true` with auto-compaction, and a string value starts with a double quote, such as `\"hello\"`. The encoder writes it raw, but the compaction reader comes from CsvFileSystemFormatFactory.createReader, whose buildCsvSchema never applies that option and keeps the default quote character. The value is parsed as a quoted field, so its quotes are stripped in the compacted file, or parsing fails if the quotes are unbalanced. After a successful rewrite the original files are deleted, so the change is permanent.",
+            "fix": "In CsvFileSystemFormatFactory.buildCsvSchema, call csvBuilder.disableQuoteChar() when DISABLE_QUOTE_CHARACTER is true, and set the quote character only otherwise."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 18692,
+        "cache_read_input_tokens": 633980,
+        "cache_creation_input_tokens": 128852,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 18692,
+            "cacheReadInputTokens": 633980,
+            "cacheCreationInputTokens": 128852,
+            "webSearchRequests": 0,
+            "costUSD": 1.531508,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7499,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 128852,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.531508,
+        "estimated_cost_usd": null,
+        "duration_s": 146.022
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:13:08.622991+00:00"
+}

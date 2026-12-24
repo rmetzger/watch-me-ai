@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18142",
+  "subsystem": "hive",
+  "split": "dev",
+  "introducing_sha": "92f28c70da57e5593aeb9bbfb4ad66f16f261876",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `92f28c70`: [FLINK-17434][hive] Hive partitioned source support streaming read\n\nI checked these by reading the code. I did not run any builds or tests.\n\n### BLOCKING\n\n**1. Both operator states share one name, so checkpointing breaks**\n`HiveContinuousMonitoringFunction.initializeState` / `snapshotState`\n\n- **Mechanism:** `currReadTimeState` and `distinctPartsState` are both registered as `\"partition-monitoring-state\"`. `DefaultOperatorStateBackend.getListState` returns the cached state for a name it has already seen, without checking the serializer, so both fields are the same object with a `LongSerializer`.\n- **Failure:** In `snapshotState`, the second `clear()` wipes the read time, then an `ArrayList` is added to the `Long` list. Serializing or copying it should throw `ClassCastException`, so a streaming Hive job with checkpointing enabled cannot checkpoint. `testStreamPartitionRead` does not enable checkpointing, so it would not catch this.\n- **Fix:** Give the two descriptors distinct names, and add a test that checkpoints and restores the function.\n\n**2. Partition pruning is ignored in streaming mode, giving wrong results**\n`HiveTableSource.createStreamSource`\n\n- **Mechanism:** `PushPartitionIntoLegacyTableSourceScanRule` calls `applyPartitionPruning` and keeps only the non-partition predicates in the filter. `remainingPartitions` is used only by `initAllPartitions()`, and the monitoring function never sees it.\n- **Failure:** `SELECT * FROM t WHERE ts = 'x'` on a streaming table returns rows from every discovered partition.\n- **Fix:** Pass the pruning information to the monitor. A fixed list of specs would also exclude future matching partitions, so it is safer not to push partition predicates down for streaming sources, or to reject that case explicitly.\n\n### MAJOR\n\n**3. Staging or other non-partition entries under the table directory can fail the job**\n`DirectoryMonitorDiscovery.listStatusRecursively` / `fetchPartitions`\n\n- **Mechanism:** Every entry at depth `partitionKeys.size()` is treated as a partition, including files, hidden directories and `_temporary`, `.staging_*` or `.hive-staging_*` directories.\n- **Failure:** For a single-key table, `.hive-staging_…` produces an empty `partValues`. With `partition-time`, `DefaultPartTimeExtractor` then calls `partitionValues.get(0)` and throws `IndexOutOfBoundsException`. With `create-time`, `getPartition` is called with no values, and only `NoSuchObjectException` is caught. Writers commonly create such directories while an insert is in progress.\n- **Fix:** Skip files and names starting with `.` or `_`. Require the path components below the table root to match the partition keys, before extracting a timestamp.\n\n**4. Sorting by timestamp overflows `int`**\n`HiveContinuousMonitoringFunction.monitorAndForwardSplits`, `(int) (o1.f1 - o2.f1)`\n\n- **Failure:** Millisecond differences above about 24.8 days wrap around. For example, partitions 30 days apart compare in the wrong order, so splits are emitted out of the ascending order the class promises. With many partitions, the inconsistent comparator can also make `sort` throw `Comparison method violates its general contract`.\n- **Fix:** Use `Comparator.comparingLong(t -> t.f1)`.\n\n### MINOR\n\n**5. The `create-time` start offset is shifted by the time zone**\n`HiveContinuousMonitoringFunction.initializeState`, `toMills(consumeOffset)`\n\n`toMills` reads the offset string as UTC, but it is compared with real epoch file modification times. A user in UTC+8 who gives a local time gets a cutoff 8 hours late and misses data. Either convert using the session or system time zone for `create-time`, or document that the offset is UTC.\n\n**6. Partition values are parsed from the whole path, not just below the table**\n`DirectoryMonitorDiscovery.fetchPartitions`\n\n`extractPartitionSpecFromPath` walks up through all parent directories. A warehouse under something like `/data/env=prod/…` adds an extra value, which breaks both the metastore lookup and the time extraction. Parse only the path relative to the table location.\n\n**7. Listing errors are silently swallowed**\n`DirectoryMonitorDiscovery.getFileStatusRecurse`\n\nAny `IOException` returns an empty array without logging. A permanent error such as denied permission leaves the job running and producing nothing. At least log it, and ideally let non-transient errors fail the job.",
+  "review_usage": {
+    "input_tokens": 18,
+    "output_tokens": 10616,
+    "cache_read_input_tokens": 627814,
+    "cache_creation_input_tokens": 77771,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 18,
+        "outputTokens": 10616,
+        "cacheReadInputTokens": 627814,
+        "cacheCreationInputTokens": 77771,
+        "webSearchRequests": 0,
+        "costUSD": 0.4800614000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 4759,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 77771,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4800614000000001,
+    "estimated_cost_usd": null,
+    "duration_s": 70.884
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`currReadTimeState` and `distinctPartsState` are both registered as `\"partition-monitoring-state\"`. `DefaultOperatorStateBackend.getListState` returns the cached state for a name it has already seen, without checking the serializer, so both fields are the same object with a `LongSerializer`.",
+    "reasoning": "Finding #1 identifies the exact root cause: two operator states registered under the same name, so they share one handle with the first serializer. It also describes the consequences (the second clear() wipes the read time, and adding a list to a Long state throws ClassCastException, so checkpointing fails) and proposes distinct names.\n\nOf the seven findings, the others are mostly concrete, plausible defects: ignored partition pruning, staging directories treated as partitions, int overflow in the comparator, time zone offset, parsing partition values from the whole path, and swallowed IOExceptions. None is clearly stylistic. The time zone point (#5) is the most debatable, depending on the intended offset semantics, so it is counted as the one likely noise item.",
+    "total_findings": 7,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 514,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2807,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 514,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2807,
+          "webSearchRequests": 0,
+          "costUSD": 0.0166501,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2807,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0166501,
+      "estimated_cost_usd": null,
+      "duration_s": 3.728
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "7599cd298b72",
+  "scoring_hash": "f47330d1d821",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T13:45:35.681636+00:00"
+}

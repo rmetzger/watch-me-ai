@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18665",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "b0e334afc7eb5531996b21d28e212febc7d38bf8",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 2,
+  "review_text": "## Review of `b0e334af`: [FLINK-16859] Introduce file system table factory\n\nI found problems that can lose or corrupt data, or make tables unreadable. I found them by reading the code; I didn't run any tests or a build.\n\n### BLOCKING\n\n**1. The bulk-writer output stream is never closed**\n`FileSystemTableSink.createBulkWriterOutputFormat`, `open()` / `close()`\n- **Failure:** `open()` passes the new `FSDataOutputStream` straight into `factory.create(...)` and keeps no reference to it. `close()` only calls `flush()` and `finish()`, and `BulkWriter.finish()` explicitly must not close the stream. Every file leaks a handle. On HDFS or object stores, the file can be incomplete or missing when `finalizeGlobal` renames it.\n- **Why tests pass:** the test writer writes directly to a local file stream.\n- **Fix:** keep the stream in a field, and close it after `writer.finish()`.\n\n**2. NULLs are not preserved when writing partitioned tables**\n`RowDataPartitionComputer.generatePartValues` and `projectColumnsToWrite`\n- **Failure:** both call `TypeGetterSetters.get` without first checking `isNullAt`.\n  - With `BinaryRow` input, a NULL `INT` reads as `0`. A NULL partition key is written to `p=0` instead of the default partition, and NULL data columns are stored as `0`.\n  - With `GenericRow` input, the typed getters unbox `null` and throw a `NullPointerException`.\n- **Fix:** check `in.isNullAt(index)` first. Use the default partition name for keys, and `reuseRow.setNullAt(i)` (or a null field) for data columns.\n\n**3. Tables with a default partition cannot be read**\n`FileSystemTableSource.getPartitions` → `getInputFormat().getPaths()`\n- **Failure:** `getPartitions` turns `__DEFAULT_PARTITION__` into `null`. `getPaths` passes that spec to `generatePartitionPath`, whose `escapePathName(null)` throws `TableException(\"Path should not be null or empty\")`. Partitions kept after pruning take the same path.\n- **Fix:** map `null` back to `defaultPartName` before building the path.\n\n**4. Leftover staging directories break reads of single-key partitioned tables**\n`FileSystemTableSink.toStagingPath`, `FileSystemTableSource.getPartitions`\n- **Failure:** `.staging_<ts>` is created inside the table directory. The committer deletes only `cp-0` beneath it, so the empty directory stays after a successful insert. `searchPartSpecAndPaths` doesn't skip hidden entries. With one partition key, `.staging_<ts>` counts as a partition with an empty spec, and `toFullLinkedPartSpec` throws \"incomplete partition spec\". With more keys, leftovers from a failed job can be picked up as partitions.\n- **Why tests pass:** they use two partition keys, so an empty staging directory yields nothing.\n- **Fix:** skip `.` and `_` entries during partition discovery, and delete the staging directory after commit or failure.\n\n### MAJOR\n\n**5. Partition values use internal representations**\n`RowDataPartitionComputer.generatePartValues`\n- **Failure:** `field.toString()` runs on internal objects, so a `DATE` partition becomes `dt=18262` and `TIME` becomes milliseconds. Partition pruning and readers expect the logical value, such as `2020-01-01`, and fail to parse it or return wrong results.\n- **Fix:** convert to the external type before formatting, using a `DataFormatConverter` for each partition column.\n\n**6. Tables with watermarks or computed columns find no factory**\n`FileSystemTableFactory.supportedProperties`\n- **Failure:** only `schema.#.name` and `schema.#.data-type` are listed. A DDL with a `WATERMARK` or computed column also produces `schema.#.expr` or `schema.watermark.#.*`, so factory discovery rejects the table.\n- **Fix:** add those keys. The source and sink then also need to use only the physical columns, since they currently use the full schema.\n\n### MINOR\n\n**7. Staging directory names can collide, and planning has side effects**\n`FileSystemTableSink.toStagingPath`\n- Two sinks on the same path created in the same millisecond share `cp-0/task-N`. Each task deletes that directory on open, so one can erase the other's output.\n- The directory is also created while the plan is being translated, even if the job never runs.\n- **Fix:** add a UUID to the name, and create the directory at execution time.\n\n**8. User-supplied formats may not be discoverable**\n`FileSystemTableFactory.createFormatFactory`\n- It searches only the class loader of `FileSystemTableFactory`. A format shipped in the user's jar is invisible if the table runtime is loaded from `lib/`.\n- **Fix:** use the thread context class loader.\n\n### Test gaps\nThe new tests don't cover NULL values, a single partition key, date or time partitions, or a buffering `BulkWriter`. `StreamFileSystemITCaseBase` also has no concrete subclass, so the streaming path is never run.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 13281,
+    "cache_read_input_tokens": 540671,
+    "cache_creation_input_tokens": 55118,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 13281,
+        "cacheReadInputTokens": 540671,
+        "cacheCreationInputTokens": 55118,
+        "webSearchRequests": 0,
+        "costUSD": 0.40737710000000005,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5805,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 55118,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.40737710000000005,
+    "estimated_cost_usd": null,
+    "duration_s": 81.36
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.87,
+    "matched_excerpt": "The source and sink then also need to use only the physical columns, since they currently use the full schema.",
+    "reasoning": "Finding 6 says supportedProperties() omits the schema.#.expr key, so tables with computed columns are rejected at factory discovery. It also says the source and sink use the full schema when they should use only the physical columns. This matches both parts of the ground-truth bug. The full-schema problem is stated briefly, in the fix line, without spelling out the effect on readers, writers or data types, but the root cause is clearly identified.\n\nOf the 8 numbered findings, two are counted as likely noise: #7 (same-millisecond staging name collision and planning-time side effects) and #8 (context class loader for user formats), both speculative or minor. The test-gap note is not counted as a separate finding.",
+    "total_findings": 8,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 652,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2940,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 652,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2940,
+          "webSearchRequests": 0,
+          "costUSD": 0.018562099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 223,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2940,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.018562099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 4.764
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "143ce07cc7cd",
+  "scoring_hash": "c8b586ccd2cc",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:26:36.341855+00:00"
+}

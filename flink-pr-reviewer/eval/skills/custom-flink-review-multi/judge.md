@@ -16,16 +16,27 @@ is an assumption, read the code in the checkout yourself and settle it:
    users counts, and so do unusual but legal inputs, failures and races.
 3. **Is it due to this commit?** Drop problems that existed before in the same form,
    unless the commit makes them reachable or claims to fix them.
+4. **Would a committer ask for the change?** Drop confirmed points that nobody would act
+   on: a small bounded leak, a value that is only wrong after shutdown when nothing reads
+   it, a noisier message, a rare setup that fails immediately with a clear error and has an
+   easy workaround, a limitation that shared code already has in the same form elsewhere,
+   deliberate and documented trade-offs. Silent wrong results, lost data, hangs and
+   failures of a documented feature always pass, however rare.
 
 Then decide:
 
 - `report` if the code confirms the mechanism and the path is reachable.
 - `drop` if the code contradicts it, or if you could not find proof after looking. "The
-  author probably knows" and "seems unlikely in practice" are not reasons to drop a
-  confirmed defect. Do not drop a defect because it is small or because you already have a
-  bigger one.
+  author probably knows" and "seems unlikely in practice" are not reasons to drop a silent
+  failure. Do not drop a defect because you already have a bigger one.
+- Judge the new code, not the comparison with the old. "The old code was no better" is a
+  reason to drop only if the commit left that code alone. If the author wrote a faulty
+  handler, condition or loop in this commit, it is theirs.
+- If you drop a concern because something else handles the case, name the line that does.
 - A dismissed candidate that turns out to be a real defect must be reported.
-- Drop style, tests, docs, naming, hypothetical future misuse, and generic hardening.
+- Drop style, tests, docs, naming, hypothetical future misuse, and generic hardening. A
+  reimplemented helper may be reported as `MINOR` if you name the existing one and have
+  checked that it fits.
 
 Merge duplicates with the same root cause into one finding. Keep different root causes
 apart, even when they are in the same method. If you notice a defect no specialist

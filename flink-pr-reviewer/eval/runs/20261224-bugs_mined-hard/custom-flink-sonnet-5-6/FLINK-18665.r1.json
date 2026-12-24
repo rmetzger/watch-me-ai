@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18665",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "b0e334afc7eb5531996b21d28e212febc7d38bf8",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `b0e334af` (FLINK-16859, file system table factory)\n\nI found these by reading the code; I ran no tests. Bash was denied partway through, so I finished with the read-only file tools. Paths are under `flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/`.\n\n### BLOCKING\n\n**1. The bulk writer path never closes its output stream**\n`filesystem/FileSystemTableSink.java`, `createBulkWriterOutputFormat()`\n- **Failure:** `close()` calls only `writer.flush()` and `writer.finish()`. `BulkWriter.finish()` is documented as \"MUST NOT close the stream\", and the stream from `create(...)` is not kept, so nothing can close it. On HDFS or object stores, the committer can then rename or miss files that are still open or incomplete. A stream also leaks for every file. The test passes on the local filesystem because `CsvBulkWriter` writes straight to the stream.\n- **Fix:** Keep the `FSDataOutputStream` in a field, and close it after `finish()`, including when `finish()` throws.\n\n**2. The leftover staging directory is read as a partition**\n`FileSystemTableSink.toStagingPath()` with `FileSystemTableSource.getPartitions()`\n- **Failure:** The staging directory `.staging_<millis>` is created inside the table directory. The committer deletes only `cp-0` under it, so the empty directory stays. `searchPartSpecAndPaths` does not skip hidden entries.\n  - With **one partition key**, after any insert, `.staging_*` is returned as a partition with an empty spec. An unfiltered read then fails in `toFullLinkedPartSpec` with \"incomplete partition spec\".\n  - With two keys, a failed job that leaves `.staging_*/cp-0` behind does the same.\n  - The tests use two keys and only successful jobs, so they miss this.\n- **Also:** The directory is created in `consumeDataStream`, while the plan is being built, so translating a plan without running it leaves one behind too.\n- **Fix:** Skip `.` and `_` entries during partition discovery, and delete the staging root after the commit.\n\n**3. NULL values are not preserved on write**\n`filesystem/RowDataPartitionComputer.java`, `generatePartValues()` and `projectColumnsToWrite()`\n- **Failure:** `TypeGetterSetters.get` does not check `isNullAt`.\n  - On a `GenericRow`, a NULL `INT` or `BIGINT` throws an NPE when unboxed.\n  - On a `BinaryRow`, the raw slot is read, so NULL is silently written as `0` or another non-null value.\n  - A NULL partition value therefore doesn't reliably reach `__DEFAULT_PARTITION__`. NULLs in ordinary columns of a partitioned table are corrupted too.\n- **Fix:** Check `in.isNullAt(index)` first in both methods, and set null.\n\n**4. Reading a default partition crashes**\n`FileSystemTableSource.getPartitions()` and `getPaths()`\n- **Failure:** `getPartitions()` maps `__DEFAULT_PARTITION__` to `null`. `getPaths()` passes that null to `generatePartitionPath`, and `escapePathName` throws \"Path should not be null or empty\". Any scan that includes a default partition fails.\n- **Fix:** Map null back to `defaultPartName` before building the path.\n\n### MAJOR\n\n**5. A `key=value` directory in the table path corrupts the partition layout**\n`PartitionPathUtils.extractPartitionSpecFromPath`, now reached through this sink\n- **Failure:** The method parses every ancestor of the path, not just the partition levels. With `path=/warehouse/env=prod/t`, the committer's spec includes `env=prod`, so data lands in `.../env=prod/t/env=prod/a=1/b=1/`. Discovery at depth `partitionKeys.size()` then looks at the wrong levels. The utility predates this commit, but this commit exposes it to users.\n- **Fix:** Keep only the last `partitionKeys.size()` path components.\n\n**6. Tables with watermarks or computed columns are rejected**\n`FileSystemTableFactory.supportedProperties()`\n- **Failure:** Only `schema.#.data-type` and `schema.#.name` are listed. `toProperties()` also emits `schema.#.expr` and `schema.watermark.#.*`, so factory discovery fails with \"No factory supports all properties\".\n- **Fix:** Add the expression and watermark keys.\n\n### MINOR\n\n**7. Format discovery uses the wrong class loader**\n`FileSystemTableFactory.createFormatFactory()`\n- **Failure:** It searches with `FileSystemTableFactory.class.getClassLoader()`. If the table runtime is in `lib/` and a format is in the user jar, the format isn't found.\n- **Fix:** Use the thread context class loader.\n\n### Test gap\n`StreamFileSystemITCaseBase` has no concrete subclass, so streaming mode is never exercised. Tests for NULL values, a single partition key and a read after insert would cover findings 2–4.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 11932,
+    "cache_read_input_tokens": 497843,
+    "cache_creation_input_tokens": 87066,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 11932,
+        "cacheReadInputTokens": 497843,
+        "cacheCreationInputTokens": 87066,
+        "webSearchRequests": 0,
+        "costUSD": 0.5173962999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6237,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 87066,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5173962999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 76.472
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.88,
+    "matched_excerpt": "Only `schema.#.data-type` and `schema.#.name` are listed. `toProperties()` also emits `schema.#.expr` and `schema.watermark.#.*`, so factory discovery fails with \"No factory supports all properties\".",
+    "reasoning": "Finding 6 covers the secondary symptom: supportedProperties() omits the computed-column expression key, so tables with computed columns are rejected. It does not identify the root cause, which is that createTableSource and createTableSink pass the full TableSchema, computed columns included, to FileSystemTableSource and FileSystemTableSink instead of the physical schema. The suggested fix, adding the expression and watermark keys, would let such tables through and then expose the unaddressed schema bug in reads and writes. No other finding mentions physical schema or computed columns being treated as stored fields.\n\nThe count of 8 is the seven numbered findings plus the test gap. The one counted as likely noise is the class loader finding (7), which is speculative and depends on a particular deployment layout.",
+    "total_findings": 8,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 752,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2920,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 752,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2920,
+          "webSearchRequests": 0,
+          "costUSD": 0.0194821,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 247,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2920,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0194821,
+      "estimated_cost_usd": null,
+      "duration_s": 5.209
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "143ce07cc7cd",
+  "scoring_hash": "c8b586ccd2cc",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:25:13.601353+00:00"
+}

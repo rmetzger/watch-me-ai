@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -234,6 +235,21 @@ def run_eval(
     all_results: list[SampleRunResult] = []
     ledger_lock = threading.Lock()
 
+    # Runs take long enough that skills get edited meanwhile. Work on a copy, so every
+    # sample sees the files that variant_hash was computed from.
+    snapshot = tempfile.TemporaryDirectory(prefix="flink-eval-skills-")
+    skills: dict[str, tuple[str, Path]] = {}
+    for v in variants:
+        v_hash = v.content_hash(root)
+        source = v.resolved_skill_path(root)
+        copy = Path(snapshot.name) / v_hash / source.name
+        if source.is_dir():
+            shutil.copytree(source, copy, dirs_exist_ok=True)
+        else:
+            copy.parent.mkdir(exist_ok=True)
+            shutil.copyfile(source, copy)
+        skills[v.name] = (v_hash, copy)
+
     def _run_one(
         sample: EvalSample,
         commit: CommitInfo,
@@ -398,7 +414,7 @@ def run_eval(
             base_dir=checkout_base,
         ) as checkout_dir:
             jobs = [
-                (variant, variant.content_hash(root), variant.resolved_skill_path(root), r)
+                (variant, *skills[variant.name], r)
                 for variant in variants
                 for r in range(1, repeat + 1)
             ]
@@ -458,6 +474,8 @@ def run_eval(
     else:
         for sample in samples:
             all_results.extend(_run_sample(sample))
+
+    snapshot.cleanup()
 
     # Render report.md from every artifact in run_dir so filtered retries keep the full population.
     full_results = load_run_results(run_dir)

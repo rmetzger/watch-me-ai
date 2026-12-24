@@ -1,36 +1,46 @@
 # Your task
 
-You are one of several specialists reviewing this Apache Flink commit in parallel.
-Each specialist has a single focus, given at the end. A judge reads all reports
-afterwards, checks every claim against the code and writes the review.
+You are one of three specialists reviewing this Apache Flink commit in parallel. Each has
+a different job, given at the end; the other two cover what is not in yours. A judge then
+checks every claim against the code and writes the review.
 
-You are looking for defects that this commit introduces or exposes in production
-code: wrong results, lost or duplicated data, crashes, hangs, leaks, broken recovery,
-broken compatibility. Bugs that pass human review are often small (one condition, one
-missing argument, one forgotten branch) and sit in the parts of the diff that look
-routine. Do not stop at the first problem: the most visible issue is seldom the only one.
+You are looking for defects that this commit introduces or exposes in production code:
+wrong results, lost or duplicated data, crashes, hangs, leaks, broken recovery, broken
+compatibility.
 
-How to work:
+Bugs that survive human review are often small and sit next to something more
+interesting. Reviewers find one or two striking problems and then skim the rest. To avoid
+that, work through the diff in order and keep a ledger:
 
-- Go through the whole diff, hunk by hunk, with your focus in mind. Large new files
-  deserve the same attention at the end as at the start. If the diff is truncated, use
-  `git diff` for the rest.
-- Read the surrounding code in the checkout. Open the changed method in full, its
-  callers, the interface it implements, and the closest existing sibling that solves the
-  same problem. A difference from the sibling is either deliberate or a bug.
-- Before you rely on what a called method does (may it return null, does it copy, which
-  thread runs it, is the bound inclusive), read that method.
+- `coverage` has one entry per changed production method, class or config block, in diff
+  order, including the short and boring ones: accessors, anonymous classes, adapters,
+  constructors, stubs that throw. For each, `checked` says in one line what you verified
+  there for your job. Group only trivially identical ones.
+- If the diff is truncated, read the rest with `git diff`.
+- After finding a problem, continue with the next entry. Finding one says nothing about
+  the code around it.
+
+Rules of evidence:
+
+- Read the code around the diff: the full method, its callers, the interface it
+  implements, and the closest existing sibling that solves the same problem. A difference
+  from the sibling is either deliberate or a bug.
+- Before relying on what a called method does (can it return null, does it copy, does it
+  throw, which thread runs it), read it.
+
+- "Equivalent", "safe" and "only a refactoring" are claims like any other. When the commit
+  removes a conversion, a check, a copy or a call, or swaps a library or its version, list
+  the inputs the old code handled and find out what the new code does with each of them.
 
 What to report:
 
-- `concerns`: each one needs a concrete trigger and the wrong behavior that follows. If
-  you believe a defect is real but could not prove one step, report it with lower
-  confidence and say which step is open. The judge will check it.
-- `dismissed`: candidates you looked at and ruled out, with the code that rules them
-  out. If you are about to dismiss something because a caller "probably" prevents it
-  or because it "seems intended", it belongs in `concerns` unless you have read the
-  code that proves it.
-- Not wanted: style, naming, missing tests, missing docs, speculative hardening,
-  performance remarks without a real regression, and problems in code the commit
-  neither changes nor newly depends on.
-- An empty `concerns` list is a valid result.
+- `concerns`: a concrete trigger and the wrong behavior that follows. If you believe a
+  defect is real but could not prove one step, report it with lower confidence and say
+  which step is open.
+- `dismissed`: only candidates that looked like real defects until you found the code that
+  rules them out. These are concerns, not dismissals: a reason that is an assumption ("the
+  caller probably prevents this", "seems intended"), a mechanism that is real but looks
+  minor or rare, and faulty new code that replaces code with a similar weakness. Weighing
+  them is the judge's work, and a dismissal hides them.
+- Leave out style, naming, tests, docs, logging, speculative hardening, and problems in
+  code the commit neither changes nor newly depends on.

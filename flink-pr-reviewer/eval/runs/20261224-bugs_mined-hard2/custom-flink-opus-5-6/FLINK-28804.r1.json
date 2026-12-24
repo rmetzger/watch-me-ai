@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-28804",
+  "subsystem": "formats",
+  "split": "dev",
+  "introducing_sha": "f850f556f7f26f99636058481e57a251a9b654fb",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I've traced the new adapter through the file source, compaction, limit and decompression paths, and that's enough to write up the review.\n\nI found six issues by reading the code; I haven't run anything to reproduce them. The first four can silently return wrong data. They affect formats read through the new `DeserializationSchemaAdapter`, which now includes `json`.\n\n`DSA` = `flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java`\n\n## BLOCKING\n\n### 1. One mutable iterator is shared across batches and threads\n**Location:** `DSA:164`, `DSA:190-191` (`Reader.readBatch`)\n\n**Failure:**\n- `Reader` keeps a single `ArrayResultIterator`, and every `readBatch()` call resets it with `set(...)` and returns the same object.\n- `FileSourceSplitReader.fetch()` runs on the fetcher thread and queues that iterator for the mailbox thread. The queue capacity defaults to 2.\n- With more than 100 records in a split, the fetcher can call `set()` for batch 2 while batch 1 is still queued or being consumed.\n- `records`, `num`, `pos` and the skip count are then overwritten without synchronization. Batch 1's remaining records are lost, and the checkpointed position can be wrong.\n- The `BulkFormat.Reader.readBatch` Javadoc says the returned iterator should not be immediately reused by the reader.\n- Splits of 100 records or fewer never trigger this, so the small Debezium test file does not expose it.\n\n**Fix:** Create a new `ArrayResultIterator` in each `readBatch()`, or use a `Pool` that recycles through `releaseBatch()`.\n\n### 2. The position is wrong after restore, so a second recovery replays records\n**Location:** `DSA:194-199` (`Reader.seek`), called from `restoreReader`\n\n**Failure:**\n- `seek(n)` discards `n` records but leaves `numRead` at 0. The next batch therefore reports skip counts starting from 0.\n- The offset is always `NO_OFFSET`, so the skip count must be absolute from the start of the split.\n- Example: a checkpoint is taken after 1000 records and the job restores. It emits 50 more, then checkpoints with skip count 50 instead of 1050. A second failure re-emits records 51 to 1050.\n- This breaks exactly-once.\n\n**Fix:** Advance `numRead` by the number of skipped records in `seek`. Add a test that restores twice.\n\n## MAJOR\n\n### 3. Compressed JSON files are silently truncated (regression)\n**Location:** `DSA:169` (`Reader` constructor)\n\n**Failure:**\n- `FileInputFormat.open()` decompresses by file extension (for example `.gz`). `DelimitedInputFormat` then applies `splitLength` to the **decompressed** bytes.\n- The old JSON path got its splits from `createInputSplits()`, which sets the length to `READ_WHOLE_SPLIT_FLAG` (-1) for compressed files.\n- The new code passes `split.length()`, which is the compressed file size. `BlockSplittingRecursiveEnumerator` avoids splitting these files but still reports that size.\n- A 1 MB `.gz` that expands to 10 MB stops after roughly the first 1 MB of decompressed data, with no error.\n\n**Fix:** Pass `-1` as the length when the path has a registered decompressor. Add a `.gz` JSON test.\n\n### 4. `LIMIT` can return too few rows for JSON (regression)\n**Location:** `FileSystemTableSource.java:127` and `:137`, through `LimitableBulkFormat.java:122-127`\n\n**Failure:**\n- `LimitableIterator.next()` increments the shared counter before calling the delegate. The `null` that ends each batch therefore counts as a row.\n- That bug already existed, but this commit newly routes JSON through it. The removed `JsonInputFormat` counted only emitted rows.\n- The adapter's 100-row batches make it easy to hit:\n  - **One split, `LIMIT 150`:** batch 1 uses 101 of the limit, so only 149 rows are returned.\n  - **Files of 3 rows, `LIMIT 10`, one reader:** 9 rows are returned even when more files exist.\n\n**Fix:** In `LimitableIterator.next()`, increment only when the delegate returns a non-null record.\n\n### 5. `getUserCodeClassLoader()` always fails with a `ClassCastException`\n**Location:** `DSA:130`, `SerializationSchemaAdapter.java:68`\n\n**Failure:**\n- Both adapters cast the thread's context `ClassLoader` to `UserCodeClassLoader`. That is an unrelated Flink interface which wraps a class loader, so normal context class loaders do not implement it.\n- Any format that calls `context.getUserCodeClassLoader()` in `open()` fails when the reader is created or the first record is written.\n- I found no format under `flink-formats` that calls it today, so this affects third-party formats, which this commit is meant to enable.\n\n**Fix:** Return `SimpleUserCodeClassLoader.create(Thread.currentThread().getContextClassLoader())`.\n\n## MINOR\n\n### 6. Invalid format options now produce misleading errors\n**Location:** `FileSystemTableFactory.java:120-136`, `FileSystemTableSink.java` (constructor and `getChangelogMode`)\n\n**Failure:** The `discoverOptional*Format` helpers swallow every `ValidationException`, including those for bad option values. JSON reads and CSV writes now depend on these helpers, so the useful message is lost:\n- **JSON source:** setting both `json.fail-on-missing-field` and `json.ignore-parse-errors` to `true` now reports \"Please implement at least one of the following formats…\". Previously the message said the two options cannot both be true.\n- **CSV sink:** `'csv.field-delimiter'='||'` makes `serializationFormat` null. The constructor still passes because it accepts the read-only `formatFactory` as a valid writer. Planning then fails with \"Can not find format factory.\"\n\n**Fix:** Return empty only when no matching factory exists, and rethrow errors from creating the format. Remove `formatFactory` from the sink constructor's writer check.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 12026,
+    "cache_read_input_tokens": 493116,
+    "cache_creation_input_tokens": 111461,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 12026,
+        "cacheReadInputTokens": 493116,
+        "cacheCreationInputTokens": 111461,
+        "webSearchRequests": 0,
+        "costUSD": 1.2308792000000002,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3755,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 111461,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.2308792000000002,
+    "estimated_cost_usd": null,
+    "duration_s": 93.131
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.85,
+    "matched_excerpt": "Both adapters cast the thread's context `ClassLoader` to `UserCodeClassLoader`. ... Any format that calls `context.getUserCodeClassLoader()` in `open()` fails when the reader is created or the first record is written.",
+    "reasoning": "Finding 5 examines the same InitializationContext in both DeserializationSchemaAdapter and SerializationSchemaAdapter, and reports that a schema calling one of its methods in open() fails. It concerns getUserCodeClassLoader() and a ClassCastException, not getMetricGroup() throwing UnsupportedOperationException. The review never mentions the metric group or metric registration, so it reaches the right code path and a closely related symptom but misses the actual defect. The other findings are unrelated to this bug. They describe concrete failure scenarios, so none is counted as noise; their correctness was not independently verified.",
+    "total_findings": 6,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 660,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3328,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 660,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3328,
+          "webSearchRequests": 0,
+          "costUSD": 0.0201941,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 199,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3328,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0201941,
+      "estimated_cost_usd": null,
+      "duration_s": 4.702
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "27151e847985",
+  "scoring_hash": "09fe0ee25879",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:28:13.654493+00:00"
+}

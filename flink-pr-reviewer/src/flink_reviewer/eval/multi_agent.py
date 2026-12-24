@@ -45,6 +45,19 @@ _CONCERN: dict[str, Any] = {
 SPECIALIST_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        # First, so that the walk through the diff is written before the conclusions.
+        "coverage": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "location": {"type": "string"},
+                    "checked": {"type": "string"},
+                },
+                "required": ["location", "checked"],
+                "additionalProperties": False,
+            },
+        },
         "concerns": {"type": "array", "items": _CONCERN},
         "dismissed": {
             "type": "array",
@@ -61,7 +74,7 @@ SPECIALIST_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["concerns", "dismissed"],
+    "required": ["coverage", "concerns", "dismissed"],
     "additionalProperties": False,
 }
 

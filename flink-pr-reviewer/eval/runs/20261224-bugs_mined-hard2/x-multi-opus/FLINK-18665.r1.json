@@ -1,0 +1,1184 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18665",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "b0e334afc7eb5531996b21d28e212febc7d38bf8",
+  "variant_name": "x-multi-opus",
+  "variant_hash": "3df8eecf8c44",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] NULL column values are written as 0/false/empty or throw an NPE in partitioned inserts\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java:107`\n\n- **Failure:** Insert a row with a NULL column into a partitioned filesystem table. `projectColumnsToWrite` and `generatePartValues` (line 86) call `TypeGetterSetters.get`, which never checks `isNullAt`. For a `BinaryRow` (e.g. after the shuffle/sort for dynamic partitions), a NULL INT is read as 0, so data columns are silently corrupted and a NULL partition value goes to `p=0` instead of the default partition. For a `GenericRow`, unboxing the null primitive throws a NullPointerException.\n- **Fix:** Check `in.isNullAt(index)` before both `TypeGetterSetters.get` calls and use null in that case.\n\n## 2. [BLOCKING] Leftover `.staging_*` directory is read as a partition and breaks single-key partitioned tables\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:112`\n\n- **Failure:** Create a table partitioned by one column, run (or just EXPLAIN) an INSERT, then SELECT from it. `toStagingPath` creates `<table>/.staging_<ts>` during planning, and the committer deletes only its `cp-0` child, so the directory stays. `FileSystemTableSource.getPartitions` lists directories without filtering hidden ones, so it returns an empty spec for the staging directory. The read then fails with 'incomplete partition spec: {}', or with a missing key in `PartitionPruner` when a partition filter is used; tables with two keys fail the same way while `.staging_x/cp-0` exists.\n- **Fix:** Skip hidden directories when listing partitions (use `listStatusWithoutHidden` in `listStatusRecursively`). Also delete the staging directory after commit, or at least register `deleteOnExit` as `HiveTableSink` does.\n\n## 3. [BLOCKING] A second INSERT INTO replaces the files of the first on the local file system\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:98`\n\n- **Failure:** Run two append inserts into the same table or partition on a `file://` path. The builder gets no `OutputFileConfig`, so every job produces the same names, such as `cp-0-task-0-file-0`. `PartitionLoader.renameFiles` avoids collisions only when `fs.rename` returns false, but `LocalFileSystem.rename` uses `REPLACE_EXISTING` and returns true. The rows of the first insert are silently lost although overwrite is false.\n- **Fix:** Set an `OutputFileConfig` with a unique prefix per job, e.g. `\"part-\" + UUID.randomUUID()`.\n\n## 4. [BLOCKING] Bulk writer output format never closes its file stream\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:187`\n\n- **Failure:** Any insert with a format that provides a `BulkWriter` is affected. `open()` passes the created stream directly to `factory.create` and keeps no reference, and `close()` calls only `flush()` and `finish()`. The `BulkWriter.finish` contract says it must not close the stream and that the invoker has to. One stream leaks per file, and on file systems that publish data on close, the file can be missing or incomplete when it is committed.\n- **Fix:** Keep the `FSDataOutputStream` in a field and close it after `writer.finish()`, in a finally block.\n\n## 5. [BLOCKING] Selecting from a table that contains the default partition fails\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java:145`\n\n- **Failure:** Insert a row with an empty or null string partition value, which creates `p=__DEFAULT_PARTITION__`, then SELECT without pruning that partition. `getPartitions` maps the default name to null, and `getPaths` passes that null to `PartitionPathUtils.generatePartitionPath`. `escapePathName` then throws 'Path should not be null or empty: null'. One such row makes every full scan of the table fail.\n- **Fix:** Map null values back to `defaultPartName` before generating the partition path, e.g. in `toFullLinkedPartSpec`.\n\n## 6. [BLOCKING] Streaming inserts are accepted but never commit on unbounded input and lose data on recovery\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:107`\n\n- **Failure:** In streaming mode, INSERT INTO a filesystem table from an unbounded source. The planner accepts the sink because it is an `AppendStreamTableSink`, but `FileSystemOutputFormat` commits only in `finalizeGlobal` when the whole job finishes. The data stays in `.staging_*` and the table remains empty without any error. With checkpointing, a restart resumes the source from its offset while `open()` deletes the task's staging directory, so rows written before the checkpoint are lost.\n- **Fix:** Reject this sink for unbounded/streaming execution with a clear error until a checkpoint-aware streaming writer exists, or use such a writer in streaming mode.\n\n## 7. [BLOCKING] Dynamic DATE/TIME partition values are written as internal integers\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java:87`\n\n- **Failure:** Dynamically insert `DATE '2020-01-01'` into a table partitioned by a DATE column. `TypeGetterSetters.get` returns the epoch-day int, and `toString()` creates `dt=18262` instead of `dt=2020-01-01`. `PartitionPruner` parses '18262' as a year, so `WHERE dt = DATE '2020-01-01'` silently returns no rows. A static insert into `dt='2020-01-01'` also writes to a different directory for the same day.\n- **Fix:** Convert the internal value to its SQL string or external form by logical type (DATE, TIME, TIMESTAMP) before building the partition value.\n\n## 8. [MAJOR] Staging directory can be shared by two inserts, which then delete each other's files\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:112`\n\n- **Failure:** Two inserts into the same table path are planned in the same millisecond, either by concurrent clients or as two sinks in one job. The staging name is only `System.currentTimeMillis()`, and an existing directory is accepted as success. Both sinks then use the same `cp-0/task-N` directory, which `PartitionTempFileManager` deletes on open and the first committer removes completely. Rows are silently lost or the job fails.\n- **Fix:** Add a random UUID to the staging directory name.\n\n## 9. [MAJOR] Table paths containing a `key=value` directory are committed to the wrong location\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:103`\n\n- **Failure:** Use a partitioned table with `'path'='/data/region=eu/t'` and insert into it. The committer extracts the partition spec by walking the staging path up to the root, so the spec also contains `region=eu`. This metastore's `getPartition` always returns empty, so `PartitionLoader` builds the target from the whole spec and moves files to `/data/region=eu/t/region=eu/dt=...`. Later reads list the wrong directory level and fail with an incomplete partition spec.\n- **Fix:** Extract only the last `partitionNumber` path components in `searchPartSpecAndPaths`, or restrict the spec to the table's partition keys.\n\n## 10. [MAJOR] IO errors while listing partitions return an empty result instead of failing\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java:191`\n\n- **Failure:** A transient file system error, a permission error, or a directory removed by a concurrent commit occurs while `getPartitions` lists the table. `PartitionPathUtils.getFileStatusRecurse` catches the IOException and returns an empty array, so the 'Fetch partitions fail.' handler here never sees it. `getInputFormat` treats the empty list as an empty table. The query succeeds with zero rows.\n- **Fix:** Let the listing helper propagate IOException to this method, and treat only a non-existing table path as empty.\n\n## 11. [MAJOR] INSERT OVERWRITE with an empty result keeps the old data\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java:104`\n\n- **Failure:** Run INSERT OVERWRITE on a non-partitioned table or a fully static partition with a query that returns no rows. `SingleDirectoryWriter` creates a file only on the first record, so no `cp-0` directory exists in staging. `commitUpToCheckpoint` then finds nothing to commit and `PartitionLoader.overwrite` never runs. The previous contents stay visible although the statement succeeded.\n- **Fix:** When overwrite is set and the target is non-partitioned or fully static, clear the target directory at commit even if there are no staged files.\n\n## 12. [MAJOR] Formats in user jars are not found because the runtime's class loader is used\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java:141`\n\n- **Failure:** The Blink table jar is in Flink's `lib/` and the `FileSystemFormatFactory` implementation is in the user jar or a SQL client `--jar`. `createFormatFactory` passes `FileSystemTableFactory.class.getClassLoader()`, and `TableFactoryService` runs the ServiceLoader with only that parent loader. The table then fails with `NoMatchingTableFactoryException` even though the format is on the user classpath.\n- **Fix:** Call `TableFactoryService.find` without a class loader, or pass `Thread.currentThread().getContextClassLoader()`.\n\n## 13. [MINOR] Tables with computed columns or watermarks are rejected\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java:90`\n\n- **Failure:** Create a filesystem table with a computed column (`b AS a + 1`) or a WATERMARK clause and use it. The catalog table properties contain `schema.#.expr` and `schema.watermark.#.*`, but `supportedProperties` lists only the name and data type. The factory lookup fails with 'No factory supports all properties', although the DDL is valid and the CSV factory supports these keys.\n- **Fix:** Add the expr and watermark keys to `supportedProperties`, and pass `TableSchemaUtils.getPhysicalSchema(...)` to the source and sink.",
+  "review_usage": {
+    "input_tokens": 48,
+    "output_tokens": 75684,
+    "cache_read_input_tokens": 1833561,
+    "cache_creation_input_tokens": 479452,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 48,
+        "outputTokens": 76480,
+        "cacheReadInputTokens": 1833561,
+        "cacheCreationInputTokens": 479452,
+        "webSearchRequests": 0,
+        "costUSD": 5.732120200000001,
+        "thinkingTokens": 17643,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 479452
+      }
+    },
+    "reported_cost_usd": 5.7321202,
+    "estimated_cost_usd": null,
+    "duration_s": 461.55499999999995
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.85,
+    "matched_excerpt": "Add the expr and watermark keys to `supportedProperties`, and pass `TableSchemaUtils.getPhysicalSchema(...)` to the source and sink.",
+    "reasoning": "Finding 13 is at FileSystemTableFactory and concerns tables with computed columns. It identifies that supportedProperties omits the expr keys, so the factory lookup rejects such tables. Its fix also says to pass the physical schema to both source and sink, which is the root cause in the ground truth.\n\nThe finding has limits. Its failure text describes only the earlier rejection. It does not explain that the reader, writer and partition computer would treat computed columns as stored fields, and it rates the issue only MINOR. Both halves of the defect and the correct remedy are still named.\n\nOf the other findings, most describe concrete, plausible defects. The same-millisecond staging directory collision (finding 8) is the most speculative, so it is counted as the one likely noise item. These other findings were not independently verified against the code.",
+    "total_findings": 13,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 814,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 5101,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 814,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 5101,
+          "webSearchRequests": 0,
+          "costUSD": 0.0288261,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 320,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 5101,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0288261,
+      "estimated_cost_usd": null,
+      "duration_s": 5.987
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "c41492615ef3",
+  "scoring_hash": "c8b586ccd2cc",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-opus-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-table-runtime-blink/pom.xml (api-java-bridge dependency)",
+            "checked": "Compared with planner-blink and uber-blink: the uber jar already includes the bridge and the root pom uses ServicesResourceTransformer, so the new service file is merged. No module cycle."
+          },
+          {
+            "location": "FileSystemFormatFactory (interface, ReaderContext, WriterContext and defaults)",
+            "checked": "Extends TableFormatFactory, and TableFactoryService filters format keys for it. Without-partition-key helpers use the same column order as RowDataPartitionComputer. The BulkWriter contract is violated by its consumer, see concern."
+          },
+          {
+            "location": "FileSystemTableFactory.requiredContext / supportedProperties",
+            "checked": "Compared with Kafka, JDBC, HBase and Elasticsearch factories and with DescriptorProperties.putTableSchema. Computed-column and watermark keys are missing."
+          },
+          {
+            "location": "FileSystemTableFactory.createTableSource / createTableSink / getFormatProperties / getPartitionDefaultName",
+            "checked": "Argument order matches both constructors. Partition keys are not part of toProperties, so matching works for partitioned tables. The default name is read from table properties for both source and sink."
+          },
+          {
+            "location": "FileSystemTableFactory.createFormatFactory",
+            "checked": "Class loader compared with TableFactoryUtil (context loader) and Kafka (own loader). See concern."
+          },
+          {
+            "location": "FileSystemTableSink constructor / configure / getTableSchema / getConsumedDataType",
+            "checked": "BaseRow bridging bypasses the sink converter in Batch/StreamExecSink. configure returns this; no caller found to break on that."
+          },
+          {
+            "location": "FileSystemTableSink.consumeDataStream",
+            "checked": "Followed into FileSystemOutputFormat, FileSystemCommitter and PartitionLoader, and into StreamExecSink against HiveTableSink. Append on local FS and streaming mode are broken."
+          },
+          {
+            "location": "FileSystemTableSink.toStagingPath",
+            "checked": "Compared with HiveTableSink.toStagingDir (deleteOnExit) and followed the deletion in FileSystemCommitter and the listing in PartitionPathUtils."
+          },
+          {
+            "location": "FileSystemTableSink.createOutputFormatFactory",
+            "checked": "Encoder and bulk selection, missing-both error, and serializable capture of the unwrapped bulk factory."
+          },
+          {
+            "location": "FileSystemTableSink.createBulkWriterOutputFormat",
+            "checked": "Checked against BulkWriter.finish Javadoc: the stream is never closed."
+          },
+          {
+            "location": "FileSystemTableSink.createEncoderOutputFormat",
+            "checked": "Stream is flushed and closed; OVERWRITE only targets the task's staging file."
+          },
+          {
+            "location": "FileSystemTableSink.createTableMetaStoreFactory",
+            "checked": "PartitionLoader falls back to location plus generated partition path when getPartition is empty; createPartition no-op is consistent with path-based discovery."
+          },
+          {
+            "location": "FileSystemTableSink.setOverwrite / setStaticPartition / toPartialLinkedPartSpec / configurePartitionGrouping",
+            "checked": "Compared with HiveTableSink and Batch/StreamExecSinkRule: partition order is kept and grouping returns what the rule requested."
+          },
+          {
+            "location": "FileSystemTableSource constructors and apply*/projectFields copies",
+            "checked": "Every copy method passes all nine fields in constructor order. Checked against the partition, filter, project and limit push-down rules."
+          },
+          {
+            "location": "FileSystemTableSource.getInputFormat (ReaderContext anonymous class, getPaths)",
+            "checked": "Followed partition specs from getPartitions through toFullLinkedPartSpec to generatePartitionPath. Null values and staging directories fail."
+          },
+          {
+            "location": "FileSystemTableSource.getOrFetchPartitions / toFullLinkedPartSpec / getPartitions",
+            "checked": "Compared with PartitionPruner's expected spec format and searchPartSpecAndPaths' listing behavior."
+          },
+          {
+            "location": "FileSystemTableSource.isLimitPushedDown / isFilterPushedDown / applyPredicate",
+            "checked": "Predicate list is copied and left unchanged so the planner keeps the filter; the limit rule keeps the limit."
+          },
+          {
+            "location": "FileSystemTableSource.readFields / getProducedDataType / getTableSchema / explainSource",
+            "checked": "Projected produced type and unchanged table schema satisfy PushProjectIntoTableSourceScanRule; explainSource contains all push-downs."
+          },
+          {
+            "location": "RowDataPartitionComputer constructor",
+            "checked": "Same index computation as RowPartitionComputer, with types resolved by the same indexes."
+          },
+          {
+            "location": "RowDataPartitionComputer.generatePartValues",
+            "checked": "Compared with RowPartitionComputer and HivePartitionComputer and all other TypeGetterSetters.get callers: null check and internal-to-string conversion are missing."
+          },
+          {
+            "location": "RowDataPartitionComputer.projectColumnsToWrite",
+            "checked": "Compared with BaseRowUtil and BaseRowSerializer: they check isNullAt first, this does not."
+          },
+          {
+            "location": "META-INF/services TableFactory (runtime-blink)",
+            "checked": "Registers the correct class. 'connector' key does not collide with factories requiring 'connector.type'."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Null fields are read without isNullAt, so nulls become 0/false/empty or cause an NPE",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java",
+            "line": 107,
+            "trigger": "INSERT INTO a partitioned filesystem table where a non-partition INT/BIGINT/DOUBLE/BOOLEAN column, or a partition column (line 86), is NULL. Rows after the shuffle/sort required by BatchExecSinkRule are BinaryRow.",
+            "wrong_behavior": "projectColumnsToWrite writes 0/false (or an empty string) instead of NULL, silently corrupting data. generatePartValues puts a NULL INT partition value into partition '0' rather than the default partition. With a GenericRow input, unboxing the null primitive throws an NPE.",
+            "evidence": "TypeGetterSetters.get (TypeGetterSetters.java:180-226) has no null check and calls row.getInt etc. BinaryRow.getInt (BinaryRow.java:292-295) reads the raw slot, and setNullAt (158-165) zeroes that slot. Every other production caller checks isNullAt first, e.g. BaseRowUtil.java:68-71, BaseRowSerializer.java:151-154, DataFormatConverters.java:1161-1165. The 'field != null' check at RowDataPartitionComputer line 87 therefore never sees null for primitives.",
+            "confidence": 0.96
+          },
+          {
+            "title": "Reading a table that has a default (null) partition fails",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 193,
+            "trigger": "A partitioned table contains a directory such as dt=__DEFAULT_PARTITION__ (written by this sink for a null or empty string partition value), then SELECT * without pruning that partition away.",
+            "wrong_behavior": "The query fails with TableException 'Path should not be null or empty: null'. The whole table becomes unreadable once a null partition exists.",
+            "evidence": "getPartitions maps the default name to null. getPaths passes the spec through toFullLinkedPartSpec, which keeps the null (map.put(k, part.get(k))), and into PartitionPathUtils.generatePartitionPath. That calls escapePathName(e.getValue()), which throws for null (PartitionPathUtils.java:88, 100-103). Null is never mapped back to defaultPartName.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Leftover .staging_* directory is listed as a partition and breaks reads of single-partition-key tables",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 110,
+            "trigger": "Table PARTITIONED BY one column: run any INSERT (or merely translate/explain one), then SELECT from the table. With two partition keys, the same happens when reading while an insert is running or after one failed, because .staging_x/cp-0 is then at level 2.",
+            "wrong_behavior": "The read fails with 'Partition keys are: [..], incomplete partition spec: {}', or with a missing key error in PartitionPruner when a partition filter is used. Staging directories also accumulate forever under the table path.",
+            "evidence": "toStagingPath creates path/.staging_<ts>. The committer only deletes the cp-N child (FileSystemCommitter.java:116-118, PartitionTempFileManager.java:128-131), never the staging directory itself. HiveTableSink.toStagingDir calls fs.deleteOnExit (HiveTableSink.java:178); this one does not. FileSystemTableSource.getPartitions uses searchPartSpecAndPaths, whose listStatusRecursively uses fs.listStatus without hidden-file filtering and adds everything at the expected level (PartitionPathUtils.java:214-229). '.staging_x' yields an empty spec, and toFullLinkedPartSpec throws. Tests use only two partition keys, so they do not hit it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Second INSERT INTO (append) overwrites the files of the first on the local file system",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 95,
+            "trigger": "Run INSERT INTO t twice (no OVERWRITE) on a file:// path, non-partitioned or into the same partition.",
+            "wrong_behavior": "The second job's cp-0-task-0-file-0 replaces the first job's file of the same name, so previously committed rows are silently lost. The factory Javadoc promises 'insert into (append)'.",
+            "evidence": "File names are deterministic across jobs: PartitionTempFileManager.newFileName gives 'cp-0-task-N-file-M' with an empty prefix/suffix, and the sink sets no OutputFileConfig. PartitionLoader.renameFiles (PartitionLoader.java:117-123) avoids collisions only if fs.rename returns false. The builder keeps the default Flink FileSystem::get, and LocalFileSystem.rename uses Files.move(..., REPLACE_EXISTING) and returns true (LocalFileSystem.java:288-289). The Hive sibling sets HadoopFileSystemFactory (HiveTableSink.java:109), so this sink newly exposes the path. The same applies to any other FileSystem whose rename replaces the target.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Bulk writer output stream is never closed",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 184,
+            "trigger": "Any write with a format that supplies a BulkWriter (as Parquet/ORC-style formats would), especially on HDFS/S3 or with many dynamic partitions.",
+            "wrong_behavior": "The file handle leaks for each file. On file systems that publish or flush data on close (S3, HDFS), the file is missing, incomplete or still under lease when finalizeGlobal renames it, so data is lost.",
+            "evidence": "open() passes path.getFileSystem().create(...) straight to factory.create and keeps no reference. close() calls only writer.flush() and writer.finish(). The BulkWriter.finish Javadoc says 'This method MUST NOT close the stream that the writer writes to' (BulkWriter.java:70), so the caller has to close it. The encoder variant below does close its output.",
+            "confidence": 0.96
+          },
+          {
+            "title": "Batch-only sink is accepted in streaming mode: never commits on unbounded input and loses data after restore",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 88,
+            "trigger": "In a streaming TableEnvironment, INSERT INTO a filesystem table from an unbounded source such as Kafka; or a checkpointed streaming job with finite input that fails over after a completed checkpoint.",
+            "wrong_behavior": "With unbounded input nothing is ever moved out of .staging_*, so the table stays empty without any error. On failover, reopening deletes the task's temp directory while the source resumes from the checkpoint, so rows written before the checkpoint are lost.",
+            "evidence": "consumeDataStream always uses FileSystemOutputFormat, documented as 'for batch job' that commits in finalizeGlobal (FileSystemOutputFormat.java:36-40, 86-98). ExecutionGraph calls finalizeOnMaster only on job completion (ExecutionGraph.java:1302). PartitionTempFileManager's constructor deletes taskTmpDir on open (line 85), and the format has no checkpoint hooks. StreamExecSink accepts AppendStreamTableSink with no boundedness check (lines 109-121). The Hive sibling extends OutputFormatTableSink, which is only a StreamTableSink, and is therefore rejected in streaming (lines 123-126).",
+            "confidence": 0.8
+          },
+          {
+            "title": "Dynamic partition values for DATE/TIME/TIMESTAMP are written in internal representation",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java",
+            "line": 87,
+            "trigger": "Table PARTITIONED BY (dt) with dt DATE: a dynamic insert of DATE '2020-04-01', then SELECT ... WHERE dt = DATE '2020-04-01', or mixing with a static insert PARTITION (dt='2020-04-01').",
+            "wrong_behavior": "The directory is named dt=18353 (epoch days) instead of dt=2020-04-01. Static and dynamic inserts of the same day go to different partitions, and partition pruning interprets '18353' as a date string and drops the matching partition or fails, giving wrong results. TIME becomes milliseconds, and TIMESTAMP becomes an ISO string with 'T'.",
+            "evidence": "TypeGetterSetters.get returns row.getInt for DATE and TIME_WITHOUT_TIME_ZONE (TypeGetterSetters.java:188-192), and field.toString() is applied directly. PartitionPruner expects SQL date/time strings (dateStringToUnixDate / timeStringToUnixDate / toSqlTimestamp, PartitionPruner.scala:180-182). RowPartitionComputer stringifies external objects and HivePartitionComputer converts to Hive objects first (HivePartitionComputer.java:60). Open step: the exact result of parsing '18353' in dateStringToUnixDate was not read.",
+            "confidence": 0.88
+          },
+          {
+            "title": "Format factory is looked up with the runtime's class loader, so formats in user jars are not found",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 140,
+            "trigger": "The Blink table jar is in Flink's lib/ (default distribution) and the FileSystemFormatFactory implementation is in the user jar or added via the SQL client --jar/--library option.",
+            "wrong_behavior": "NoMatchingTableFactoryException ('No factory implements FileSystemFormatFactory') even though the format is on the user classpath.",
+            "evidence": "createFormatFactory passes FileSystemTableFactory.class.getClassLoader(), which for a lib/ jar is the parent loader. TableFactoryService.discoverFactories then uses only that loader (TableFactoryService.java:207-215). The outer lookup in TableFactoryUtil passes no loader and so uses the thread context class loader. Kafka also uses its own class loader, but it is normally shipped in the user jar next to its formats, while this factory is part of the uber-blink jar.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Factory rejects tables with computed columns or watermarks, unlike all sibling factories",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 87,
+            "trigger": "CREATE TABLE t (a INT, b AS a + 1, ts TIMESTAMP(3), WATERMARK FOR ts AS ts) WITH ('connector'='filesystem', ...), then use t in a query.",
+            "wrong_behavior": "Source or sink creation fails with 'No factory supports all properties', listing schema.#.expr and schema.watermark.#.*, although the DDL is valid and works with other connectors.",
+            "evidence": "DescriptorProperties.putTableSchema emits TABLE_SCHEMA_EXPR and WATERMARK_* keys (DescriptorProperties.java:203-240). supportedProperties lists only data-type and name. Kafka, JDBC, HBase and Elasticsearch factories all list them (e.g. JDBCTableSourceSinkFactory.java:117-122). CSV and Hive also convert with TableSchemaUtils.getPhysicalSchema, which is missing here too: adding only the keys would pass computed columns to the format and partition computer.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Staging directory name is only a millisecond timestamp and an existing directory is reused",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 110,
+            "trigger": "Two INSERTs into the same table path are translated in the same millisecond, e.g. concurrently submitted jobs or two sinks in one job.",
+            "wrong_behavior": "Both write under the same .staging_x/cp-0/task-N. Each task deletes the other's temp directory on open, and the first commit moves or deletes the other's files, causing lost or partially committed data.",
+            "evidence": "new Path(path, \".staging_\" + System.currentTimeMillis()) is accepted if fs.exists(stagingDir) is true. PartitionTempFileManager.java:82-85 deletes taskTmpDir on open, and FileSystemCommitter deletes cp-0 after commit. HiveTableSink has the same naming weakness.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Pushed-down limit could cut rows before the pushed-down filter is applied",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 235,
+            "reason": "applyPredicate leaves the predicates list unchanged, so PushFilterIntoTableSourceScanRule keeps a Filter above the scan (lines 123-131). PushLimitIntoTableSourceScanRule only matches a sort directly on the scan (lines 49-51)."
+          },
+          {
+            "title": "New service file in runtime-blink could overwrite the planner's service file in the uber jar",
+            "file": "flink-table/flink-table-runtime-blink/src/main/resources/META-INF/services/org.apache.flink.table.factories.TableFactory",
+            "line": 16,
+            "reason": "The root pom.xml:1654 configures ServicesResourceTransformer for shading, which merges the files."
+          },
+          {
+            "title": "Partition keys in catalog table properties would make supportedProperties reject partitioned tables",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 80,
+            "reason": "CatalogTableImpl.toProperties (lines 72-83) emits only the schema and the user properties, not the partition keys."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 22061,
+        "cache_read_input_tokens": 598809,
+        "cache_creation_input_tokens": 145428,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 22061,
+            "cacheReadInputTokens": 598809,
+            "cacheCreationInputTokens": 145428,
+            "webSearchRequests": 0,
+            "costUSD": 1.7244617999999998,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5603,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 145428,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.7244617999999998,
+        "estimated_cost_usd": null,
+        "duration_s": 165.564
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-opus-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-table-runtime-blink/pom.xml dependency",
+            "checked": "Adds the api-java-bridge compile dependency (source of InputFormatTableSource). No runtime lifecycle impact."
+          },
+          {
+            "location": "FileSystemFormatFactory (interface, ReaderContext, WriterContext)",
+            "checked": "Stateless planning-time accessors. No threads or resources. Format factories get only the BulkWriter contract, which forbids the writer from closing the stream."
+          },
+          {
+            "location": "FileSystemTableFactory.requiredContext/supportedProperties",
+            "checked": "Pure, new collections on each call. No shared mutable state."
+          },
+          {
+            "location": "FileSystemTableFactory.createTableSource/createTableSink",
+            "checked": "A new source or sink instance per call, so mutable sink flags do not leak between statements."
+          },
+          {
+            "location": "FileSystemTableFactory.getFormatProperties/getPartitionDefaultName/createFormatFactory",
+            "checked": "Stateless. No lifecycle concern."
+          },
+          {
+            "location": "FileSystemTableSink constructor and fields",
+            "checked": "overwrite, dynamicGrouping and staticPartitions are written only on the planner thread before consumeDataStream."
+          },
+          {
+            "location": "FileSystemTableSink.consumeDataStream",
+            "checked": "Followed the output format through OutputFormatSinkFunction, FileSystemOutputFormat, committer and loader, including append, restart and finalize. No unique file prefix is set and there is no checkpoint integration."
+          },
+          {
+            "location": "FileSystemTableSink.toStagingPath",
+            "checked": "Creation time, uniqueness, cleanup and visibility to readers. The directory is created during planning, never deleted, and its name can collide."
+          },
+          {
+            "location": "FileSystemTableSink.createOutputFormatFactory",
+            "checked": "Encoder or bulk factory captured in a serializable lambda, with the Optional unwrapped first. A new format is created per file."
+          },
+          {
+            "location": "FileSystemTableSink.createBulkWriterOutputFormat",
+            "checked": "Stream ownership on open, close and failure. The stream is never closed."
+          },
+          {
+            "location": "FileSystemTableSink.createEncoderOutputFormat",
+            "checked": "The stream is closed on normal close. It is not closed if flush throws."
+          },
+          {
+            "location": "FileSystemTableSink.createTableMetaStoreFactory",
+            "checked": "getPartition is always empty, so the destination derives from the spec extracted from the staging path. close is a no-op with nothing to release."
+          },
+          {
+            "location": "FileSystemTableSink.configure/setOverwrite/setStaticPartition/toPartialLinkedPartSpec/getTableSchema/getConsumedDataType",
+            "checked": "Called by the sink rules and TableSinkUtils before translation. Static partitions are reordered by key order."
+          },
+          {
+            "location": "FileSystemTableSink.configurePartitionGrouping",
+            "checked": "The batch rule passes true and adds the sort; the stream rule passes false and the method returns false, so it does not throw."
+          },
+          {
+            "location": "FileSystemTableSource constructors and fields",
+            "checked": "Copy-on-push-down instances. readPartitions is cached lazily on the planner thread only."
+          },
+          {
+            "location": "FileSystemTableSource.getInputFormat and ReaderContext",
+            "checked": "An empty partition list gives an empty CollectionInputFormat; its null serializer is not used at size 0. getPaths was checked with leftover staging directories and null partition values."
+          },
+          {
+            "location": "FileSystemTableSource.getOrFetchPartitions/toFullLinkedPartSpec",
+            "checked": "Behavior for specs from non-partition directories: throws a TableException."
+          },
+          {
+            "location": "FileSystemTableSource.getPartitions",
+            "checked": "Listing includes hidden directories, swallows IOExceptions in the utility, and maps the default partition name to null."
+          },
+          {
+            "location": "FileSystemTableSource.applyPartitionPruning/projectFields/applyLimit/applyPredicate/isLimitPushedDown/isFilterPushedDown",
+            "checked": "Each returns a new instance carrying all the other state. No push-down state is lost."
+          },
+          {
+            "location": "FileSystemTableSource.readFields/getProducedDataType/getTableSchema/explainSource/filtersString",
+            "checked": "Pure functions with no lifecycle issue."
+          },
+          {
+            "location": "RowDataPartitionComputer constructor",
+            "checked": "Index and type arrays are computed on the client and are serializable final fields."
+          },
+          {
+            "location": "RowDataPartitionComputer.generatePartValues",
+            "checked": "New map per record. No state is kept between records."
+          },
+          {
+            "location": "RowDataPartitionComputer.projectColumnsToWrite",
+            "checked": "reuseRow is transient, recreated lazily after deserialization, and used only by the writing thread. Every field is overwritten for each record."
+          },
+          {
+            "location": "META-INF/services TableFactory (runtime-blink)",
+            "checked": "Registers a stateless factory. No lifecycle concern."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "The staging directory is never deleted, and partition listing picks it up, so reads of a table with one partition key fail after any insert",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 112,
+            "trigger": "CREATE TABLE t (..., p INT) PARTITIONED BY (p) with connector filesystem. Run INSERT INTO t, or just EXPLAIN it, then SELECT * FROM t with no partition filter. For a table with two partition keys, the trigger is reading while an insert is running or after one failed, when .staging_x/cp-0 exists.",
+            "wrong_behavior": "The empty `.staging_<ts>` directory remains under the table path and is listed as a level-1 'partition' with an empty spec. getPaths then throws TableException 'Partition keys are: [p], incomplete partition spec: {}'. The table stays unreadable without a partition filter until the directory is removed by hand. Staging directories also accumulate for every insert, explain, failed job and cancelled job.",
+            "evidence": "toStagingPath (FileSystemTableSink.java:111-122) runs mkdirs on `<table>/.staging_<ts>` and registers no cleanup. FileSystemCommitter.commitSingleCheckpoint (line 117) deletes only `cp-0` through PartitionTempFileManager.deleteCheckpoint (line 130), never tmpPath. PartitionPathUtils.listStatusRecursively (lines 225-228) uses fs.listStatus without a hidden-file filter, and extractPartitionSpecFromPath returns an empty map for '.staging_...'. FileSystemTableSource.toFullLinkedPartSpec throws on a missing key. The sibling HiveTableSink.java:174-178 calls fs.deleteOnExit on its staging directory. The tests use only two partition keys, where the empty staging directory has no second level.",
+            "confidence": 0.95
+          },
+          {
+            "title": "A second INSERT INTO on a local file system overwrites the files of the first, because file names are the same for every job",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 97,
+            "trigger": "Table with a file:// path. Run INSERT INTO t SELECT ... (append) twice, as two jobs, so that the same subtask writes to the same directory or partition.",
+            "wrong_behavior": "The second commit renames its `cp-0-task-0-file-0` over the existing file of the same name. The rows of the first insert are silently lost, although the statement is an append.",
+            "evidence": "consumeDataStream never calls builder.setOutputFileConfig, so the prefix and suffix are empty (FileSystemOutputFormat.java:156). PartitionTempFileManager.newFileName (lines 99-103) builds the name only from checkpoint id 0, the task number and a counter. PartitionLoader.renameFiles (lines 117-123) relies on fs.rename returning false when the destination exists. LocalFileSystem.rename (line 288) uses Files.move with REPLACE_EXISTING and returns true. Any other file system whose rename replaces the target has the same problem.",
+            "confidence": 0.93
+          },
+          {
+            "title": "The bulk writer output format never closes its FSDataOutputStream",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 185,
+            "trigger": "Any insert with a format that provides a BulkWriter.Factory. It is worst with many dynamic partitions, on HDFS or S3, or when the sink is chained to a legacy source.",
+            "wrong_behavior": "One stream leaks per written file. GroupedPartitionWriter closes the format on each partition change, but the stream stays open, so handles and buffers accumulate until the task ends. When the write runs in the task thread, only the safety net closes the stream. That happens after the task has moved to FINISHED and through closeAllQuietly, so a failing final close or upload is swallowed and the incomplete file is committed. When the sink is chained to a source, the file is opened in LegacySourceFunctionThread, which has no safety net. The stream is then never closed, and the file may be incomplete or not visible when it is renamed.",
+            "evidence": "open() passes the result of path.getFileSystem().create(...) straight to factory.create and keeps no reference. close() calls only writer.flush() and writer.finish(). BulkWriter.finish (BulkWriter.java:70-71) says the method MUST NOT close the stream and that the invoker must close it. FileSystemSafetyNet.REGISTRIES (line 66) is a plain ThreadLocal, initialized only in the task thread (Task.java:599). Its close at Task.java:840 comes after the FINISHED transition at line 739, and AbstractCloseableRegistry.java:122 uses closeAllQuietly. The sibling createEncoderOutputFormat does close its stream.",
+            "confidence": 0.95
+          },
+          {
+            "title": "In streaming mode the sink ignores checkpoints: a restart deletes data already written, and unbounded jobs never commit",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 107,
+            "trigger": "INSERT INTO a filesystem table with the blink planner in streaming mode and checkpointing enabled. A task fails after a completed checkpoint and restarts from it. Alternatively, the source is unbounded.",
+            "wrong_behavior": "The source resumes from its checkpointed offset, but the sink's open() recursively deletes the task's staging directory. All records written before that checkpoint are lost, and a job that later finishes commits only the tail. With an unbounded source, data stays in the hidden staging directory forever, because the commit happens only when the whole job finishes. The planner accepts the sink without any error.",
+            "evidence": "FileSystemTableSink implements AppendStreamTableSink and is accepted by StreamExecSink. It uses writeUsingOutputFormat, i.e. OutputFormatSinkFunction, which has no checkpoint hooks or state. FileSystemOutputFormat.open creates a PartitionTempFileManager with fixed CHECKPOINT_ID 0, whose constructor deletes taskTmpDir (PartitionTempFileManager.java:85). The commit runs only in finalizeGlobal, called from ExecutionGraph.vertexFinished (lines 1292-1303) once all vertices are finished.",
+            "confidence": 0.85
+          },
+          {
+            "title": "The staging path is only unique per millisecond and an existing one is accepted, so two sinks on the same table can delete each other's files",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 116,
+            "trigger": "Two INSERT INTO statements for the same table buffered in one job, translated within the same millisecond. Two clients submitting inserts to the same table in the same millisecond also trigger it.",
+            "wrong_behavior": "Both sinks use `.staging_<ts>/cp-0/task-N` and identical file names. Opening one sink's subtask recursively deletes the other's task directory, or both write the same file with OVERWRITE. The first finalizer also commits and deletes cp-0 for both. Rows are lost or the job fails.",
+            "evidence": "The path is `.staging_` + System.currentTimeMillis() with no random part, and the check `fs.exists(stagingDir) || fs.mkdirs(stagingDir)` treats an existing directory as success. PartitionTempFileManager.java:82-85 derives the task directory only from the checkpoint id and task number, and deletes it on construction. FileSystemCommitter deletes the whole cp-0 directory. Open step: how often two translations fall in the same millisecond.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Planning, including EXPLAIN, creates the staging directory on the target file system",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 106,
+            "trigger": "EXPLAIN of an INSERT into a filesystem table, or a translated job that is never submitted or fails on submission.",
+            "wrong_behavior": "A statement that should have no side effects creates the table directory and a `.staging_<ts>` directory that nothing removes. For a table with one partition key, this alone makes later unfiltered reads fail.",
+            "evidence": "consumeDataStream calls toStagingPath, which calls fs.mkdirs. BatchPlanner.explain (line 91) and StreamPlanner.explain (line 82) both call translateToPlan, which runs BatchExecSink/StreamExecSink.translateToPlanInternal and so consumeDataStream. No code deletes the directory.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Rows written to the default partition make the table unreadable",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 144,
+            "trigger": "Insert a row whose dynamic partition column is NULL or an empty string, then SELECT from the table without pruning that partition.",
+            "wrong_behavior": "The read fails during planning with TableException 'Path should not be null or empty: null'. One such row breaks all full scans of the table.",
+            "evidence": "RowDataPartitionComputer.generatePartValues writes the partition as defaultPartValue. FileSystemTableSource.getPartitions maps defaultPartName back to null. getPaths passes that spec through toFullLinkedPartSpec, which checks only containsKey, to PartitionPathUtils.generatePartitionPath. escapePathName (lines 100-103) throws on null. Nothing converts null back to defaultPartName.",
+            "confidence": 0.95
+          },
+          {
+            "title": "A table path that contains a key=value directory is committed to the wrong location",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 222,
+            "trigger": "A partitioned table with 'path'='/warehouse/env=prod/t', followed by an insert.",
+            "wrong_behavior": "The committed files go to /warehouse/env=prod/t/env=prod/a=1/b=1 instead of /warehouse/env=prod/t/a=1/b=1. A later read lists directories at the wrong depth and fails with an incomplete partition spec.",
+            "evidence": "The staging directory lies below the table path, and the committer calls extractPartitionSpecFromPath on the full staging path. That method walks up to the root and collects every k=v component (PartitionPathUtils.java:127-139). PartitionLoader.loadPartition (lines 69-71) then builds the destination from the whole spec, because the new metastore's getPartition always returns Optional.empty().",
+            "confidence": 0.8
+          },
+          {
+            "title": "An IO error while listing partitions is returned as an empty table",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 188,
+            "trigger": "A temporary file system error, or a directory removed by a concurrent commit (for example cp-0 inside .staging), while getPartitions lists the table during planning.",
+            "wrong_behavior": "The partition list is empty, so getInputFormat returns an empty CollectionInputFormat. The query succeeds with zero rows instead of failing.",
+            "evidence": "PartitionPathUtils.getFileStatusRecurse (lines 204-209) catches IOException and returns new FileStatus[0]. The catch in getPartitions that should raise 'Fetch partitions fail.' therefore never sees listing errors. getInputFormat turns an empty partition list into an empty source. The swallowing utility already existed; this commit newly depends on it for reads.",
+            "confidence": 0.65
+          },
+          {
+            "title": "The encoder output format leaks its stream when flush fails",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 216,
+            "trigger": "output.flush() throws in close(), for example because the disk is full or the HDFS pipeline is broken, while the sink is chained to a legacy source so that the stream was opened outside the safety-net thread.",
+            "wrong_behavior": "output.close() is skipped and the stream stays open in the TaskManager after the task has failed. Each restart leaks another one.",
+            "evidence": "close() calls this.output.flush() and then this.output.close() without try/finally. The safety net registry is a per-thread ThreadLocal (FileSystemSafetyNet.java:66) set only for the task thread, so it does not cover streams created in LegacySourceFunctionThread.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "CollectionInputFormat is created with a null serializer and could fail on serialization",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 108,
+            "reason": "CollectionInputFormat.writeObject and readObject use the serializer only when size > 0 (CollectionInputFormat.java:87 and 101), and the collection here is always empty."
+          },
+          {
+            "title": "finalizeGlobal might not run for streaming-style jobs, so nothing would be committed even in batch",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 107,
+            "reason": "SimpleOperatorFactory.of recognizes OutputFormatSinkFunction. StreamGraphGenerator:621 and StreamingJobGraphGenerator:429 then create an InputOutputFormatVertex, whose finalizeOnMaster is called from ExecutionGraph:1302."
+          },
+          {
+            "title": "dynamicGrouping could use the grouped writer on unsorted streaming input",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 285,
+            "reason": "StreamExecSinkRule:56 calls configurePartitionGrouping(false), so the dynamic writer is used. BatchExecSinkRule:60-63 passes true and requires the matching sort."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 18290,
+        "cache_read_input_tokens": 325745,
+        "cache_creation_input_tokens": 105195,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 18290,
+            "cacheReadInputTokens": 325745,
+            "cacheCreationInputTokens": 105195,
+            "webSearchRequests": 0,
+            "costUSD": 1.272549,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4140,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 105195,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.272549,
+        "estimated_cost_usd": null,
+        "duration_s": 137.117
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-opus-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-table-runtime-blink/pom.xml dependency",
+            "checked": "Adds the api-java-bridge dependency needed for InputFormatTableSource/AppendStreamTableSink; no statement-level logic."
+          },
+          {
+            "location": "FileSystemFormatFactory (interface, ReaderContext)",
+            "checked": "Accessors only; the limit and filters are documented as best effort, and the planner retains the limit and filter."
+          },
+          {
+            "location": "FileSystemFormatFactory.WriterContext default methods",
+            "checked": "Names and types are filtered by the same predicate in the same schema order; empty partition keys give all fields."
+          },
+          {
+            "location": "FileSystemTableFactory constants / requiredContext",
+            "checked": "connector=filesystem; does not collide with the legacy csv factories, which require connector.type."
+          },
+          {
+            "location": "FileSystemTableFactory.supportedProperties",
+            "checked": "Compared key by key with CsvTableSourceFactoryBase/CsvTableSinkFactoryBase; expr and watermark keys are missing (reported)."
+          },
+          {
+            "location": "FileSystemTableFactory.createTableSource / createTableSink",
+            "checked": "Argument order matches the constructors; PATH is mandatory via getString; schema and keys come from the catalog table."
+          },
+          {
+            "location": "FileSystemTableFactory.getFormatProperties / getPartitionDefaultName",
+            "checked": "Full property map is passed; TableFactoryService filters it to format.* for TableFormatFactory, so extra keys are harmless. Default name falls back correctly."
+          },
+          {
+            "location": "FileSystemTableFactory.createFormatFactory",
+            "checked": "Traced class loader use in TableFactoryService.discoverFactories (reported)."
+          },
+          {
+            "location": "FileSystemTableSink constructor",
+            "checked": "All fields are assigned from the matching parameters."
+          },
+          {
+            "location": "FileSystemTableSink.consumeDataStream",
+            "checked": "Traced builder values through FileSystemOutputFormat, temp file manager, committer and loader; default OutputFileConfig yields constant file names (reported)."
+          },
+          {
+            "location": "FileSystemTableSink.toStagingPath",
+            "checked": "Checked uniqueness, cleanup and visibility to the reader, compared with HiveTableSink (reported)."
+          },
+          {
+            "location": "FileSystemTableSink.createOutputFormatFactory",
+            "checked": "Encoder preferred, bulk fallback, both absent throws; lambdas capture only the encoder or factory, not the Optional or the sink."
+          },
+          {
+            "location": "FileSystemTableSink.createBulkWriterOutputFormat",
+            "checked": "Checked open/write/close against the BulkWriter contract; the stream is never closed (reported)."
+          },
+          {
+            "location": "FileSystemTableSink.createEncoderOutputFormat",
+            "checked": "Stream is opened, written, flushed and closed; if flush throws, close is skipped (reported with low confidence)."
+          },
+          {
+            "location": "FileSystemTableSink.createTableMetaStoreFactory",
+            "checked": "getPartition is always empty, so the loader builds the path from the spec; the lambda captures only Path."
+          },
+          {
+            "location": "FileSystemTableSink.configure / setOverwrite / getTableSchema / getConsumedDataType",
+            "checked": "Simple state and accessors; traced overwrite into the committer for an empty result (reported)."
+          },
+          {
+            "location": "FileSystemTableSink.setStaticPartition / toPartialLinkedPartSpec",
+            "checked": "Keys are ordered by partitionKeys; traced null and empty values into generatePartitionPath (reported)."
+          },
+          {
+            "location": "FileSystemTableSink.configurePartitionGrouping",
+            "checked": "Batch rule passes true and adds a sort; stream rule passes false and expects false back. Correct."
+          },
+          {
+            "location": "FileSystemTableSource constructors",
+            "checked": "Argument order of the public-to-private delegation and of all fields is correct."
+          },
+          {
+            "location": "FileSystemTableSource.getInputFormat",
+            "checked": "Empty partition case serializes with a null serializer safely because size is 0; the non-partitioned path is passed directly."
+          },
+          {
+            "location": "FileSystemTableSource ReaderContext anonymous class",
+            "checked": "getPaths traced for null partition values (reported); limit, filter and projection defaults are correct."
+          },
+          {
+            "location": "FileSystemTableSource.getOrFetchPartitions / toFullLinkedPartSpec",
+            "checked": "containsKey accepts null values and passes them on; an incomplete spec throws (reported with the staging directory)."
+          },
+          {
+            "location": "FileSystemTableSource.getPartitions",
+            "checked": "Traced searchPartSpecAndPaths: hidden directories, listing errors, key=value ancestors, default partition name mapping (reported)."
+          },
+          {
+            "location": "FileSystemTableSource applyPartitionPruning / projectFields / applyLimit / applyPredicate",
+            "checked": "Each copies all other state and replaces exactly one argument; the predicate list is copied and the input list left untouched, so the filter is retained."
+          },
+          {
+            "location": "FileSystemTableSource isLimitPushedDown / isFilterPushedDown / readFields / getProducedDataType / getTableSchema",
+            "checked": "Null checks are correct; projected type follows selectFields order; schema is unchanged as PushProject requires."
+          },
+          {
+            "location": "FileSystemTableSource.explainSource / filtersString",
+            "checked": "Each push-down changes the digest, so the planner equality checks do not throw; null partition values print safely."
+          },
+          {
+            "location": "RowDataPartitionComputer constructor",
+            "checked": "Partition and non-partition indexes and types are derived consistently in schema order."
+          },
+          {
+            "location": "RowDataPartitionComputer.generatePartValues",
+            "checked": "Traced null, empty and DATE/TIME values through TypeGetterSetters.get and toString (reported)."
+          },
+          {
+            "location": "RowDataPartitionComputer.projectColumnsToWrite",
+            "checked": "Index mapping is correct; null fields are read without isNullAt (reported); the reused row is handed to a writer that consumes it synchronously."
+          },
+          {
+            "location": "META-INF/services TableFactory (runtime-blink)",
+            "checked": "Class name matches FileSystemTableFactory; FileSystemFormatFactory implementations register separately."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Null fields are read without a null check, so nulls become 0/false/empty or cause an NPE on write",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java",
+            "line": 86,
+            "trigger": "INSERT INTO a partitioned table with a row whose INT/BIGINT/etc. column (partition or data column) is NULL, or whose STRING data column is NULL while the row is a BinaryRow.",
+            "wrong_behavior": "With BinaryRow input (for example after the hash/sort added for dynamic partitions), a null INT partition value goes to partition 'p=0' instead of the default partition. Null data columns are silently written as 0, false or empty string. With GenericRow input, getInt unboxes null and throws a NullPointerException. The 'field != null' check never sees a null for primitive types.",
+            "evidence": "RowDataPartitionComputer.generatePartValues and projectColumnsToWrite call TypeGetterSetters.get(in, idx, type). TypeGetterSetters.java:180-227 never calls isNullAt, although its own comment at lines 37-43 says to test null first. BinaryRow.java:292-295 getInt reads the raw fixed-length slot, which setNullAt zeroes (BinaryRow.java:158-161). GenericRow.java:52-54 does '(int) this.fields[ordinal]'. The sibling RowPartitionComputer uses Row.getField, which returns null.",
+            "confidence": 0.96
+          },
+          {
+            "title": "Reading a table that contains the default partition fails because the null value is passed to generatePartitionPath",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 143,
+            "trigger": "A dynamic insert with a null or empty string partition value creates 'p=__DEFAULT_PARTITION__'. Then SELECT from the table without pruning that partition away.",
+            "wrong_behavior": "The query fails with TableException 'Path should not be null or empty: null'. The whole table becomes unreadable once a default partition exists.",
+            "evidence": "getPartitions maps defaultPartName to null. toFullLinkedPartSpec only checks containsKey and copies the null. getPaths then calls PartitionPathUtils.generatePartitionPath, which calls escapePathName(e.getValue()) (PartitionPathUtils.java:88), and that throws on null (PartitionPathUtils.java:100-103). Nothing maps null back to defaultPartName.",
+            "confidence": 0.96
+          },
+          {
+            "title": "BulkWriter output format never closes the file stream",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 188,
+            "trigger": "Any insert using a format that provides a BulkWriter and no Encoder.",
+            "wrong_behavior": "close() calls only writer.flush() and writer.finish(). The FSDataOutputStream created in open() is leaked, one per file and per dynamic partition. On HDFS the file is renamed while still open, with its lease held and its tail possibly not durable. On object stores such as S3, data is only uploaded on close, so the file is missing or truncated and data is lost.",
+            "evidence": "open() passes path.getFileSystem().create(...) inline to factory.create and keeps no reference. BulkWriter.java:70-71 states finish() 'MUST NOT close the stream' and that closing is the invoker's responsibility. The sibling createEncoderOutputFormat does close its stream.",
+            "confidence": 0.96
+          },
+          {
+            "title": "Leftover staging directory is listed as a partition, breaking reads of tables with one partition key",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 112,
+            "trigger": "CREATE TABLE ... PARTITIONED BY (dt) with a single key, run one INSERT, then SELECT from the table. With two or more keys, the same happens when reading while a write is in progress, because .staging_x/cp-0 exists.",
+            "wrong_behavior": "The SELECT fails with 'Partition keys are: [dt], incomplete partition spec: {}', or with a missing-key exception in PartitionPruner when a partition filter is present. The staging directories also accumulate, one per translated insert, and are never removed.",
+            "evidence": "toStagingPath creates <table>/.staging_<ts> and never deletes it; FileSystemCommitter.commitSingleCheckpoint deletes only the cp-N child (FileSystemCommitter.java:117). HiveTableSink.java:178 calls fs.deleteOnExit, which is missing here. FileSystemTableSource.getPartitions uses searchPartSpecAndPaths(path, partitionKeys.size()), and listStatusRecursively (PartitionPathUtils.java:226) uses the raw fs.listStatus without hidden-file filtering. At level 1 '.staging_x' is added with an empty spec, and toFullLinkedPartSpec throws. The tests use only two partition keys, so they miss this.",
+            "confidence": 0.95
+          },
+          {
+            "title": "INSERT INTO (append) overwrites earlier data because data file names are identical across jobs",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 96,
+            "trigger": "Run two INSERT INTO statements into the same table or partition on the local file system, or on any file system whose rename replaces the target.",
+            "wrong_behavior": "The second insert replaces the first insert's files, so previously committed rows are silently lost even though overwrite=false.",
+            "evidence": "consumeDataStream does not set an OutputFileConfig, so the default empty prefix/suffix applies. PartitionTempFileManager.newFileName then gives 'cp-0-task-N-file-M' for every job, since CHECKPOINT_ID is always 0. PartitionLoader.renameFiles (lines 117-123) relies on fs.rename returning false when the destination exists, but LocalFileSystem.rename uses Files.move(..., REPLACE_EXISTING) and returns true (LocalFileSystem.java:288-289).",
+            "confidence": 0.9
+          },
+          {
+            "title": "Staging directory name is only a millisecond timestamp, so two sinks on the same table can share it",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 112,
+            "trigger": "Two inserts into the same path translated in the same millisecond: two buffered sqlUpdate INSERTs executed in one job, or two concurrent clients.",
+            "wrong_behavior": "Both sinks use the same .staging_<ts>/cp-0/task-N directories. Each task's open() deletes the other's task directory, and the first commit moves or deletes files of the other. Data is lost or the job fails.",
+            "evidence": "toStagingPath uses System.currentTimeMillis() with no random part and explicitly accepts an existing directory ('fs.exists(stagingDir) || fs.mkdirs(stagingDir)'). The PartitionTempFileManager constructor deletes taskTmpDir (line 85), and FileSystemCommitter deletes cp-0 after committing.",
+            "confidence": 0.6
+          },
+          {
+            "title": "DATE and TIME partition values are written as internal integers instead of date/time strings",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java",
+            "line": 87,
+            "trigger": "Dynamic insert into a table partitioned by a DATE column, e.g. DATE '2020-01-01', followed by SELECT ... WHERE dt = DATE '2020-01-01'.",
+            "wrong_behavior": "The directory is named 'dt=18262' instead of 'dt=2020-01-01'. Partition pruning parses '18262' as the year 18262, so the filter matches no partition and the rows are silently missing. A static insert with PARTITION(dt='2020-01-01') writes to a different directory for the same logical value.",
+            "evidence": "TypeGetterSetters.get returns row.getInt for DATE and TIME (lines 188-192), and generatePartValues uses field.toString(). PartitionPruner.convertPartitionFieldValue uses SqlDateTimeUtils.dateStringToUnixDate(v), which for a string without '-' sets y=parseInt(s), m=1, d=1 (SqlDateTimeUtils.java:1240-1246).",
+            "confidence": 0.88
+          },
+          {
+            "title": "INSERT OVERWRITE with an empty result leaves the old data in place",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 97,
+            "trigger": "INSERT OVERWRITE a non-partitioned table, or a fully static partition, with a query that returns no rows.",
+            "wrong_behavior": "The previous contents remain, although the overwrite should leave the table or partition empty.",
+            "evidence": "SingleDirectoryWriter creates its format only on the first write (SingleDirectoryWriter.java:62-65), and PartitionTempFileManager only deletes the task directory and never creates it. With no rows, cp-0 does not exist, so headCheckpoints returns nothing, commitSingleCheckpoint is not called, and PartitionLoader.overwrite never runs. The logic is in existing classes that this new sink relies on.",
+            "confidence": 0.6
+          },
+          {
+            "title": "A table path with a 'key=value' ancestor directory gives wrong partition specs",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 190,
+            "trigger": "'path' = '/data/region=eu/tbl' with PARTITIONED BY (dt), then an INSERT and a SELECT.",
+            "wrong_behavior": "On commit the spec becomes {region=eu, dt=...}, so files move to /data/region=eu/tbl/region=eu/dt=.... The one-level partition search then finds 'region=eu', which has no dt, and throws 'incomplete partition spec'.",
+            "evidence": "PartitionPathUtils.extractPartitionSpecFromPath walks all parents up to the root and collects every component that matches k=v (lines 127-139). collectPartSpecToPaths applies it to paths below <table>/.staging_x, and PartitionLoader.loadPartition builds the destination from the whole spec (lines 70-71). The new factory accepts any user path without limiting the walk to the table root.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Listing errors are swallowed, so a partitioned read silently returns no rows",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 107,
+            "trigger": "An IOException while listing partitions: a transient file system error, a permission error on one subdirectory, or a staging subdirectory deleted by a concurrent commit during the recursive listing.",
+            "wrong_behavior": "The partition list is empty, getInputFormat returns an empty CollectionInputFormat, and the query succeeds with zero rows instead of failing.",
+            "evidence": "PartitionPathUtils.getFileStatusRecurse catches IOException and returns new FileStatus[0], discarding all results (lines 204-209). The catch in FileSystemTableSource.getPartitions that should raise 'Fetch partitions fail.' therefore never sees it, and getInputFormat treats an empty list as an empty table.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Format factory lookup uses the runtime module's class loader, so formats in user jars are not found",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 137,
+            "trigger": "flink-table-blink is in Flink's lib directory and the FileSystemFormatFactory implementation is in the user jar or a SQL client --jar, loaded by a child class loader.",
+            "wrong_behavior": "The table fails with NoMatchingTableFactoryException even though the format is on the user classpath.",
+            "evidence": "createFormatFactory passes FileSystemTableFactory.class.getClassLoader(), and TableFactoryService.discoverFactories runs ServiceLoader with exactly that loader (lines 207-214). The connector lookup in TableFactoryUtil.findAndCreateTableSource passes no loader and uses the thread context class loader. Open step: not checked that the context class loader is the user loader in every deployment mode.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Tables with a computed column or a watermark are rejected",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 88,
+            "trigger": "CREATE TABLE ... (a INT, b AS a+1, ...) or with a WATERMARK clause and 'connector'='filesystem'.",
+            "wrong_behavior": "The factory is not matched, and the query fails with 'No factory supports all properties'.",
+            "evidence": "supportedProperties lists only schema.#.data-type and schema.#.name. CatalogTableImpl.toProperties writes the whole schema through putTableSchema, and TableFactoryService.filterBySupportedProperties rejects unknown keys. The sibling CsvTableSourceFactoryBase lists the expr and watermark keys (lines 98-102) and uses getPhysicalSchema (line 122). May be an intentional limitation.",
+            "confidence": 0.4
+          },
+          {
+            "title": "An empty static partition value fails instead of going to the default partition",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 264,
+            "trigger": "INSERT INTO t PARTITION (p='') SELECT ... for a string partition key.",
+            "wrong_behavior": "The job fails at runtime with 'Path should not be null or empty', while the same value inserted dynamically goes to the default partition.",
+            "evidence": "toPartialLinkedPartSpec copies the value unchanged. SingleDirectoryWriter.createFormat calls generatePartitionPath(staticPartitions), and escapePathName throws on an empty string (PartitionPathUtils.java:101-103). Only RowDataPartitionComputer applies defaultPartValue. Open step: not checked whether the SQL parser or validator rejects the empty literal earlier.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Encoder output format leaks the stream when flush fails",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 223,
+            "trigger": "output.flush() throws an IOException in close(), for example when the disk is full or the connection is lost.",
+            "wrong_behavior": "output.close() is skipped and the file handle or connection leaks on each failed attempt.",
+            "evidence": "close() runs 'this.output.flush(); this.output.close();' with no try/finally.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Passing all table properties as format properties could make the format factory lookup fail on unsupported keys",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 125,
+            "reason": "TableFactoryService.filterSupportedPropertiesFactorySpecific (lines 477-488) keeps only 'format.' keys, plus 'schema.' keys with schema derivation, for TableFormatFactory instances before checking support."
+          },
+          {
+            "title": "CollectionInputFormat is created with a null serializer",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 108,
+            "reason": "CollectionInputFormat uses the serializer only when the collection size is greater than 0, in both writeObject (line 87) and readObject (line 101). The list is always empty here."
+          },
+          {
+            "title": "applyPredicate does not remove handled predicates from the given list",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 248,
+            "reason": "PushFilterIntoTableSourceScanRule keeps a filter for all predicates left in the list (lines 123-131), so results stay correct with best-effort readers, and isFilterPushedDown prevents repeated application."
+          },
+          {
+            "title": "configurePartitionGrouping returning its input could break streaming inserts",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 284,
+            "reason": "StreamExecSinkRule calls configurePartitionGrouping(false) and throws only when true is returned (lines 56-58). BatchExecSinkRule passes true and adds the required sort (lines 60-63)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 21389,
+        "cache_read_input_tokens": 409003,
+        "cache_creation_input_tokens": 120272,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 21389,
+            "cacheReadInputTokens": 409003,
+            "cacheCreationInputTokens": 120272,
+            "webSearchRequests": 0,
+            "costUSD": 1.4718046,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5195,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 120272,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.4718046,
+        "estimated_cost_usd": null,
+        "duration_s": 158.781
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "TypeGetterSetters.get has no null check. BinaryRow.getInt reads the zeroed slot, and GenericRow.getInt unboxes null. Reached by any partitioned insert containing nulls."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C7",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "getPartitions maps the default name to null, toFullLinkedPartSpec keeps it, and escapePathName throws on null."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1",
+              "statements-C4",
+              "runtime-C6"
+            ],
+            "decision": "report",
+            "reason": "The committer deletes only cp-N, and listStatusRecursively does not filter hidden directories. The leftover staging directory therefore becomes a partition with an empty spec. Creating the directory during planning or EXPLAIN is another trigger of the same leftover-directory problem, so it is merged here."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C2",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "File names are identical for every job. LocalFileSystem.rename uses REPLACE_EXISTING and returns true, so the _copy_ fallback in PartitionLoader never runs."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "The BulkWriter.finish Javadoc says the invoker must close the stream. The new output format keeps no reference to it and never closes it."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C4"
+            ],
+            "decision": "report",
+            "reason": "StreamExecSink accepts any AppendStreamTableSink. FileSystemOutputFormat commits only in finalizeGlobal, and its task temp directory is deleted on open."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "DATE is read as an int and stringified. PartitionPruner parses the value with dateStringToUnixDate, which treats a string without hyphens as a year, so the filter silently misses the rows."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "statements-C11"
+            ],
+            "decision": "report",
+            "reason": "createFormatFactory passes the runtime jar's own class loader, and discoverFactories uses exactly that loader. runtime-blink is bundled in the uber jar, so formats in user jars are invisible."
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "statements-C12"
+            ],
+            "decision": "report",
+            "reason": "DescriptorProperties emits expr and watermark keys. supportedProperties omits them and filterBySupportedProperties rejects unknown keys. The CSV sibling lists them and uses the physical schema."
+          },
+          {
+            "ids": [
+              "contracts-C10",
+              "runtime-C5",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "The name is only a millisecond timestamp and an existing directory is accepted. PartitionTempFileManager deletes the shared task directory on open, so a collision silently loses data."
+          },
+          {
+            "ids": [
+              "runtime-C8",
+              "statements-C9"
+            ],
+            "decision": "report",
+            "reason": "extractPartitionSpecFromPath walks up to the root. The new metastore always returns Optional.empty, so loadPartition builds the destination from the whole spec, including components of the user's table path."
+          },
+          {
+            "ids": [
+              "runtime-C9",
+              "statements-C10"
+            ],
+            "decision": "report",
+            "reason": "getFileStatusRecurse turns any IOException into an empty array. The new source treats that as an empty table, so its own 'Fetch partitions fail.' handler never sees listing errors."
+          },
+          {
+            "ids": [
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "SingleDirectoryWriter creates files only on the first record. With no cp-0 directory, headCheckpoints is empty and PartitionLoader.overwrite never runs. The new factory documents INSERT OVERWRITE support, and the result is silently wrong."
+          },
+          {
+            "ids": [
+              "runtime-C10",
+              "statements-C14"
+            ],
+            "decision": "drop",
+            "reason": "This needs a failing flush, which already fails the task. In the task thread the file system safety net closes the stream, so only a small leak in a rare chained-source failure remains."
+          },
+          {
+            "ids": [
+              "statements-C13"
+            ],
+            "decision": "drop",
+            "reason": "An explicit empty static partition value fails with a clear error from escapePathName and is easy to avoid. No data is corrupted."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "statements-D3"
+            ],
+            "decision": "drop",
+            "reason": "The source stores a copy of the predicates and leaves the given list untouched, so per the cited rule code the planner keeps the Filter above the scan. I found nothing that contradicts the dismissal."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "Service files are merged by the ServicesResourceTransformer cited in the root pom. I found no evidence of a defect."
+          },
+          {
+            "ids": [
+              "contracts-D3"
+            ],
+            "decision": "drop",
+            "reason": "The specialist cites CatalogTableImpl.toProperties as emitting no partition keys, and the partitioned table tests depend on this matching. I found no evidence of a defect."
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The CollectionInputFormat constructor accepts a null serializer, and it is used only per element. The collection is always empty here."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "ExecutionGraph calls finalizeOnMaster, and InputOutputFormatVertex forwards it to FinalizeOnMaster formats when the job finishes."
+          },
+          {
+            "ids": [
+              "runtime-D3",
+              "statements-D4"
+            ],
+            "decision": "drop",
+            "reason": "BatchExecSinkRule adds the sort collation when grouping is enabled. The streaming rule is cited as passing false, so the grouped writer is not used on unsorted input."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "filterSupportedPropertiesFactorySpecific keeps only format and schema keys for TableFormatFactory instances."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "NULL column values are written as 0/false/empty or throw an NPE in partitioned inserts",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java",
+            "line": 107,
+            "failure": "Insert a row with a NULL column into a partitioned filesystem table. `projectColumnsToWrite` and `generatePartValues` (line 86) call `TypeGetterSetters.get`, which never checks `isNullAt`. For a `BinaryRow` (e.g. after the shuffle/sort for dynamic partitions), a NULL INT is read as 0, so data columns are silently corrupted and a NULL partition value goes to `p=0` instead of the default partition. For a `GenericRow`, unboxing the null primitive throws a NullPointerException.",
+            "fix": "Check `in.isNullAt(index)` before both `TypeGetterSetters.get` calls and use null in that case."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Leftover `.staging_*` directory is read as a partition and breaks single-key partitioned tables",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 112,
+            "failure": "Create a table partitioned by one column, run (or just EXPLAIN) an INSERT, then SELECT from it. `toStagingPath` creates `<table>/.staging_<ts>` during planning, and the committer deletes only its `cp-0` child, so the directory stays. `FileSystemTableSource.getPartitions` lists directories without filtering hidden ones, so it returns an empty spec for the staging directory. The read then fails with 'incomplete partition spec: {}', or with a missing key in `PartitionPruner` when a partition filter is used; tables with two keys fail the same way while `.staging_x/cp-0` exists.",
+            "fix": "Skip hidden directories when listing partitions (use `listStatusWithoutHidden` in `listStatusRecursively`). Also delete the staging directory after commit, or at least register `deleteOnExit` as `HiveTableSink` does."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "A second INSERT INTO replaces the files of the first on the local file system",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 98,
+            "failure": "Run two append inserts into the same table or partition on a `file://` path. The builder gets no `OutputFileConfig`, so every job produces the same names, such as `cp-0-task-0-file-0`. `PartitionLoader.renameFiles` avoids collisions only when `fs.rename` returns false, but `LocalFileSystem.rename` uses `REPLACE_EXISTING` and returns true. The rows of the first insert are silently lost although overwrite is false.",
+            "fix": "Set an `OutputFileConfig` with a unique prefix per job, e.g. `\"part-\" + UUID.randomUUID()`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Bulk writer output format never closes its file stream",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 187,
+            "failure": "Any insert with a format that provides a `BulkWriter` is affected. `open()` passes the created stream directly to `factory.create` and keeps no reference, and `close()` calls only `flush()` and `finish()`. The `BulkWriter.finish` contract says it must not close the stream and that the invoker has to. One stream leaks per file, and on file systems that publish data on close, the file can be missing or incomplete when it is committed.",
+            "fix": "Keep the `FSDataOutputStream` in a field and close it after `writer.finish()`, in a finally block."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Selecting from a table that contains the default partition fails",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 145,
+            "failure": "Insert a row with an empty or null string partition value, which creates `p=__DEFAULT_PARTITION__`, then SELECT without pruning that partition. `getPartitions` maps the default name to null, and `getPaths` passes that null to `PartitionPathUtils.generatePartitionPath`. `escapePathName` then throws 'Path should not be null or empty: null'. One such row makes every full scan of the table fail.",
+            "fix": "Map null values back to `defaultPartName` before generating the partition path, e.g. in `toFullLinkedPartSpec`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Streaming inserts are accepted but never commit on unbounded input and lose data on recovery",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 107,
+            "failure": "In streaming mode, INSERT INTO a filesystem table from an unbounded source. The planner accepts the sink because it is an `AppendStreamTableSink`, but `FileSystemOutputFormat` commits only in `finalizeGlobal` when the whole job finishes. The data stays in `.staging_*` and the table remains empty without any error. With checkpointing, a restart resumes the source from its offset while `open()` deletes the task's staging directory, so rows written before the checkpoint are lost.",
+            "fix": "Reject this sink for unbounded/streaming execution with a clear error until a checkpoint-aware streaming writer exists, or use such a writer in streaming mode."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Dynamic DATE/TIME partition values are written as internal integers",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/RowDataPartitionComputer.java",
+            "line": 87,
+            "failure": "Dynamically insert `DATE '2020-01-01'` into a table partitioned by a DATE column. `TypeGetterSetters.get` returns the epoch-day int, and `toString()` creates `dt=18262` instead of `dt=2020-01-01`. `PartitionPruner` parses '18262' as a year, so `WHERE dt = DATE '2020-01-01'` silently returns no rows. A static insert into `dt='2020-01-01'` also writes to a different directory for the same day.",
+            "fix": "Convert the internal value to its SQL string or external form by logical type (DATE, TIME, TIMESTAMP) before building the partition value."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Staging directory can be shared by two inserts, which then delete each other's files",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 112,
+            "failure": "Two inserts into the same table path are planned in the same millisecond, either by concurrent clients or as two sinks in one job. The staging name is only `System.currentTimeMillis()`, and an existing directory is accepted as success. Both sinks then use the same `cp-0/task-N` directory, which `PartitionTempFileManager` deletes on open and the first committer removes completely. Rows are silently lost or the job fails.",
+            "fix": "Add a random UUID to the staging directory name."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Table paths containing a `key=value` directory are committed to the wrong location",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 103,
+            "failure": "Use a partitioned table with `'path'='/data/region=eu/t'` and insert into it. The committer extracts the partition spec by walking the staging path up to the root, so the spec also contains `region=eu`. This metastore's `getPartition` always returns empty, so `PartitionLoader` builds the target from the whole spec and moves files to `/data/region=eu/t/region=eu/dt=...`. Later reads list the wrong directory level and fail with an incomplete partition spec.",
+            "fix": "Extract only the last `partitionNumber` path components in `searchPartSpecAndPaths`, or restrict the spec to the table's partition keys."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "IO errors while listing partitions return an empty result instead of failing",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 191,
+            "failure": "A transient file system error, a permission error, or a directory removed by a concurrent commit occurs while `getPartitions` lists the table. `PartitionPathUtils.getFileStatusRecurse` catches the IOException and returns an empty array, so the 'Fetch partitions fail.' handler here never sees it. `getInputFormat` treats the empty list as an empty table. The query succeeds with zero rows.",
+            "fix": "Let the listing helper propagate IOException to this method, and treat only a non-existing table path as empty."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "INSERT OVERWRITE with an empty result keeps the old data",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 104,
+            "failure": "Run INSERT OVERWRITE on a non-partitioned table or a fully static partition with a query that returns no rows. `SingleDirectoryWriter` creates a file only on the first record, so no `cp-0` directory exists in staging. `commitUpToCheckpoint` then finds nothing to commit and `PartitionLoader.overwrite` never runs. The previous contents stay visible although the statement succeeded.",
+            "fix": "When overwrite is set and the target is non-partitioned or fully static, clear the target directory at commit even if there are no staged files."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Formats in user jars are not found because the runtime's class loader is used",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 141,
+            "failure": "The Blink table jar is in Flink's `lib/` and the `FileSystemFormatFactory` implementation is in the user jar or a SQL client `--jar`. `createFormatFactory` passes `FileSystemTableFactory.class.getClassLoader()`, and `TableFactoryService` runs the ServiceLoader with only that parent loader. The table then fails with `NoMatchingTableFactoryException` even though the format is on the user classpath.",
+            "fix": "Call `TableFactoryService.find` without a class loader, or pass `Thread.currentThread().getContextClassLoader()`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Tables with computed columns or watermarks are rejected",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 90,
+            "failure": "Create a filesystem table with a computed column (`b AS a + 1`) or a WATERMARK clause and use it. The catalog table properties contain `schema.#.expr` and `schema.watermark.#.*`, but `supportedProperties` lists only the name and data type. The factory lookup fails with 'No factory supports all properties', although the DDL is valid and the CSV factory supports these keys.",
+            "fix": "Add the expr and watermark keys to `supportedProperties`, and pass `TableSchemaUtils.getPhysicalSchema(...)` to the source and sink."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 13944,
+        "cache_read_input_tokens": 500004,
+        "cache_creation_input_tokens": 108557,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 14740,
+            "cacheReadInputTokens": 500004,
+            "cacheCreationInputTokens": 108557,
+            "webSearchRequests": 0,
+            "costUSD": 1.2633048,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2705,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 108557,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.2633048,
+        "estimated_cost_usd": null,
+        "duration_s": 295.991
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:33:32.840829+00:00"
+}
