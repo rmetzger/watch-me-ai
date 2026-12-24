@@ -1,9 +1,12 @@
 import json
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+import flink_reviewer.eval.runner as runner_mod
 from flink_reviewer.eval.backends import (
     AgyEvalBackend,
     ClaudeCodeEvalBackend,
@@ -439,3 +442,140 @@ def test_report_rejects_mixed_variant_hashes_and_judge_models() -> None:
                 _row(sample_id="B", judge_model="claude-opus-5-6"),
             ]
         )
+
+
+def test_eval_runner_sample_level_concurrency(tmp_path: Path) -> None:
+    repo, parent, intro, _ = _init_temp_repo(tmp_path)
+    root = _make_project(tmp_path, intro, "FLINK-99999")
+    _make_project(tmp_path, intro, "FLINK-99998")
+
+    eval_set = EvalSet(
+        name="mini-concurrent",
+        samples=[
+            EvalSample(
+                id="FLINK-99999",
+                subsystem="runtime",
+                introducing_sha=intro,
+                parent_sha=parent,
+            ),
+            EvalSample(
+                id="FLINK-99998",
+                subsystem="runtime",
+                introducing_sha=intro,
+                parent_sha=parent,
+            ),
+        ],
+    )
+    variant = VariantConfig(
+        name="v-test",
+        skill="s",
+        skill_path="eval/skills/s.md",
+        model="claude-sonnet-5-6",
+    )
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    review_workdirs: list[Path] = []
+    lock = threading.Lock()
+
+    class _BarrierBackend(_FakeBackend):
+        def run(self, request: EvalRequest) -> EvalResult:
+            if request.json_schema is None:
+                with lock:
+                    review_workdirs.append(request.workdir)
+                # Proves both sample reviews execute concurrently.
+                barrier.wait()
+            return super().run(request)
+
+    run_dir = tmp_path / "run-concurrent"
+    ledger = tmp_path / "ledger.jsonl"
+    results = run_eval(
+        root=root,
+        repo=repo,
+        eval_set=eval_set,
+        variants=[variant],
+        backend=_BarrierBackend(),
+        run_dir=run_dir,
+        ledger_path=ledger,
+        concurrency=2,
+    )
+
+    assert len(results) == 2
+    assert len(review_workdirs) == 2
+    assert review_workdirs[0] != review_workdirs[1]
+    assert {r.sample_id for r in load_run_results(run_dir)} == {"FLINK-99999", "FLINK-99998"}
+    ledger_entries = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+    assert len(ledger_entries) == 2
+    assert {e["sample_id"] for e in ledger_entries} == {"FLINK-99999", "FLINK-99998"}
+
+
+def test_eval_runner_cancels_pending_samples_on_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, parent, intro, _ = _init_temp_repo(tmp_path)
+    sample_ids = ["FLINK-99991", "FLINK-99992", "FLINK-99993", "FLINK-99994"]
+    root = _make_project(tmp_path, intro, sample_ids[0])
+    for sid in sample_ids[1:]:
+        _make_project(tmp_path, intro, sid)
+
+    eval_set = EvalSet(
+        name="mini-interrupt",
+        samples=[
+            EvalSample(id=sid, subsystem="runtime", introducing_sha=intro, parent_sha=parent)
+            for sid in sample_ids
+        ],
+    )
+    variant = VariantConfig(
+        name="v-test",
+        skill="s",
+        skill_path="eval/skills/s.md",
+        model="claude-sonnet-5-6",
+    )
+
+    both_started = threading.Event()
+    release_workers = threading.Event()
+    started_reviews = 0
+    lock = threading.Lock()
+    shutdown_calls: list[tuple[bool, bool]] = []
+
+    class _TrackingPool(ThreadPoolExecutor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+            # Cancel queued work immediately before releasing active workers so queued
+            # samples are guaranteed to stay unstarted if cancel_futures=True.
+            super().shutdown(wait=False, cancel_futures=cancel_futures)
+            release_workers.set()
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def _interrupting_as_completed(_futures: list[object]) -> object:
+        assert both_started.wait(timeout=5.0)
+        raise KeyboardInterrupt()
+
+    class _BlockingBackend(_FakeBackend):
+        def run(self, request: EvalRequest) -> EvalResult:
+            nonlocal started_reviews
+            if request.json_schema is None:
+                with lock:
+                    started_reviews += 1
+                    if started_reviews == 2:
+                        both_started.set()
+                assert release_workers.wait(timeout=5.0)
+            return super().run(request)
+
+    monkeypatch.setattr(runner_mod, "ThreadPoolExecutor", _TrackingPool)
+    monkeypatch.setattr(runner_mod, "as_completed", _interrupting_as_completed)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_eval(
+            root=root,
+            repo=repo,
+            eval_set=eval_set,
+            variants=[variant],
+            backend=_BlockingBackend(),
+            run_dir=tmp_path / "run-interrupt",
+            skip_judge=True,
+            ledger_path=tmp_path / "ledger.jsonl",
+            concurrency=2,
+        )
+
+    assert shutdown_calls == [(True, True)]
+    assert started_reviews == 2

@@ -4,7 +4,7 @@
 
 | Variant | Skill | Model | Hash | Samples | Caught | Partial | Missed | Recall (mean ± spread) | Findings / review | Noise / review | Avg tokens | Avg cost / review | Total cost | Avg time |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `custom-flink-sonnet-5-6` | `custom-flink-review` | `claude-sonnet-5-6` | `6337f4182c5f` | 100/100 | 64 | 13 | 23 | 64.0% | 4.1 | 0.8 | 380,206 | $0.349 | $34.93 | 64.8s |
+| `custom-flink-sonnet-5-6` | `custom-flink-review` | `claude-sonnet-5-6` | `6337f4182c5f` | 100/100 | 66 | 13 | 21 | 66.0% | 4.1 | 0.8 | 375,036 | $0.347 | $34.66 | 64.7s |
 
 ## Per-Sample Verdict Matrix
 
@@ -32,7 +32,7 @@
 | `FLINK-32110` | dev | `python` | caught ($0.63) |
 | `FLINK-32411` | dev | `runtime` | caught ($0.30) |
 | `FLINK-32490` | dev | `table` | partial ($0.30) |
-| `FLINK-32569` | dev | `table` | partial ($0.46) |
+| `FLINK-32569` | dev | `table` | partial ($0.12) |
 | `FLINK-32680` | dev | `datastream` | caught ($0.16) |
 | `FLINK-32876` | dev | `runtime` | caught ($0.20) |
 | `FLINK-32882` | dev | `runtime` | caught ($0.31) |
@@ -41,7 +41,7 @@
 | `FLINK-33523` | dev | `table-planner` | caught ($0.38) |
 | `FLINK-33532` | dev | `network` | partial ($0.28) |
 | `FLINK-33960` | dev | `runtime` | caught ($0.40) |
-| `FLINK-34051` | dev | `checkpoint` | missed ($0.13) |
+| `FLINK-34051` | dev | `checkpoint` | caught ($0.33) |
 | `FLINK-34063` | dev | `state` | caught ($0.21) |
 | `FLINK-34066` | dev | `table-runtime` | partial ($0.34) |
 | `FLINK-34100` | dev | `table-runtime` | missed ($0.58) |
@@ -72,7 +72,7 @@
 | `FLINK-36856` | dev | `runtime` | missed ($0.32) |
 | `FLINK-36859` | dev | `runtime` | partial ($0.40) |
 | `FLINK-36994` | dev | `table-planner` | missed ($0.44) |
-| `FLINK-37098` | dev | `table` | missed ($0.56) |
+| `FLINK-37098` | holdout | `table` | caught ($0.43) |
 | `FLINK-37133` | dev | `table` | caught ($0.31) |
 | `FLINK-37183` | dev | `clients` | caught ($0.22) |
 | `FLINK-37301` | holdout | `state/forst` | missed ($0.59) |

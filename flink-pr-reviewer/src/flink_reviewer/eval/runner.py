@@ -373,7 +373,8 @@ def run_eval(
             # If only one sample is selected, fan out across variants; otherwise fan out across
             # samples so single-variant runs scale with --concurrency too.
             if concurrency > 1 and len(samples) == 1 and len(jobs) > 1:
-                with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                pool = ThreadPoolExecutor(max_workers=concurrency)
+                try:
                     futures = [
                         pool.submit(
                             _run_one,
@@ -390,6 +391,11 @@ def run_eval(
                     ]
                     for fut in as_completed(futures):
                         sample_results.append(fut.result())
+                except BaseException:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
             else:
                 for variant, v_hash, skill_path, r in jobs:
                     sample_results.append(
@@ -407,10 +413,16 @@ def run_eval(
         return sample_results
 
     if concurrency > 1 and len(samples) > 1:
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        pool = ThreadPoolExecutor(max_workers=concurrency)
+        try:
             futures = [pool.submit(_run_sample, sample) for sample in samples]
             for fut in as_completed(futures):
                 all_results.extend(fut.result())
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
     else:
         for sample in samples:
             all_results.extend(_run_sample(sample))

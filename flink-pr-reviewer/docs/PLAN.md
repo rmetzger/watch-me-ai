@@ -592,7 +592,7 @@ step is a variant measured against the smoke set.
       Anthropic's code-review plugin, industry papers
 - [x] Eval harness v1 for historical escaped bugs (`src/flink_reviewer/eval/`,
       `eval/sets/bugs_10.toml` smoke set, `eval/sets/bugs_100.toml` 100-bug set
-      with 21 holdout + 79 dev mined 1:1 via git blame, isolated `eval/truth/*.json`,
+      with 22 holdout + 78 dev mined 1:1 via git blame, isolated `eval/truth/*.json`,
       3 review skills, 9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
       `gemini-helium-high`, pinned `claude-sonnet-5-6` judge, hash-based
       caching, `runs/ledger.jsonl`, `flink-reviewer eval`). Baseline run on
@@ -609,12 +609,12 @@ step is a variant measured against the smoke set.
       - `mattpocock-gemini-helium-high`: 40.0% recall (4C/3P/3M, 1/4 holdout), 13.2 noise/rev, 516k tok, 205.9s
 - [x] 100-bug run on `bugs_100` with `custom-flink-sonnet-5-6` using isolated
       shallow checkouts (`eval/runs/20261224-bugs_100-sonnet/report.md`,
-      `repeat=1`, 100/100 valid, review cost `$34.93` + judge `$1.67` = `$36.60`,
+      `repeat=1`, 100/100 valid, review cost `$34.66` + judge `$1.67` = `$36.34`,
       39m36s wall time at `--concurrency 4`):
-      - Overall: 64.0% recall (64C/13P/23M), 4.12 findings/rev, 0.84 noise/rev,
-        380k tok/rev, `$0.349`/rev mean (`$0.328` median, `$0.526` p90), 64.8s mean
-      - Holdout (21 bugs, 2024-07 to 2026-09): 71.4% recall (15C/2P/4M)
-      - Dev (79 bugs): 62.0% recall (49C/11P/19M)
+      - Overall: 66.0% recall (66C/13P/21M), 4.10 findings/rev, 0.82 noise/rev,
+        375k tok/rev, `$0.347`/rev mean (`$0.328` median, `$0.526` p90), 64.7s mean
+      - Holdout (22 bugs, 2024-07 to 2026-09): 72.7% recall (16C/2P/4M)
+      - Dev (78 bugs): 64.1% recall (50C/11P/17M)
       - `bugs_10` subset under isolated checkouts: 80.0% recall (8C/2P/0M),
         matching the earlier run
 - [ ] Finish 100-bug run with `custom-flink-opus-5-6` (`eval/runs/20261224-bugs_100-opus/`,
