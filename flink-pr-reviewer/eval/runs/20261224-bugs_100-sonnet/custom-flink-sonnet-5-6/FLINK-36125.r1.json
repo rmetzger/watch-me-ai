@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36125",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "01560a154fba41af4a9354da2588f78ea98089b7",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `01560a15` (FLINK-32071: snapshot manager for merged checkpoint files)\n\nI found one blocking bug, one major bug and four minor issues. This is a static review of the diff plus the related `flink-core` file system code. I ran no tests, because shell access was denied.\n\nThe new classes have no production callers yet, so these problems will surface when the follow-up tickets wire them in.\n\n### BLOCKING\n\n**1. Every returned file is closed, and deleted if unreferenced, right after it is pooled**\n`WithinCheckpointFileMergingSnapshotManager.returnPhysicalFileForNextReuse`\n\n- **Mechanism:** `putIfAbsent` returns `null` when the insert succeeds. `current != physicalFile` is then true, so `physicalFile.close()` runs on the file that was just pooled.\n- **Effect on reuse:** the next `getOrCreatePhysicalFileForCheckpoint` returns a closed file whose `getOutputStream()` is `null`, so file merging fails for the first writer that reuses it.\n- **Effect on disk:** if no `LogicalFile` references it yet (ref count 0), `close()` → `deleteIfNecessary()` also deletes the file.\n- **Why the test passes:** `file5 == file1` and `file9 == file6` are checked with `equals`, which compares only the path. Nothing checks that the reused file is still usable.\n- **Fix:** close only when a different file already holds the slot: `if (current != null && current != physicalFile)`. Add `isOpen()` and `!isDeleted()` assertions on the reused files.\n\nFixing this exposes a second problem in the same method. The file is published to the pool *before* `os.sync()`, so another thread can take it and write, or close it, while it is still being synced. A failed `sync()` also leaves the broken file in the pool. Sync first, then call `putIfAbsent`.\n\n### MAJOR\n\n**2. `initFileSystem` is neither thread-safe nor failure-safe**\n`FileMergingSnapshotManagerBase.initFileSystem`\n\nThe manager is shared by all subtasks of a task on a TaskManager, and the method is documented as callable several times. However, `fileSystemInitiated = true` is set before `createManagedDirectory()` runs and before `managedExclusiveStateDir` is assigned, and there is no synchronization.\n\n- **Race:** subtask B sees the flag while subtask A is still in `mkdirs`, and returns early. B's `getManagedDir(..., EXCLUSIVE)` returns `null`, and `createPhysicalFile` throws \"directory may have not been created\".\n- **Failure:** if `createManagedDirectory` throws, the flag stays `true`. Later calls appear to succeed, but `managedExclusiveStateDir` stays `null` for good.\n\n**Fix:** synchronize the method, and set the flag only after the directory has been created and assigned.\n\n### MINOR\n\n**3. `PhysicalFile` close and delete can race** (`close` / `innerClose` / `deleteIfNecessary`)\n- `innerClose()` changes `closed` and `outputStream` outside the monitor that `deleteIfNecessary()` uses.\n- A concurrent `decRefCount()` can see `closed == true` and delete the file while `outputStream.close()` is still running. On some file systems, finishing that close afterwards could recreate the file and leak it.\n- If `outputStream.close()` throws in `innerClose()`, `deleteIfNecessary()` is skipped, so a file with ref count 0 is never cleaned up.\n- **Fix:** run the whole close-and-delete sequence under one lock, and attempt deletion even when closing fails.\n\n**4. File creation happens under the pool-wide lock** (`getOrCreatePhysicalFileForCheckpoint`)\n`createPhysicalFile` does remote I/O, with up to 10 attempts, inside `synchronized (writablePhysicalFilePool)`. One slow create blocks every subtask's get and return. Only the `remove` needs the lock.\n\n**5. `close()` doesn't release pooled streams** (`FileMergingSnapshotManagerBase.close`)\nThe method is empty. Once finding 1 is fixed, files left in `writablePhysicalFilePool` keep their streams open after the manager is closed. Drain the pool and close each file.\n\n**6. Logical file offsets and lengths are `int`** (`LogicalFile`, `createLogicalFile`)\n`PhysicalFile` tracks its size as a `long`, and this mode sets no file size limit. A merged file over 2 GiB can't be addressed correctly, so use `long` for `startOffset` and `length`.\n\n`PhysicalFile` also overrides `equals` without `hashCode`, so equal instances would misbehave in hash-based collections. Add `hashCode()` based on `filePath`.",
+  "review_usage": {
+    "input_tokens": 6,
+    "output_tokens": 4181,
+    "cache_read_input_tokens": 114604,
+    "cache_creation_input_tokens": 33851,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 4181,
+        "cacheReadInputTokens": 114604,
+        "cacheCreationInputTokens": 33851,
+        "webSearchRequests": 0,
+        "costUSD": 0.18868639999999998,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1869,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 33851,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.18868639999999998,
+    "estimated_cost_usd": null,
+    "duration_s": 28.641
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.96,
+    "matched_excerpt": "",
+    "reasoning": "The real bug is in LogicalFile: a plain, non-atomic `discarded` boolean lets concurrent calls both pass the check and discard the same logical file twice, decrementing the physical file's reference count twice. The review never mentions the LogicalFile discard path or its `discarded` flag. Finding 3 is a concurrency issue in PhysicalFile close/delete, a different race in a different class. It mentions `decRefCount()` only as a trigger racing with close, not as being called twice. The only LogicalFile comment concerns using `int` for offsets and lengths.\n\nThe count of 8 findings is the closed-on-return bug, publishing before sync, initFileSystem, the close/delete race, file creation under the lock, the empty close(), int offsets and the missing hashCode. The int-offset and hashCode items are judged as speculative or minor noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 785,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2817,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 785,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2817,
+          "webSearchRequests": 0,
+          "costUSD": 0.0194001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 326,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2817,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0194001,
+      "estimated_cost_usd": null,
+      "duration_s": 5.921
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "bc0bf7dcf2af",
+  "scoring_hash": "f4748435f6c5",
+  "timestamp": "2026-12-24T11:42:12.419850+00:00"
+}

@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36859",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "f1ecb9e4701d612050da54589a8f561857debf34",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "**Review of `f1ecb9e4` (FLINK-35030, Epoch Manager).** These findings come from reading the code. Bash was denied, so I didn't run any tests or a reproduction.\n\n## BLOCKING\n\n### 1. A watermark that fires an async timer can crash the task\n`EpochManager.tryFinishInQueue` and `Epoch.tryFinish` (`EpochManager.java`)\n\n`tryFinish()` sets the status to `FINISHED` and runs `action` while the epoch is still at the head of `outputQueue`. The action can re-enter `tryFinishInQueue()`:\n\n1. A watermark arrives. The epoch is closed and queued, and a new active epoch is created.\n2. The action runs `processWatermark`, then `timeServiceManager.advanceWatermark`, then `InternalTimerServiceAsyncImpl`.\n3. For each timer, the service calls `buildContext` (in the new active epoch), `syncPointRequestWithCallback` and `release()`.\n4. If the key is free, the sync point completes immediately. `release()` then reaches `disposeContext` and `completeOneRecord`, and the new epoch's count drops to 0.\n5. The nested `tryFinishInQueue()` sees the head is already `FINISHED` and pops it.\n6. The outer loop then calls `outputQueue.pop()` on an empty list and throws `NoSuchElementException`.\n\nThis happens whether the action is started from `switchActiveEpoch` (nothing in flight) or from `completeOneRecord`. The wrapper in `processNonRecord` only catches exceptions thrown by the action, not by this `pop()`. With more epochs queued (`PARALLEL_BETWEEN_EPOCH`), the outer `pop()` would instead discard an unfinished epoch, and its watermark would be lost.\n\n**Fix:** `poll()` the epoch off the queue before running its action. Also add a reentrancy guard, so a nested call can't run a later epoch's action while the current one is still running. Add a test where the non-record action creates and completes a record.\n\n## MAJOR\n\n### 2. The epoch action runs before the last record has released its key\n`AsyncExecutionController.disposeContext`\n\n`epochManager.completeOneRecord(...)` is the first statement, ahead of `keyAccountingUnit.release` and `inFlightRecordNum.decrementAndGet()`. When the last record of an epoch finishes, the watermark action therefore runs while that record still holds its key.\n\nIf a timer fired by this watermark has the same key (common for keyed timers), `tryOccupyKey` fails and the timer goes to the blocking buffer. The action carries on to `output.emitWatermark(mark)`. The timer callback only runs after `disposeContext` resumes, so its output follows the watermark and can be treated as late downstream.\n\n**Fix:** call `completeOneRecord` at the end of `disposeContext`, after the key is released, the count is decremented and the next blocked request is activated. Timer callbacks that do real async state access can still finish after the watermark is emitted. If the watermark must follow all timer output, drain between `advanceWatermark` and `emitWatermark`.\n\n## MINOR\n\n### 3. V2 idle-status handling skips subclass `processWatermark` overrides\n`AbstractAsyncStateStreamOperatorV2.processWatermarkStatus`\n\nThe lambda calls `super.processWatermark(...)`, which goes straight to `AbstractStreamOperatorV2`. The base `processWatermarkStatus` calls `processWatermark` virtually. So when an input going idle advances the combined watermark, a subclass override is silently skipped, although it still runs for ordinary watermarks. I found no production subclass affected today.\n\n**Fix:** move the advance-and-emit logic into a helper that calls the overridable hook without opening a second epoch.\n\n### 4. Two-input V1 watermark status bypasses the epoch manager\n`AbstractAsyncStateStreamOperator`\n\nOnly `processWatermarkStatus(WatermarkStatus)` is overridden. `processWatermarkStatus1` and `processWatermarkStatus2` are `final` in `AbstractStreamOperator` and call a private method, so they never reach the override. If a status change doesn't advance the watermark, `output.emitWatermarkStatus` runs immediately. An `IDLE` status can then overtake output from records that are still in flight.\n\n**Fix:** route the two-input status path through `processNonRecord` as well, for example with a protected hook in the base class.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 10283,
+    "cache_read_input_tokens": 308190,
+    "cache_creation_input_tokens": 67339,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 10283,
+        "cacheReadInputTokens": 308190,
+        "cacheCreationInputTokens": 67339,
+        "webSearchRequests": 0,
+        "costUSD": 0.40302899999999997,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5056,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 67339,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.40302899999999997,
+    "estimated_cost_usd": null,
+    "duration_s": 67.047
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.68,
+    "matched_excerpt": "release() then reaches disposeContext and completeOneRecord, and the new epoch's count drops to 0. The nested tryFinishInQueue() sees the head is already FINISHED and pops it.",
+    "reasoning": "The real bug is that completeOneRecord triggers the epoch-finishing logic whenever any epoch's ongoing count reaches zero, including the still-active epoch. The fix adds an `epoch != activeEpoch` guard, which prevents wrong epoch and watermark firing.\n\nFinding 1 reaches this code path. It notes that the new active epoch's count drops to 0, which calls tryFinishInQueue, and that this can pop the wrong epoch, lose a watermark or crash with NoSuchElementException.\n\nHowever, it blames reentrancy: the action runs while the finished epoch is still at the head of the queue. It never says that the active epoch reaching zero should not trigger finishing. Its proposed fix (poll before running the action, plus a reentrancy guard) does not add that check. This is the right area and a closely related symptom, but not the stated root cause.\n\nOf the other findings, the subclass-override one is largely speculative, since the review says no production subclass is affected.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1275,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2638,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1275,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2638,
+          "webSearchRequests": 0,
+          "costUSD": 0.023584100000000004,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 715,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2638,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.023584100000000004,
+      "estimated_cost_usd": null,
+      "duration_s": 9.039
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "facf15aea7e9",
+  "scoring_hash": "a06b49491b72",
+  "timestamp": "2026-12-24T11:36:28.096165+00:00"
+}

@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-35522",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "7129c2ee09ce7eb3959ce88383b5d8ea0987fcf5",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found 5 issues. The most serious is a likely hang in `HybridSource`, and it doesn't depend on speculative execution. These come from reading the source. Bash was denied, so I worked from the diff you supplied and ran no git commands or tests.\n\n### BLOCKING\n\n**1. Split requests are silently dropped after a `HybridSource` switches sources**\n`SourceCoordinator.java`, `handleRequestSplitEvent` (~l.503–507); `SourceCoordinatorContext.java`, `signalNoMoreSplits` / `subtaskHasNoMoreSplits`\n\n- **Cause:** the new per-subtask flag is only cleared by `subtaskReset`. It assumes `NoMoreSplits` is final, but in `HybridSource` it only ends the current underlying source. The context proxy forwards `signalNoMoreSplits` straight to the real context (`HybridSourceSplitEnumerator.java:387-388`).\n- **Failure, e.g. with `FileSource` → `FileSource`:**\n  1. The first enumerator runs out of splits and calls `signalNoMoreSplits(i)`, so the flag is set.\n  2. The reader finishes and is switched to the second source.\n  3. The new `FileSourceReader.start()` calls `sendSplitRequest()`.\n  4. The coordinator sees the flag and drops the request. The second enumerator never hears from the reader, and the job hangs.\n- **Fix:** remove this filter and let the enumerator decide, as before. Alternatively, clear the flag when `HybridSource` switches, or don't forward non-final signals. Add a test that switches between two sources that request splits.\n\n### MAJOR\n\n**2. `signalNoMoreSplits` now throws an NPE for an unregistered subtask**\n`SourceCoordinatorContext.java`, `getRegisteredAttempts` (l.539–541), reached from `signalNoMoreSplitsToAttempts`\n\n- **Cause:** `registeredReaders.get(subtaskIndex).keySet()` dereferences `null` if no reader is registered. Previously, only a ready gateway was needed.\n- **Failure:** an enumerator signals all subtasks from `start()` or a `callAsync` handler before every reader has registered, or after one has failed. The NPE fails the call and triggers failover. This affects ordinary streaming jobs too.\n- **Fix:** return an empty set when there is no entry. The flag stays recorded, and with fix 3 a reader that registers later still gets the signal.\n\n**3. A later attempt may never receive `NoMoreSplitsEvent`**\n`SourceCoordinatorContext.java`, `sendCachedSplitsToNewlyRegisteredReader` (l.551–560)\n\n- **Cause:** the signal is only replayed inside `if (cachedSplits != null)`.\n- **Failure:** subtask 0 gets no splits and is told there are no more. A second attempt then registers. It receives nothing, and its split requests are dropped because the flag is set, so it never finishes.\n- **Reachability:** this is latent for now, because `SpeculativeScheduler` skips vertices that contain sources. It breaks the support this commit is adding.\n- **Fix:** move the `hasNoMoreSplits` check and signal outside the `cachedSplits` block.\n\n**4. `HybridSource` fails when speculative execution is enabled**\n`SourceCoordinator.java`, `handleSourceEvent`; `SourceCoordinatorContext.java`, `sendEventToSourceReader(int, SourceEvent)`\n\n- **Cause:** coordinators are put in concurrent-attempts mode even though sources themselves aren't speculated. `HybridSourceSplitEnumerator` was not updated for that mode.\n- **Failure:** the first `SourceReaderFinishedEvent` fails the `instanceof SupportsHandleExecutionAttemptSourceEvent` check and fails the job. Its `SwitchSourceEvent` send would also be rejected. The context proxy doesn't forward the new attempt-aware methods either.\n- **Fix:** implement the new interface in `HybridSourceSplitEnumerator`, send events with attempt numbers, and forward both new context methods in the proxy.\n\n### MINOR\n\n**5. `registeredReaders()` can return a `null` value**\n`SourceCoordinatorContext.java`, `registeredReaders` (l.231–245)\n\n- **Cause:** it picks the earliest attempt number and then looks it up again in a live concurrent map.\n- **Failure:** if it is called off the coordinator thread while that attempt is being unregistered, the lookup can put `null` into the result. This includes the case where the map empties and the attempt stays `Integer.MAX_VALUE`.\n- **Fix:** select the `ReaderInfo` while iterating over `entrySet()`, and skip empty maps.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 11229,
+    "cache_read_input_tokens": 416457,
+    "cache_creation_input_tokens": 93030,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 11229,
+        "cacheReadInputTokens": 416457,
+        "cacheCreationInputTokens": 93030,
+        "webSearchRequests": 0,
+        "costUSD": 0.5260797,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6375,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 93030,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5260797,
+    "estimated_cost_usd": null,
+    "duration_s": 71.881
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.95,
+    "matched_excerpt": "A later attempt may never receive `NoMoreSplitsEvent`... the signal is only replayed inside `if (cachedSplits != null)`... A second attempt then registers. It receives nothing... so it never finishes.",
+    "reasoning": "Finding 3 identifies the ground-truth mechanism. In SourceCoordinatorContext.sendCachedSplitsToNewlyRegisteredReader, the NoMoreSplits signal is nested inside the cached-splits block. A new speculative attempt on a subtask with no cached splits never receives it, so the source task gets stuck. The proposed fix, moving the hasNoMoreSplits check outside the cachedSplits block, addresses that cause.\n\nThe review calls the issue latent and ranks it only MAJOR, not the top issue. That does not change that it was correctly identified.\n\nOf the other findings, #5 (null from a concurrent map lookup when called off the coordinator thread) is speculative. #1, #2 and #4 are concrete, plausible defects that cannot be verified from the text provided, so they are not counted as noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 945,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2934,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 945,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2934,
+          "webSearchRequests": 0,
+          "costUSD": 0.0214681,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 418,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2934,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0214681,
+      "estimated_cost_usd": null,
+      "duration_s": 6.607
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "901c63e3633b",
+  "scoring_hash": "a7f230cd63f0",
+  "timestamp": "2026-12-24T11:46:17.549034+00:00"
+}

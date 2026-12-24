@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-38098",
+  "subsystem": "rest",
+  "split": "dev",
+  "introducing_sha": "be240dea803fc82299c4711ebe656c1c4b159ca9",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "This commit can cancel healthy jobs in several ways, so I would not merge it as is. This is a static review: the one shell command I needed for part of the reading was denied, I used the file tools instead, and I ran no code or tests.\n\n## BLOCKING\n\n**1. The server probably can't deserialize the REST heartbeat**\n`flink-runtime/.../rest/messages/JobClientHeartbeatRequestBody.java:32-35`\n\n- **Mechanism:** the `@JsonCreator` constructor's only parameter has no `@JsonProperty`. I found no `ParameterNamesModule`, so Jackson should treat this as a delegating creator that expects a bare number. The client sends `{\"expiredTimestamp\": …}`.\n- **Result:** every REST heartbeat would be rejected. `ClientUtils` ignores the returned future, so nothing shows on the client. Every attached `-sae` job on a remote cluster is then cancelled after about 180s.\n- **Test gap:** `ClientHeartbeatTest` only uses `MiniCluster`, which never serializes the body.\n- **Fix:** use `public JobClientHeartbeatRequestBody(@JsonProperty(EXPIRED_TIMESTAMP) long expiredTimestamp)` and add a marshalling round-trip test. This rests on Jackson's creator rules, so that test would also confirm it.\n\n**2. The timeout is enabled on paths that never send heartbeats**\n`PipelineExecutorUtils.java:71`, `StreamContextEnvironment.java:140-175`, `ContextEnvironment.java:96-130`\n\n- **Mechanism:** every job graph built with `attached` and `shutdown-on-attached-exit` both true gets the timeout. Heartbeats start only inside the two context environments' `execute()`.\n- **`executeAsync()`:** under `flink run -sae`, a program that calls `executeAsync()` and then waits on the result has its job cancelled after 180s. This includes Table/SQL programs, because `TableEnvironmentImpl` (lines 876 and 910) submits through `executeAsync`.\n- **Remote and local environments:** the base `execute()` in `StreamExecutionEnvironment` and `ExecutionEnvironment` handles `ATTACHED` but never starts a heartbeat. These environments set `ATTACHED=true`, so a user who enables the shutdown option is affected too.\n- **Fix:** set the timeout only where a heartbeater is guaranteed to run, or start the heartbeat at submission for every such path.\n\n**3. Application mode cancels its own job**\n`EmbeddedJobClient.java`\n\n- **Mechanism:** `run-application -sae` puts both flags in the cluster configuration. `ContextEnvironment` or `StreamContextEnvironment` then heartbeats through `EmbeddedJobClient`, which inherits the empty `JobClient.reportHeartbeat`.\n- **Result:** a healthy job is cancelled after the timeout.\n- **Fix:** don't enable the heartbeat for embedded submission, since the program already runs inside the dispatcher process. Implementing the method in `EmbeddedJobClient` would also work.\n\n## MAJOR\n\n**4. Expiry compares two different machines' clocks**\n`ClientUtils.java:181`, `Dispatcher.java:1096`\n\n- **Mechanism:** the client sends `clientNow + timeout`, and the dispatcher compares it with its own `System.currentTimeMillis()`.\n- **Result:** with the defaults, a client clock more than about 150s behind gets a live job cancelled. A clock that is ahead delays cleanup by the same amount as the skew.\n- **Fix:** have the dispatcher compute the expiry from its receive time and the job's stored timeout. The request then needs no timestamp.\n\n**5. The check interval comes from whichever job registers first**\n`Dispatcher.java:394-405`\n\n- **Mechanism:** one shared task is scheduled with the first job's timeout as its period, and later jobs don't change it.\n- **Result:** if the first job uses 1h and a later one uses 1min, the later job can stay alive up to about 1h after its client dies. Even a single job can take close to twice its timeout to be cancelled.\n- **Fix:** use a short fixed or capped interval. `MAX_JOB_CLIENT_ALIVENESS_CHECK_INTERVAL` (line 132) is declared but never used, and was probably meant for this.\n\n**6. One exception permanently stops the heartbeat**\n`ClientUtils.java:177-184`, `ClusterClientJobClientAdapter.java:146-150`\n\n- **Mechanism:** `bridgeClientRequest` calls `getClusterClient()` outside its `try`. If that throws once, `scheduleAtFixedRate` silently cancels all later runs.\n- **Result:** a temporary client-creation error leads to the job being cancelled. Failed request futures are also never logged.\n- **Fix:** catch and log everything inside the scheduled task, including failed futures. `reportHeartbeat` would need to return its future for that.\n\n## MINOR\n\n- **Heartbeat thread leak** (`StreamContextEnvironment.java:171-174`, `ContextEnvironment.java:126-129`): if `jobExecutionResultFuture.get()` throws, `shutdown()` is skipped. The non-daemon thread keeps running and sending heartbeats in a long-lived JVM. Shut it down in a `finally` block.\n- **Late config validation** (`ClientUtils.java:165`): `interval < timeout` is checked only after the job has been submitted, so a bad configuration fails `execute()` with the job already running. Validate before submission.\n- **RPC timeout ignored** (`RestfulGateway.java:277`): `reportJobClientHeartbeat` lacks `@RpcTimeout` on its `Time` argument, so the caller's timeout isn't applied to the RPC.",
+  "review_usage": {
+    "input_tokens": 16,
+    "output_tokens": 11659,
+    "cache_read_input_tokens": 580116,
+    "cache_creation_input_tokens": 83267,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 16,
+        "outputTokens": 11659,
+        "cacheReadInputTokens": 580116,
+        "cacheCreationInputTokens": 83267,
+        "webSearchRequests": 0,
+        "costUSD": 0.5077016,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 4629,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 83267,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5077016,
+    "estimated_cost_usd": null,
+    "duration_s": 72.388
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "the `@JsonCreator` constructor's only parameter has no `@JsonProperty`. ... Jackson should treat this as a delegating creator that expects a bare number. The client sends `{\"expiredTimestamp\": …}`.",
+    "reasoning": "Finding #1 names the exact root cause: the JsonCreator constructor in JobClientHeartbeatRequestBody lacks @JsonProperty, so deserialization fails. It proposes the same fix as the ground truth, `@JsonProperty(EXPIRED_TIMESTAMP) long expiredTimestamp`, and explains the consequence.\n\nThe review has 9 distinct findings. Findings 2–8 describe concrete mechanisms and appear substantive, though they have not been verified here. The missing @RpcTimeout and late config validation are minor but real. The RPC timeout one is the most marginal, so I count 1 as likely noise.",
+    "total_findings": 9,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 469,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3145,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 469,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3145,
+          "webSearchRequests": 0,
+          "costUSD": 0.017552099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3145,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.017552099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 3.761
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "6350a025ddb1",
+  "scoring_hash": "67a1e6e60ccb",
+  "timestamp": "2026-12-24T11:44:47.718383+00:00"
+}

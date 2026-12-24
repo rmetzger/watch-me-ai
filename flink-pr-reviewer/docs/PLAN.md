@@ -601,6 +601,16 @@ step is a variant measured against the smoke set.
       - `custom-flink-gemini-helium-high`: 50.0% recall (5C/3P/2M, 2/4 holdout), 1.3 noise/rev, 1.23M tok, 146.3s
       - `claude-review-sonnet-5-6`: 40.0% recall (4C/1P/5M, 1/4 holdout), 0.4 noise/rev, `$0.296`/rev, 54.5s
       - `mattpocock-gemini-helium-high`: 40.0% recall (4C/3P/3M, 1/4 holdout), 13.2 noise/rev, 516k tok, 205.9s
+- [x] 100-bug run on `bugs_100` with `custom-flink-sonnet-5-6` using isolated
+      shallow checkouts (`eval/runs/20261224-bugs_100-sonnet/report.md`,
+      `repeat=1`, 100/100 valid, review cost `$34.93` + judge `$1.67` = `$36.60`,
+      39m36s wall time at `--concurrency 4`):
+      - Overall: 64.0% recall (64C/13P/23M), 4.12 findings/rev, 0.84 noise/rev,
+        380k tok/rev, `$0.349`/rev mean (`$0.328` median, `$0.526` p90), 64.8s mean
+      - Holdout (21 bugs, 2024-07 to 2026-09): 71.4% recall (15C/2P/4M)
+      - Dev (79 bugs): 62.0% recall (49C/11P/19M)
+      - `bugs_10` subset under isolated checkouts: 80.0% recall (8C/2P/0M),
+        matching the earlier run
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`

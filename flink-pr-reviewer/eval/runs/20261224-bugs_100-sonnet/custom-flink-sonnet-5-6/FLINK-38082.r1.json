@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-38082",
+  "subsystem": "datastream",
+  "split": "dev",
+  "introducing_sha": "e85cf8c4cdf417b47f8d53bf3bb202f79e92b205",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found 7 issues in `e85cf8c4`, one of them blocking. They come from reading the code; I didn't run any tests or reproductions.\n\nIn the list below, `AsyncWaitOperator` is `flink-streaming-java/.../operators/async/AsyncWaitOperator.java` and `AsyncRetryStrategies` is `flink-streaming-java/.../util/retryable/AsyncRetryStrategies.java`.\n\n## BLOCKING\n\n**1. A retry attempt's result can be silently dropped**\n`AsyncWaitOperator`, `RetryableResultHandlerDelegator.doRetry()`, `complete()` and `completeExceptionally()`\n- **Mechanism:** `retryAwaiting` is still `true` while `doRetry()` runs `tryOnce()`, and is reset only after `asyncInvoke` returns. If attempt 2 or later completes inside `asyncInvoke` (a cache hit or an already-completed future), the `compareAndSet(false, true)` fails and the result is ignored. A fast callback on another thread can lose the same race.\n- **Effect:** the element stays incomplete until the timeout, which by default fails the job. In ordered mode it also blocks every element behind it. The new tests miss this because their functions sleep before completing on another thread.\n- **Fix:** give each attempt its own `ResultFuture` wrapper with its own \"completed once\" flag. Just moving `retryAwaiting.set(false)` before `tryOnce()` fixes the drop, but lets a repeated callback from an old attempt count for the new one.\n\n## MAJOR\n\n**2. Exceptions in retry evaluation are swallowed**\n`AsyncWaitOperator.processRetryInMailBox`\n- **Mechanism:** `mailboxExecutor.submit(...)` wraps the mail in a `FutureTaskWithException`, and the returned future is discarded. Anything thrown by the user's predicate, `canRetry` or `getBackoffTimeMillis` is captured there and never surfaces. An example is a predicate calling `results.iterator().next()` on an empty result.\n- **Effect:** `retryAwaiting` stays `true`, the element is never completed, and the only symptom is a later timeout.\n- **Fix:** use `mailboxExecutor.execute(...)`, as `ResultHandler.processInMailbox` does, so the failure reaches the task.\n\n**3. Retries continue after the element has timed out**\n`AsyncWaitOperator`, `processRetry`, `doRetry` and `ResultHandler.timerTriggered`\n- **Mechanism:** a timeout completes the inner `ResultHandler`, but the pending retry timer isn't cancelled, and neither `processRetry` nor `doRetry` checks `completed`. With a custom `timeout()` that emits a fallback value, `asyncInvoke` keeps being called for a record that has already been emitted. `endInput()` can also re-invoke it.\n- **Effect:** unwanted external requests after the deadline. The delegator can also stay in `inFlightDelayRetryHandlers` for good if the last attempt never responds.\n- **Fix:** when the result handler completes (in the mailbox), cancel `delayedRetryTimer` and remove the delegator from the set. Also return early from `processRetry` and `doRetry` if it has already completed.\n\n**4. Exponential backoff state is shared by all records**\n`AsyncRetryStrategies.ExponentialBackoffDelayRetryStrategy.getBackoffTimeMillis`\n- **Mechanism:** `lastRetryDelay` is a mutable field on the one strategy instance the operator uses, and it is never reset. With initial 100 ms, multiplier 2 and max 10 s, a few retries on earlier records push it up to 10 s. A new record's first retry (`currentAttempts <= 1`) then returns that grown value instead of 100 ms.\n- **Effect:** delays depend on unrelated records and can use up the whole timeout.\n- **Fix:** make the strategy stateless: `min(maxRetryDelay, initialDelay * multiplier^(currentAttempts - 1))`.\n\n**5. Lambda predicates make the job unserializable**\n`AsyncRetryStrategies`, both builders' `ifResult` and `ifException`\n- **Mechanism:** the strategy is `Serializable` and is shipped inside `AsyncWaitOperatorFactory`, but it stores plain `java.util.function.Predicate` fields. A natural call such as `.ifResult(r -> r.isEmpty())` produces a non-serializable lambda, so job graph creation fails. The built-in predicates work only because they implement `Serializable`.\n- **Fix:** accept a serializable predicate type, for example `interface SerializablePredicate<T> extends Predicate<T>, Serializable`. Since these APIs are new, this is the easiest time to change them.\n\n**6. `maxAttempts` allows one more call than its name says**\n`AsyncRetryStrategies`, both `canRetry` methods\n- **Mechanism:** `currentAttempts` starts at 1 for the initial call, and `canRetry` returns `currentAttempts <= maxAttempts`. So `maxAttempts = 3` gives 4 `asyncInvoke` calls.\n- **Fix:** use `<`, or rename the parameter to `maxRetries`. The Scala test's hand-written strategy copies the same comparison.\n\n## MINOR\n\n**7. The Java doc example doesn't compile**\n`docs/content/docs/dev/datastream/operators/asyncio.md` and the `content.zh` copy\n- **Mechanism:** both call `.retryIfResult(...)` and `.retryIfException(...)`, but the builder methods are `ifResult` and `ifException`.\n- **Fix:** update the examples, or rename the methods.",
+  "review_usage": {
+    "input_tokens": 6,
+    "output_tokens": 8192,
+    "cache_read_input_tokens": 165331,
+    "cache_creation_input_tokens": 69744,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 8192,
+        "cacheReadInputTokens": 165331,
+        "cacheCreationInputTokens": 69744,
+        "webSearchRequests": 0,
+        "costUSD": 0.3774411,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5158,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 69744,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3774411,
+    "estimated_cost_usd": null,
+    "duration_s": 56.124
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.73,
+    "matched_excerpt": "Retries continue after the element has timed out ... neither `processRetry` nor `doRetry` checks `completed`.",
+    "reasoning": "The ground-truth bug is that a user's completeExceptionally, notably on timeout, can still be treated as a retryable result and trigger an unexpected retry. The fix records a start timestamp and checks for timeout before retrying.\n\nFinding 3 is in the same area: retries around timeout, in processRetry and doRetry. Its mechanism is different, though. It says timeout completes the inner ResultHandler directly, leaving the pending retry timer uncancelled and `completed` unchecked, with a custom fallback-emitting timeout() as the example. It never says that completeExceptionally, called from timeout() or around the deadline, goes through the retry predicate and schedules another retry instead of finishing the element. It also proposes no elapsed-time check in the retry decision. This is a closely related symptom without the actual root cause.\n\nThe other findings cover different issues. The maxAttempts comparison (finding 6) is a debatable naming or semantics point and is counted as likely noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1878,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3116,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1878,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3116,
+          "webSearchRequests": 0,
+          "costUSD": 0.0315261,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1346,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3116,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0315261,
+      "estimated_cost_usd": null,
+      "duration_s": 12.409
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "9a72cc9ba583",
+  "scoring_hash": "a9f12b478bd2",
+  "timestamp": "2026-12-24T11:47:47.393273+00:00"
+}

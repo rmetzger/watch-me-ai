@@ -355,10 +355,10 @@ def run_eval(
         )
         return record
 
-    for sample in samples:
+    def _run_sample(sample: EvalSample) -> list[SampleRunResult]:
         commit = read_commit_info(repo, sample.introducing_sha, sample.parent_sha)
         truth = None if skip_judge else load_ground_truth(sample.id, root=root)
-
+        sample_results: list[SampleRunResult] = []
         with isolated_checkout(
             repo,
             sample.introducing_sha,
@@ -370,21 +370,9 @@ def run_eval(
                 for variant in variants
                 for r in range(1, repeat + 1)
             ]
-            if concurrency <= 1:
-                for variant, v_hash, skill_path, r in jobs:
-                    all_results.append(
-                        _run_one(
-                            sample,
-                            commit,
-                            truth,
-                            checkout_dir,
-                            variant,
-                            v_hash,
-                            skill_path.read_text(encoding="utf-8"),
-                            r,
-                        )
-                    )
-            else:
+            # If only one sample is selected, fan out across variants; otherwise fan out across
+            # samples so single-variant runs scale with --concurrency too.
+            if concurrency > 1 and len(samples) == 1 and len(jobs) > 1:
                 with ThreadPoolExecutor(max_workers=concurrency) as pool:
                     futures = [
                         pool.submit(
@@ -401,7 +389,31 @@ def run_eval(
                         for variant, v_hash, skill_path, r in jobs
                     ]
                     for fut in as_completed(futures):
-                        all_results.append(fut.result())
+                        sample_results.append(fut.result())
+            else:
+                for variant, v_hash, skill_path, r in jobs:
+                    sample_results.append(
+                        _run_one(
+                            sample,
+                            commit,
+                            truth,
+                            checkout_dir,
+                            variant,
+                            v_hash,
+                            skill_path.read_text(encoding="utf-8"),
+                            r,
+                        )
+                    )
+        return sample_results
+
+    if concurrency > 1 and len(samples) > 1:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [pool.submit(_run_sample, sample) for sample in samples]
+            for fut in as_completed(futures):
+                all_results.extend(fut.result())
+    else:
+        for sample in samples:
+            all_results.extend(_run_sample(sample))
 
     # Render report.md from every artifact in run_dir so filtered retries keep the full population.
     full_results = load_run_results(run_dir)
