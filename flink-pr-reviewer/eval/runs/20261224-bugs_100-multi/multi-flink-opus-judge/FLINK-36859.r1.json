@@ -1,0 +1,679 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36859",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "f1ecb9e4701d612050da54589a8f561857debf34",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [MAJOR] Re-entrant tryFinishInQueue pops the running epoch, then the outer pop() throws NoSuchElementException\n`flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/EpochManager.java:127`\n\n- **Failure:** A watermark action fires an event-time timer through InternalTimerServiceAsyncImpl on a free key, and the callback leaves no state request pending. The timer's context is counted in the new active epoch and disposed inline, so completeOneRecord re-enters tryFinishInQueue while the outer call is still inside peek().tryFinish(). The old epoch is already marked FINISHED, so the nested call pops it, and the outer outputQueue.pop() then throws NoSuchElementException outside wrappedAction's try, failing the task. If more epochs are queued, their actions run in the middle of the current one. Timers are not yet wired for async state backends (TODO in StreamTaskStateInitializerImpl), but this breaks as soon as they are.\n- **Fix:** Add a FINISHING status that is set before action.run() and for which tryFinish() returns false. Set FINISHED only after the action returns, so nested calls leave the head alone and only the outer loop pops it.\n\n## 2. [MAJOR] Epoch action runs before the finishing record releases its key and in-flight slot\n`flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java:198`\n\n- **Failure:** A watermark waits on an in-flight record of key K and fires an event-time timer for K. disposeContext calls completeOneRecord first, which runs the watermark action while K is still occupied, so the timer goes to the blocking buffer and the watermark is emitted before the timer runs. The timer's output then arrives behind the watermark and can be dropped as late. If more timers for K are due than maxInFlightRecordNum allows, seizeCapacity loops forever in drainInflightRecords, because the release it waits for is further up the same stack. This needs async timers, which are not yet wired for async state backends.\n- **Fix:** Move epochManager.completeOneRecord(toDispose.getEpoch()) to the end of disposeContext, after the key release, the in-flight decrement and tryActivateOneByKey.\n\n## 3. [MAJOR] A record without any state request never leaves its epoch, so watermarks stall permanently\n`flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java:172`\n\n- **Failure:** An operator whose getElementOrder() returns FIRST_STATE_ORDER processes a record without accessing state, for example because it filters the record out. buildContext has already incremented the epoch count through onRecord(), but RecordContext.referenceCountReachedZero calls the disposer only if keyOccupied is true, so completeOneRecord is never called. The next watermark's epoch never finishes and all later epochs queue behind it, so no watermark or watermark status is emitted again and outputQueue grows without bound. drainInflightRecords(0) still returns because inFlightRecordNum is 0, so the stall is silent.\n- **Fix:** Complete the epoch whenever a context's reference count reaches zero, even if the key was never occupied. Keep the key release and in-flight decrement conditional on keyOccupied.\n\n## 4. [MAJOR] Two-input V1 async operators emit WatermarkStatus ahead of in-flight records\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java:275`\n\n- **Failure:** A two-input AbstractAsyncStateStreamOperator has records in flight when processWatermarkStatus1 or 2 makes the combined status idle without advancing the combined watermark. Those final methods call the private AbstractStreamOperator.processWatermarkStatus(status, index), which calls output.emitWatermarkStatus directly and bypasses the new override and processNonRecord. IDLE is forwarded before the outputs of earlier records. Downstream then ignores this channel for watermarks, can advance past those records, and may treat them as late.\n- **Fix:** Make AbstractStreamOperator.processWatermarkStatus(WatermarkStatus, int) overridable, and override it in AbstractAsyncStateStreamOperator to run through asyncExecutionController.processNonRecord, as the V2 operator does.\n\n## 5. [MINOR] V2 processWatermarkStatus bypasses subclass processWatermark overrides\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperatorV2.java:213`\n\n- **Failure:** A subclass overrides processWatermark, for example to flush or adjust on watermarks, and one input going idle advances the combined watermark. The new lambda calls super.processWatermark, which goes straight to AbstractStreamOperatorV2 and skips the override. The parent's processWatermarkStatus and reportWatermark both dispatch virtually. The subclass logic is therefore silently skipped only for idleness-driven watermarks.\n- **Fix:** Dispatch the advanced watermark through the virtual processWatermark(...), as the parent does. For example, update the combined status outside the epoch action, call processWatermark(...) if it advanced, and then emit the status change through processNonRecord.",
+  "review_usage": {
+    "input_tokens": 56,
+    "output_tokens": 53500,
+    "cache_read_input_tokens": 1710859,
+    "cache_creation_input_tokens": 300147,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 46,
+        "outputTokens": 43902,
+        "cacheReadInputTokens": 1422303,
+        "cacheCreationInputTokens": 222325,
+        "webSearchRequests": 0,
+        "costUSD": 1.4706422999999997,
+        "thinkingTokens": 22304,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 222325
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 9598,
+        "cacheReadInputTokens": 288556,
+        "cacheCreationInputTokens": 77822,
+        "webSearchRequests": 0,
+        "costUSD": 0.8722872,
+        "thinkingTokens": 3440,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 77822
+      }
+    },
+    "reported_cost_usd": 2.3429295,
+    "estimated_cost_usd": null,
+    "duration_s": 204.132
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.67,
+    "matched_excerpt": "The timer's context is counted in the new active epoch and disposed inline, so completeOneRecord re-enters tryFinishInQueue while the outer call is still inside peek().tryFinish().",
+    "reasoning": "The ground-truth fix is in EpochManager: when an epoch's ongoing record count drops to zero, the completion path must not act if that epoch is still the active one (`epoch != activeEpoch`).\n\nFinding 1 is in the right file and method area. Its scenario is triggered by a record in the new active epoch completing, which re-enters tryFinishInQueue and disrupts epoch and watermark firing. The fix's guard would block that nested call, so the finding is closely related.\n\nIt does not identify the actual root cause, which is that completing the last record of the active epoch should not trigger epoch finishing at all. Instead it blames re-entrancy during the action of a finishing epoch, predicts a NoSuchElementException that depends on timers not yet wired up, and proposes adding a FINISHING status.\n\nThe other findings concern different issues: ordering of record disposal, records with no state requests, and watermark status handling.\n\nFor noise, findings 1 and 2 depend on unwired async timers but describe plausible mechanisms. Finding 2 and the minor finding 5 are counted as the likely speculative or low-value ones.",
+    "total_findings": 5,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1306,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2990,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1306,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2990,
+          "webSearchRequests": 0,
+          "costUSD": 0.0253021,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 704,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2990,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0253021,
+      "estimated_cost_usd": null,
+      "duration_s": 9.534
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "d0009a9c6ff4",
+  "scoring_hash": "a06b49491b72",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AsyncExecutionController fields and constructor (exceptionHandler, final stateExecutor, epochManager, epochParallelMode)",
+            "checked": "Wiring and construction order; no other writer of stateExecutor in main code was relied on; EpochManager(this) is only used after construction."
+          },
+          {
+            "location": "AsyncExecutionController.buildContext",
+            "checked": "All callers (V1/V2 setAsyncKeyedContextElement, timer service) count into the active epoch; the timer contexts created during an epoch action were traced."
+          },
+          {
+            "location": "AsyncExecutionController.disposeContext",
+            "checked": "Order of epoch completion against key release and the in-flight decrement, and the synchronous disposal path through RecordContext."
+          },
+          {
+            "location": "AsyncExecutionController.processNonRecord",
+            "checked": "Exception routing and callers; the action can run inline or later from disposeContext."
+          },
+          {
+            "location": "EpochManager.onRecord / onNonRecord",
+            "checked": "Serial drain happens after the epoch switch, so the action can run before or during the drain."
+          },
+          {
+            "location": "EpochManager.completeOneRecord / tryFinishInQueue / switchActiveEpoch",
+            "checked": "Re-entrancy when the action creates and disposes contexts (timers)."
+          },
+          {
+            "location": "EpochManager.Epoch (constructor, tryFinish, close, toString)",
+            "checked": "Status is set to FINISHED before the action runs, while the epoch is still queued."
+          },
+          {
+            "location": "RecordContext constructor, getEpoch, equals, toString",
+            "checked": "All constructor callers pass an epoch; equals uses epoch identity and hashCode stays consistent."
+          },
+          {
+            "location": "AbstractStreamOperatorV2 (combinedWatermark protected, processWatermarkStatus non-final)",
+            "checked": "Visibility widening only; AbstractInput delegates to these methods."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperator.processWatermark",
+            "checked": "Null AEC case, and two-input processWatermark1/2 reaching the override by virtual dispatch."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperator.processWatermarkStatus",
+            "checked": "Compared with the two-input processWatermarkStatus1/2 path in AbstractStreamOperator."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperatorV2.processWatermark / processWatermarkStatus",
+            "checked": "Compared with the base implementation, including virtual dispatch; null AEC case."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Re-entrant epoch completion pops the queue twice and throws NoSuchElementException when a watermark fires a timer",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/EpochManager.java",
+            "line": 129,
+            "trigger": "An async-state operator with a registered event-time timer receives a watermark that fires it, and the timer callback finishes synchronously (for example, no state access, or the callback's future is already done). With no records in flight: onNonRecord -> switchActiveEpoch -> new active epoch -> tryFinishInQueue -> peek().tryFinish() sets FINISHED and runs the action -> advanceWatermark -> maintainContextAndProcess builds a context in the new epoch. SYNC_POINT completes inline and release() disposes it -> completeOneRecord brings the new epoch to 0 -> nested tryFinishInQueue.",
+            "wrong_behavior": "The nested call sees the old epoch still at the head with status FINISHED, so tryFinish returns true and it pops it. The outer loop then calls outputQueue.pop() on an empty LinkedList and throws NoSuchElementException. This is outside the wrappedAction try/catch, so processWatermark fails and the task fails, repeatedly after restore. The same happens when the action runs from the disposeContext path.",
+            "evidence": "EpochManager.java:129-135 (peek().tryFinish() then pop()), 139-144 (new active epoch before tryFinishInQueue), 184-193 (FINISHED set before action.run, returns true if already FINISHED). InternalTimerServiceAsyncImpl.java:130-135; StateRequestBuffer.java:124-125 (SYNC_POINT completes inline); RecordContext.java:99-106 (disposer runs inline).",
+            "confidence": 0.95
+          },
+          {
+            "title": "Epoch action runs before the last record releases its key, so the watermark overtakes that key's timer",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 198,
+            "trigger": "A record for key k is still in flight when a watermark arrives that fires an event-time timer for key k. When the record finishes, disposeContext calls epochManager.completeOneRecord first, which runs the watermark action while k is still occupied.",
+            "wrong_behavior": "The timer's SYNC_POINT goes to the blocking buffer. advanceWatermark returns and output.emitWatermark forwards the watermark downstream. Only afterwards is the key released and the timer callback run, so its output arrives behind the watermark and can be dropped as late. The in-flight count also still includes the finished record while the action runs.",
+            "evidence": "AsyncExecutionController.java:197-206 (completeOneRecord before keyAccountingUnit.release, decrement and tryActivateOneByKey); AbstractStreamOperator.java:612-617 (advanceWatermark then emitWatermark); InternalTimerServiceAsyncImpl.java:128-136.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Watermark and watermark-status overrides NPE when the operator has no keyed state backend",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 271,
+            "trigger": "A subclass of AbstractAsyncStateStreamOperator or V2 used on a non-keyed stream receives a watermark or status. initializeState creates the AEC only when getAsyncKeyedStateBackend() != null, while isAsyncStateProcessingEnabled() always returns true.",
+            "wrong_behavior": "asyncExecutionController is null, so processNonRecord throws NullPointerException. Before this commit the watermark was forwarded normally. V2 has the same code at lines 199 and 209. snapshotState already dereferences the controller unguarded, so only jobs without checkpointing newly break.",
+            "evidence": "AbstractAsyncStateStreamOperator.java:88-101 (conditional creation), 109-111, 264-283; AbstractAsyncStateStreamOperatorV2.java:84-99, 194-219.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Two-input V1 async operators do not order watermark status with in-flight records",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 275,
+            "trigger": "A two-input AbstractAsyncStateStreamOperator has records in flight, and processWatermarkStatus1/2 marks the combined status idle without advancing the combined watermark.",
+            "wrong_behavior": "The new override covers only the one-input processWatermarkStatus(WatermarkStatus). processWatermarkStatus1/2 are final and call a private method that emits the status immediately with output.emitWatermarkStatus, without going through processNonRecord. IDLE is forwarded before the in-flight records' outputs, which are then emitted while the channel is marked idle. V2 routes this through the epoch; V1 two-input does not.",
+            "evidence": "AbstractStreamOperator.java:637-654; StreamTwoInputProcessorFactory.java:278-280; AbstractAsyncStateStreamOperator.java:275-283.",
+            "confidence": 0.75
+          },
+          {
+            "title": "V2 idleness-driven watermark bypasses subclass processWatermark overrides",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperatorV2.java",
+            "line": 213,
+            "trigger": "A subclass of AbstractAsyncStateStreamOperatorV2 overrides processWatermark (which is not final), and one input turns idle so the combined watermark advances.",
+            "wrong_behavior": "The lambda calls super.processWatermark, which goes straight to AbstractStreamOperatorV2.processWatermark and skips the subclass override. The base processWatermarkStatus calls processWatermark virtually, so the subclass logic (for example flushing on watermark) used to run.",
+            "evidence": "AbstractAsyncStateStreamOperatorV2.java:209-219 compared with AbstractStreamOperatorV2.java:496-505.",
+            "confidence": 0.7
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 11316,
+        "cache_read_input_tokens": 345394,
+        "cache_creation_input_tokens": 66855,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 11316,
+            "cacheReadInputTokens": 345394,
+            "cacheCreationInputTokens": 66855,
+            "webSearchRequests": 0,
+            "costUSD": 0.41514339999999994,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5117,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 66855,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.41514339999999994,
+        "estimated_cost_usd": null,
+        "duration_s": 74.762
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AsyncExecutionController fields and constructor",
+            "checked": "epochManager is created once on the task thread. exceptionHandler and stateExecutor are only assigned in the constructor."
+          },
+          {
+            "location": "AsyncExecutionController.buildContext",
+            "checked": "Every context increments the active epoch. Disposal requires keyOccupied; RECORD_ORDER records and timers always issue a SYNC_POINT, so those counts balance."
+          },
+          {
+            "location": "AsyncExecutionController.disposeContext",
+            "checked": "Order of completeOneRecord against key release and in-flight decrement: the epoch action runs while the key is still held (reported). Off-thread releases are posted to the mailbox."
+          },
+          {
+            "location": "AsyncExecutionController.processNonRecord",
+            "checked": "Exception wrapping, synchronous or deferred execution of the action, and a null controller on non-keyed operators (reported)."
+          },
+          {
+            "location": "EpochManager constructor and onRecord",
+            "checked": "Counters are plain fields; callers reach them on the task thread."
+          },
+          {
+            "location": "EpochManager.onNonRecord",
+            "checked": "Blocking drain in SERIAL mode, re-entrant mails during the yield, and interrupt handling inherited from drainInflightRecords."
+          },
+          {
+            "location": "EpochManager.completeOneRecord / tryFinishInQueue / switchActiveEpoch",
+            "checked": "Re-entrancy from inside an epoch action (reported: pop on an empty queue)."
+          },
+          {
+            "location": "EpochManager.Epoch.tryFinish / close / toString",
+            "checked": "FINISHED is set before action.run(), so a re-entrant scan treats the running epoch as done."
+          },
+          {
+            "location": "RecordContext constructor, getEpoch, equals, toString",
+            "checked": "epoch is final and compared by identity. No lifecycle effect."
+          },
+          {
+            "location": "AbstractStreamOperatorV2 combinedWatermark visibility and non-final processWatermarkStatus",
+            "checked": "No runtime change by itself."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperator.processWatermark",
+            "checked": "One- and two-input paths reach the override, and timer firing inside the epoch action was traced."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperator.processWatermarkStatus",
+            "checked": "Single-input status is deferred through an epoch. Two-input processWatermarkStatus1/2 use the private parent path, which routes the watermark through the override."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperatorV2.processWatermark",
+            "checked": "reportWatermark dispatches here; same epoch and timer mechanics as V1."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperatorV2.processWatermarkStatus",
+            "checked": "Deferred combinedWatermark update is applied before the drain returns in SERIAL mode. super.processWatermark bypasses subclass overrides (reported)."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Re-entrant tryFinishInQueue pops the running epoch, then the outer loop pops an empty queue",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/EpochManager.java",
+            "line": 121,
+            "trigger": "A watermark fires an event-time timer on a free key whose onEventTime leaves no async state request pending (for example, it only emits). This happens whether the watermark action runs immediately from switchActiveEpoch or later from completeOneRecord.",
+            "wrong_behavior": "Epoch E is marked FINISHED but is still at the head of outputQueue while its action runs. The timer's context is counted in the new active epoch and disposed synchronously. That count drops to 0, the nested tryFinishInQueue sees E.tryFinish()==true and pops E. The outer loop then calls outputQueue.pop() on an empty LinkedList and throws NoSuchElementException, which is outside wrappedAction's try. The task fails, and fails again on replay. If another closed epoch is queued (a nested watermark during the drain), its action runs in the middle of E's action, so watermarks can be emitted out of order.",
+            "evidence": "EpochManager.java:121-128 (peek().tryFinish() then pop()), 188-195 (FINISHED set before action.run()). InternalTimerServiceAsyncImpl.java:128-136: buildContext, retain, sync point, release. StateRequestBuffer.java:124-125 completes SYNC_POINT immediately and StateFutureImpl.java:101-113 runs the callback inline, so RecordContext.java:98-106 calls the disposer synchronously, reaching AsyncExecutionController.java:198.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Epoch action runs before the finishing record releases its key, so same-key timers fire after the watermark is forwarded",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 198,
+            "trigger": "A watermark arrives while the last in-flight record of the epoch has key K, and an event-time timer for K is due at that watermark.",
+            "wrong_behavior": "completeOneRecord runs the watermark action before keyAccountingUnit.release. The timer for K cannot occupy the key and goes to the blocking queue. advanceWatermark returns and output.emitWatermark forwards the watermark. The timer only runs afterwards, so its output is behind the watermark and can be dropped downstream as late.",
+            "evidence": "AsyncExecutionController.java:197-207 (completeOneRecord precedes release) and 248-252 (blocked when the key is occupied). AbstractStreamOperator.java:612-617 emits the watermark right after advanceWatermark.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Task thread spins forever when timers on the finishing record's key exceed the in-flight limit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 198,
+            "trigger": "The watermark action runs from disposeContext of a key-K record, and more timers for K are due than the in-flight records limit allows (for example limit=1 with two timers, or over 6000 at the default).",
+            "wrong_behavior": "Each timer for K is queued as blocked and increments inFlightRecordNum. When the count exceeds the limit, seizeCapacity calls drainInflightRecords(max), which waits for K to be released. That release is in the stack frame below the action, so the loop of tryYield and sleep(1) never ends and the task hangs.",
+            "evidence": "AsyncExecutionController.java:198-199 (action before release), 286-300 (seizeCapacity drains then increments), 319-326 (unbounded loop).",
+            "confidence": 0.75
+          },
+          {
+            "title": "Watermark is forwarded before async state work started by its timers has finished",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 271,
+            "trigger": "An event-time timer's onEventTime reads async state and emits in the callback.",
+            "wrong_behavior": "The epoch action calls advanceWatermark and then immediately emitWatermark. The timer's state callbacks are still pending, so its results are emitted after the watermark and can be treated as late. drainInflightRecords(0) runs only after the action, or is already in progress around it, so it does not hold back the emission. The V2 operator does the same. This may predate the commit, but the commit's ordering guarantee does not cover it.",
+            "evidence": "AbstractStreamOperator.java:612-617; InternalTimerServiceAsyncImpl.java:105-113 does not wait between firing and returning; EpochManager.java:101-105.",
+            "confidence": 0.6
+          },
+          {
+            "title": "V2 idleness-driven watermark bypasses subclass processWatermark overrides",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperatorV2.java",
+            "line": 213,
+            "trigger": "A subclass of AbstractAsyncStateStreamOperatorV2 overrides processWatermark, and an input turning idle advances the combined watermark.",
+            "wrong_behavior": "super.processWatermark invokes AbstractStreamOperatorV2's implementation directly, so the subclass's watermark logic is skipped. The parent processWatermarkStatus dispatches virtually.",
+            "evidence": "AbstractStreamOperatorV2.java:496-501 calls processWatermark(...) virtually; AbstractAsyncStateStreamOperatorV2.java:212-215 calls super.processWatermark.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Watermark handling dereferences a null AsyncExecutionController on non-keyed async operators",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 271,
+            "trigger": "An AbstractAsyncStateStreamOperator (or V2) used without a keyed state backend receives a watermark or watermark status.",
+            "wrong_behavior": "The controller is created only when an async keyed backend exists, but isAsyncStateProcessingEnabled() always returns true, so processNonRecord throws NullPointerException. snapshotState already had the same dereference; the watermark paths are new. Whether such non-keyed use is intended is open.",
+            "evidence": "AbstractAsyncStateStreamOperator.java:84-99, 107-109, 265-283; AbstractAsyncStateStreamOperatorV2.java:82-96, 195-199.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Epoch counters updated from state executor threads without synchronization",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/EpochManager.java",
+            "line": 114,
+            "reason": "When a future completes off the task thread, ContextStateFutureImpl.postComplete(false) releases with a DisposerRunner that submits the disposer to the mailbox (ContextStateFutureImpl.java:72-82, StateFutureFactory.java:46-52), so completeOneRecord runs on the task thread."
+          },
+          {
+            "title": "Records with no state access never occupy their key, so the epoch count never reaches zero",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/RecordContext.java",
+            "line": 100,
+            "reason": "Both async operators return RECORD_ORDER, so AsyncStateProcessing.makeRecordProcessor (AsyncStateProcessing.java:60-65) always issues a SYNC_POINT, which occupies the key or queues until it can."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 17972,
+        "cache_read_input_tokens": 582311,
+        "cache_creation_input_tokens": 77537,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 17972,
+            "cacheReadInputTokens": 582311,
+            "cacheCreationInputTokens": 77537,
+            "webSearchRequests": 0,
+            "costUSD": 0.5481350999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 10575,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77537,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5481350999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 119.094
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AsyncExecutionController fields and constructor",
+            "checked": "exceptionHandler and epochManager are assigned. EpochManager only stores the reference during construction. The mode is fixed to SERIAL."
+          },
+          {
+            "location": "AsyncExecutionController.buildContext",
+            "checked": "Both branches call onRecord once per context. Traced whether every context is later disposed; a context with no state request is not."
+          },
+          {
+            "location": "AsyncExecutionController.disposeContext",
+            "checked": "Traced the order: the epoch action runs before the key is released and before inFlightRecordNum is decremented."
+          },
+          {
+            "location": "AsyncExecutionController.processNonRecord",
+            "checked": "Exceptions from the action go to failExternally. The action may run inline or later from disposeContext."
+          },
+          {
+            "location": "EpochManager constructor and onRecord",
+            "checked": "The initial OPEN epoch and the count increment are correct."
+          },
+          {
+            "location": "EpochManager.onNonRecord",
+            "checked": "Switches the epoch, then drains in SERIAL mode. The drain waits on inFlightRecordNum, not on epoch counts."
+          },
+          {
+            "location": "EpochManager.completeOneRecord and tryFinishInQueue",
+            "checked": "Traced normal completion, then reentrancy from an action that completes a context."
+          },
+          {
+            "location": "EpochManager.switchActiveEpoch",
+            "checked": "The new epoch is installed before the old action can run, so contexts created by the action belong to the new epoch."
+          },
+          {
+            "location": "Epoch constructor, tryFinish, close, toString",
+            "checked": "FINISHED is set before action.run, so a reentrant peek sees a finished head that it can pop."
+          },
+          {
+            "location": "RecordContext constructor, getEpoch, equals, toString",
+            "checked": "Epoch is compared by identity and keyGroup by value. hashCode stays consistent with equals."
+          },
+          {
+            "location": "AbstractStreamOperatorV2 combinedWatermark and processWatermarkStatus visibility",
+            "checked": "Only visibility and final were relaxed. No behavior change in the base class."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperator.processWatermark",
+            "checked": "Traced a normal watermark with in-flight records, with event timers, and with a stateless record. Two-input paths dispatch virtually here."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperator.processWatermarkStatus",
+            "checked": "Covers one-input only. The private two-input path in the base class is not overridden."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperatorV2.processWatermark",
+            "checked": "Same delegation as V1. reportWatermark dispatches to it."
+          },
+          {
+            "location": "AbstractAsyncStateStreamOperatorV2.processWatermarkStatus",
+            "checked": "Compared with the base method: super.processWatermark skips virtual dispatch. The inputId offset and idle logic otherwise match."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A record that makes no state request never leaves its epoch, so watermarks stall permanently",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 198,
+            "trigger": "An async operator's processElement returns for some record without any state request or sync point, for example because it filters the record out. A watermark arrives afterwards.",
+            "wrong_behavior": "onRecord() incremented the epoch count, but completeOneRecord is never called for that context. The watermark's epoch never finishes, so its action never runs. Every later epoch queues behind it. No more watermarks are emitted, event-time timers never fire, and outputQueue grows without bound. The SERIAL drain returns anyway because inFlightRecordNum is 0, so nothing flags the problem.",
+            "evidence": "buildContext calls epochManager.onRecord() unconditionally (AsyncExecutionController.java:172,179). RecordContext.referenceCountReachedZero calls the disposer only `if (keyOccupied)`. keyOccupied is set only via tryOccupyKey in handleRequest or disposeContext. setAsyncKeyedContextElement retains and postProcessElement releases. EpochManager.java:119-128 stops at the unfinished head.",
+            "confidence": 0.97
+          },
+          {
+            "title": "A reentrant tryFinishInQueue pops the running epoch, then the outer pop throws NoSuchElementException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/EpochManager.java",
+            "line": 127,
+            "trigger": "A watermark fires at least one event-time timer whose key is not occupied, in an async operator. No records need to be in flight.",
+            "wrong_behavior": "The outer loop calls peek().tryFinish(), which sets FINISHED and runs the watermark action. The timer creates a context in the new active epoch, completes its SYNC_POINT inline and disposes it. That drops the count to 0 and re-enters tryFinishInQueue. The inner call sees the FINISHED head, returns true and pops it. The outer call then executes outputQueue.pop() on an empty list and throws NoSuchElementException, which is outside wrappedAction's try, so the task fails. With more queued epochs it would instead pop one that never ran, losing its watermark.",
+            "evidence": "EpochManager.java:119-128 (peek, tryFinish, then pop) and :186-194 (status set to FINISHED before action.run). InternalTimerServiceAsyncImpl.maintainContextAndProcess does buildContext, retain, syncPointRequestWithCallback, release. StateRequestBuffer.enqueueToActive completes SYNC_POINT inline. StateFutureImpl.thenAccept runs done futures synchronously. completeOneRecord at EpochManager.java:113-116 calls tryFinishInQueue.",
+            "confidence": 0.95
+          },
+          {
+            "title": "The epoch action runs before the finishing record releases its key, so same-key timers fire after the watermark",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 198,
+            "trigger": "A watermark arrives while a record for key K is in flight, and it fires an event-time timer for K.",
+            "wrong_behavior": "The last record's disposeContext calls completeOneRecord first, which runs advanceWatermark. The timer's SYNC_POINT finds K still occupied and goes to the blocking queue. processWatermark then calls output.emitWatermark. The timer only runs after keyAccountingUnit.release, so its output follows the watermark and is treated as late downstream. With more than maxInFlightRecords such timers for K, the drain inside seizeCapacity can never progress, because the release is further up the same stack.",
+            "evidence": "AsyncExecutionController.java:197-211 runs completeOneRecord before release, decrement and tryActivateOneByKey. KeyAccountingUnit.occupy uses putIfAbsent on the key. AbstractStreamOperator.java:612-617 advances timers and then emits the watermark.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Timer callbacks that wait on state are not awaited before the watermark is forwarded",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 271,
+            "trigger": "onEventTime does an async state read and emits in thenAccept.",
+            "wrong_behavior": "The wrapped super.processWatermark calls advanceWatermark, which returns while the timer's state request is pending, then emits the watermark immediately. The timer output is emitted after the watermark that fired it and may be dropped as late. The V2 operator does the same.",
+            "evidence": "InternalTimerServiceAsyncImpl.advanceWatermark does not drain after maintainContextAndProcess. AbstractStreamOperator.java:612-617 emits the watermark right after advancing. The only drain is the one in onNonRecord for pre-watermark records; it runs around the action, not between timer firing and emit.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Two-input V1 operators forward WatermarkStatus without going through the epoch manager",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 275,
+            "trigger": "A two-input async operator has records in flight and receives processWatermarkStatus1 or 2 that makes the combined status idle without advancing the watermark.",
+            "wrong_behavior": "The status is emitted immediately, with no epoch switch or drain. Outputs from earlier records are then emitted after the IDLE status. The one-input path and the V2 operator do order status behind those records.",
+            "evidence": "The override covers only processWatermarkStatus(WatermarkStatus). processWatermarkStatus1/2 are final and call the private processWatermarkStatus(status, index) at AbstractStreamOperator.java:637-654, which calls output.emitWatermarkStatus directly.",
+            "confidence": 0.85
+          },
+          {
+            "title": "V2 processWatermarkStatus calls super.processWatermark and skips subclass overrides",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperatorV2.java",
+            "line": 213,
+            "trigger": "A subclass of AbstractAsyncStateStreamOperatorV2 overrides processWatermark, and an input going idle advances the combined watermark.",
+            "wrong_behavior": "The subclass's watermark logic (flushing, holding back or transforming the watermark) is skipped for this advance, and the base method advances timers and emits directly. AbstractStreamOperatorV2.processWatermarkStatus and reportWatermark both dispatch virtually.",
+            "evidence": "AbstractAsyncStateStreamOperatorV2.java:212-215 uses super.processWatermark. AbstractStreamOperatorV2.java:499-500 calls processWatermark(...) virtually.",
+            "confidence": 0.8
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 14614,
+        "cache_read_input_tokens": 494598,
+        "cache_creation_input_tokens": 77933,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 14614,
+            "cacheReadInputTokens": 494598,
+            "cacheCreationInputTokens": 77933,
+            "webSearchRequests": 0,
+            "costUSD": 0.5073638,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6612,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77933,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5073638,
+        "estimated_cost_usd": null,
+        "duration_s": 96.054
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. tryFinish sets FINISHED before action.run() while the epoch is still at the queue head. A timer context built inside the action is counted in the new active epoch, SYNC_POINT completes inline (StateRequestBuffer.enqueueToActive), and the disposer runs synchronously. The nested tryFinishInQueue therefore pops the head and the outer pop() hits an empty list. No guard exists. StreamTaskStateInitializerImpl does not yet create a timer manager for async backends, so this needs InternalTimerServiceAsyncImpl to be driven by the controller; hence MAJOR rather than BLOCKING."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. disposeContext runs the epoch action through completeOneRecord before keyAccountingUnit.release and before the in-flight decrement. Same-key timers are blocked and the watermark is emitted first. The seizeCapacity hang has the same root cause, so it is merged here. It has the same timer wiring caveat as the re-entrancy finding."
+          },
+          {
+            "ids": [
+              "statements-C1",
+              "runtime-D2"
+            ],
+            "decision": "report",
+            "reason": "The dismissal only considered the default RECORD_ORDER. getElementOrder() is overridable, and AsyncStateProcessing.makeRecordProcessor explicitly supports FIRST_STATE_ORDER, which issues no SYNC_POINT. RecordContext.referenceCountReachedZero calls the disposer only if keyOccupied, so a record without state access never decrements the epoch count that buildContext incremented."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. StreamTwoInputProcessorFactory calls the final processWatermarkStatus1/2, which go to the private AbstractStreamOperator.processWatermarkStatus(status, index). That method emits the status directly and never reaches the new override. The one-input and V2 paths are ordered by this commit, but this one is not."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C5",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The new V2 override copies the parent body but replaces the virtual processWatermark call with super.processWatermark. reportWatermark and the parent method both dispatch virtually. A subclass override is therefore silently skipped only for idleness-driven advances. The effect is limited to subclasses that override processWatermark, so MINOR."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C6"
+            ],
+            "decision": "drop",
+            "reason": "These operators already require a keyed async backend. On V1, setKeyContextElement1 is overridden, so RecordProcessorUtils does not omit the key context, and setAsyncKeyedContextElement dereferences the null controller and key selector on the first record. On both V1 and V2, snapshotState already dereferences the null controller. Non-keyed use was not supported before this commit, and it fails immediately and visibly."
+          },
+          {
+            "ids": [
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "decision": "drop",
+            "reason": "Existed before in the same form. AbstractStreamOperator.processWatermark emits right after advanceWatermark, and InternalTimerServiceAsyncImpl.advanceWatermark does not wait for timer state callbacks. The commit changes neither. The epoch contract covers records that arrived before the watermark, not work started by its timers, and timer support for async backends is still an explicit TODO in StreamTaskStateInitializerImpl."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct. ContextStateFutureImpl.postComplete(false) submits the disposer through callbackRunner, which is mailboxExecutor.execute in StateFutureFactory, so the epoch counters are only changed on the task thread."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "MAJOR",
+            "title": "Re-entrant tryFinishInQueue pops the running epoch, then the outer pop() throws NoSuchElementException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/EpochManager.java",
+            "line": 127,
+            "failure": "A watermark action fires an event-time timer through InternalTimerServiceAsyncImpl on a free key, and the callback leaves no state request pending. The timer's context is counted in the new active epoch and disposed inline, so completeOneRecord re-enters tryFinishInQueue while the outer call is still inside peek().tryFinish(). The old epoch is already marked FINISHED, so the nested call pops it, and the outer outputQueue.pop() then throws NoSuchElementException outside wrappedAction's try, failing the task. If more epochs are queued, their actions run in the middle of the current one. Timers are not yet wired for async state backends (TODO in StreamTaskStateInitializerImpl), but this breaks as soon as they are.",
+            "fix": "Add a FINISHING status that is set before action.run() and for which tryFinish() returns false. Set FINISHED only after the action returns, so nested calls leave the head alone and only the outer loop pops it."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Epoch action runs before the finishing record releases its key and in-flight slot",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 198,
+            "failure": "A watermark waits on an in-flight record of key K and fires an event-time timer for K. disposeContext calls completeOneRecord first, which runs the watermark action while K is still occupied, so the timer goes to the blocking buffer and the watermark is emitted before the timer runs. The timer's output then arrives behind the watermark and can be dropped as late. If more timers for K are due than maxInFlightRecordNum allows, seizeCapacity loops forever in drainInflightRecords, because the release it waits for is further up the same stack. This needs async timers, which are not yet wired for async state backends.",
+            "fix": "Move epochManager.completeOneRecord(toDispose.getEpoch()) to the end of disposeContext, after the key release, the in-flight decrement and tryActivateOneByKey."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "A record without any state request never leaves its epoch, so watermarks stall permanently",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/asyncprocessing/AsyncExecutionController.java",
+            "line": 172,
+            "failure": "An operator whose getElementOrder() returns FIRST_STATE_ORDER processes a record without accessing state, for example because it filters the record out. buildContext has already incremented the epoch count through onRecord(), but RecordContext.referenceCountReachedZero calls the disposer only if keyOccupied is true, so completeOneRecord is never called. The next watermark's epoch never finishes and all later epochs queue behind it, so no watermark or watermark status is emitted again and outputQueue grows without bound. drainInflightRecords(0) still returns because inFlightRecordNum is 0, so the stall is silent.",
+            "fix": "Complete the epoch whenever a context's reference count reaches zero, even if the key was never occupied. Keep the key release and in-flight decrement conditional on keyOccupied."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Two-input V1 async operators emit WatermarkStatus ahead of in-flight records",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperator.java",
+            "line": 275,
+            "failure": "A two-input AbstractAsyncStateStreamOperator has records in flight when processWatermarkStatus1 or 2 makes the combined status idle without advancing the combined watermark. Those final methods call the private AbstractStreamOperator.processWatermarkStatus(status, index), which calls output.emitWatermarkStatus directly and bypasses the new override and processNonRecord. IDLE is forwarded before the outputs of earlier records. Downstream then ignores this channel for watermarks, can advance past those records, and may treat them as late.",
+            "fix": "Make AbstractStreamOperator.processWatermarkStatus(WatermarkStatus, int) overridable, and override it in AbstractAsyncStateStreamOperator to run through asyncExecutionController.processNonRecord, as the V2 operator does."
+          },
+          {
+            "severity": "MINOR",
+            "title": "V2 processWatermarkStatus bypasses subclass processWatermark overrides",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/operators/asyncprocessing/AbstractAsyncStateStreamOperatorV2.java",
+            "line": 213,
+            "failure": "A subclass overrides processWatermark, for example to flush or adjust on watermarks, and one input going idle advances the combined watermark. The new lambda calls super.processWatermark, which goes straight to AbstractStreamOperatorV2 and skips the override. The parent's processWatermarkStatus and reportWatermark both dispatch virtually. The subclass logic is therefore silently skipped only for idleness-driven watermarks.",
+            "fix": "Dispatch the advanced watermark through the virtual processWatermark(...), as the parent does. For example, update the combined status outside the epoch action, call processWatermark(...) if it advanced, and then emit the status change through processNonRecord."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9598,
+        "cache_read_input_tokens": 288556,
+        "cache_creation_input_tokens": 77822,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 9598,
+            "cacheReadInputTokens": 288556,
+            "cacheCreationInputTokens": 77822,
+            "webSearchRequests": 0,
+            "costUSD": 0.8722872,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3440,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77822,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8722872,
+        "estimated_cost_usd": null,
+        "duration_s": 85.038
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:04:18.264153+00:00"
+}

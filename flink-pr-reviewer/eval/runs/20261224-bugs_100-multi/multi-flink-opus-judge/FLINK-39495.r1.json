@@ -1,0 +1,629 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-39495",
+  "subsystem": "table-runtime",
+  "split": "holdout",
+  "introducing_sha": "4997ca40a3f757088be05f117612066cc3382a4f",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Table.fromChangelog() with op_mapping always fails validation\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/inference/strategies/FromChangelogTypeStrategy.java:169`\n\n- **Failure:** Calling `table.fromChangelog(map(\"c, r\", \"INSERT\", ...).asArgument(\"op_mapping\"))`, as shown in the new Javadoc and docs, runs this validation with the Table API's `TableApiCallContext`. Its `isArgumentLiteral` returns true only for `ValueLiteralExpression` and `TypeLiteralExpression`, while `Expressions.map(...)` resolves to a call of the MAP function. The check therefore throws \"The 'op_mapping' argument must be a constant MAP literal.\" for every mapping. Only the SQL path (`OperatorBindingCallContext`) recognizes MAP constructors, and the only Table API test passes no arguments.\n- **Fix:** Teach `ResolveCallByArgumentsRule.TableApiCallContext` to treat a MAP call with literal operands as a literal and to return it as a `Map` from `getArgumentValue`, mirroring `OperatorBindingCallContext`. Add a Table API test with `op_mapping`. Also fix the Javadoc example in `Table.java`, which maps UPDATE_AFTER without UPDATE_BEFORE and would be rejected anyway.\n\n## 2. [MAJOR] eval() overwrites the RowKind of the shared input row\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java:144`\n\n- **Failure:** `ProjectedRowData.setRowKind` delegates to the wrapped row, so this line changes the upstream operator's record and never restores it. With `pipeline.object-reuse=true`, chained outputs share the same RowData instance. If a statement set writes the same `cdc_stream` both through FROM_CHANGELOG and directly to another sink, the second branch can receive a 'DELETE' or 'UPDATE_BEFORE' event as -D or -U instead of +I. A branch planned as insert-only then silently retracts or loses rows, or fails on the unexpected kind.\n- **Fix:** Set the kind on a row owned by the function instead of on the input. For example, wrap the projection in a reused `JoinedRowData` with an empty second row, as `ToChangelogFunction` does with its own wrapper, and call `setRowKind` on that wrapper.\n\n## 3. [MAJOR] NULL op code is read without a null check and can be taken for a valid operation\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java:137`\n\n- **Failure:** The op column may be nullable, but `input.getString(opColumnIndex)` is called without `isNullAt`. For a `ColumnarRowData` (e.g. a Parquet source chained to the function with `pipeline.object-reuse=true`), `getString` ignores the null flag. `HeapBytesVector.getBytes` then returns the dictionary entry for a leftover id, or bytes left from an earlier batch. That value can be a valid code such as 'INSERT' or 'DELETE', so a row with a NULL op is emitted with an arbitrary change kind instead of being dropped as unmapped.\n- **Fix:** Return early when `input.isNullAt(opColumnIndex)` is true, before calling `getString`.\n\n## 4. [MINOR] Duplicate input codes in op_mapping keys pass validation and fail with IllegalStateException\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/inference/strategies/FromChangelogTypeStrategy.java:203`\n\n- **Failure:** `op_mapping => MAP['c, r', 'INSERT', 'r', 'DELETE']` or `MAP['c, c', 'INSERT']` passes validation because `validateOpMappingValues` checks only the values for duplicates. `FromChangelogFunction.parseOpMapping` later splits the keys and calls `Collectors.toMap` without a merge function. Creating the function then fails with a raw `IllegalStateException: Duplicate key` that does not mention `op_mapping`. TO_CHANGELOG reports the equivalent mistake as a ValidationException.\n- **Fix:** In the input validation, split each key on commas, trim the codes, and fail with a message naming the duplicate code if it was already seen, as `ToChangelogTypeStrategy.validateOpMappingKeys` does.",
+  "review_usage": {
+    "input_tokens": 64,
+    "output_tokens": 47681,
+    "cache_read_input_tokens": 2925392,
+    "cache_creation_input_tokens": 469189,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 48,
+        "outputTokens": 34585,
+        "cacheReadInputTokens": 2107145,
+        "cacheCreationInputTokens": 316548,
+        "webSearchRequests": 0,
+        "costUSD": 1.8228525000000002,
+        "thinkingTokens": 15153,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 316548
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 16,
+        "outputTokens": 15990,
+        "cacheReadInputTokens": 818247,
+        "cacheCreationInputTokens": 152641,
+        "webSearchRequests": 0,
+        "costUSD": 1.7046414,
+        "thinkingTokens": 5068,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 152641
+      }
+    },
+    "reported_cost_usd": 3.5274939,
+    "estimated_cost_usd": null,
+    "duration_s": 391.481
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.85,
+    "matched_excerpt": "The op column may be nullable, but `input.getString(opColumnIndex)` is called without `isNullAt`. ... so a row with a NULL op is emitted with an arbitrary change kind instead of being dropped as unmapped.",
+    "reasoning": "The ground-truth bug is that FROM_CHANGELOG silently drops rows with NULL or unmapped op codes through a bare `return;`. The fix is to fail loudly with a TableRuntimeException.\n\nFinding 3 is in the same code path (op code handling in FromChangelogFunction.eval) and notes the missing null check for a NULL op code. However, its failure mechanism is different: it says columnar rows may return stale bytes, so a NULL op could be read as a valid code.\n\nThe review treats dropping unmapped rows as the intended behaviour and recommends returning early for NULL, which keeps the silent data loss the real fix removes. It therefore touches the right area without identifying the actual defect.\n\nThe other findings (op_mapping literal validation in the Table API, RowKind mutation on the input row, duplicate mapping keys) are unrelated to this bug. They are concrete, actionable claims, so none is counted as noise, although they were not verified against the code.",
+    "total_findings": 4,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 959,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2727,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 959,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2727,
+          "webSearchRequests": 0,
+          "costUSD": 0.0207801,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 391,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2727,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0207801,
+      "estimated_cost_usd": null,
+      "duration_s": 6.697
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "1d710ecbef20",
+  "scoring_hash": "d92ff313e467",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "Table.fromChangelog / TableImpl.fromChangelog",
+            "checked": "Delegates to process() the same way toChangelog does. PyFlink omission is listed explicitly in the completeness test."
+          },
+          {
+            "location": "BuiltInFunctionDefinition field, getter, builder, constructor",
+            "checked": "Value is passed through build(). No copy, equals or serialization path needs it: compiled plans store the qualified name and re-resolve the definition."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions.FROM_CHANGELOG",
+            "checked": "Compared with TO_CHANGELOG and checked static args, row semantics with no SUPPORT_UPDATES (input is required insert-only) and the fixed ChangelogMode.all()."
+          },
+          {
+            "location": "ChangelogModeStrategy",
+            "checked": "Its only consumer is queryPtfChangelogMode."
+          },
+          {
+            "location": "FromChangelogTypeStrategy input strategy and validation",
+            "checked": "Compared with ToChangelogTypeStrategy and SystemInputStrategy. Duplicate input codes are not validated."
+          },
+          {
+            "location": "FromChangelogTypeStrategy output strategy and buildOutputFields",
+            "checked": "Checked against SystemOutputStrategy: no partition or pass-through prefix for row semantics, and on_time is rejected for updating output by verifyOnTimeForUpdates."
+          },
+          {
+            "location": "SpecificInputTypeStrategies / SpecificTypeStrategies constants",
+            "checked": "Wired to the right strategies."
+          },
+          {
+            "location": "ValidationOnlyInputTypeStrategy",
+            "checked": "SystemInputStrategy treats static args as authoritative for the count. Returns the argument types unchanged, as required."
+          },
+          {
+            "location": "FlinkChangelogModeInferenceProgram.queryPtfChangelogMode",
+            "checked": "All three call sites (modify, update and delete kind) reach the new case. Looked at the other planner visitors that handle PTF nodes, including the NDU visitor."
+          },
+          {
+            "location": "FlinkChangelogModeInferenceProgram.verifyPtfTableArgsForUpdates",
+            "checked": "The relaxation for retract output applies to user PTFs too. Upsert and I/D-only modes are still rejected for row semantics."
+          },
+          {
+            "location": "FromChangelogFunction constructor, open, resolveOpColumnName",
+            "checked": "Column index and projection match the output type strategy. Built from the CallContext like ToChangelogFunction."
+          },
+          {
+            "location": "FromChangelogFunction.buildOpMap / parseOpMapping",
+            "checked": "Compared with ToChangelogFunction.buildOpMap. toMap throws on duplicate keys."
+          },
+          {
+            "location": "FromChangelogFunction.eval",
+            "checked": "Compared output row construction with ToChangelogFunction. ProjectedRowData.setRowKind writes through to the input row."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Updating output of FROM_CHANGELOG fails to plan under TRY_RESOLVE non-deterministic-update strategy",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/StreamNonDeterministicUpdatePlanVisitor.java",
+            "line": 222,
+            "trigger": "Set table.optimizer.non-deterministic-update.strategy=TRY_RESOLVE and run INSERT INTO sink SELECT * FROM FROM_CHANGELOG(input => TABLE cdc_stream).",
+            "wrong_behavior": "Planning throws UnsupportedOperationException 'Unsupported to visit node StreamPhysicalProcessTableFunction', so the new built-in cannot be used with that setting.",
+            "evidence": "StreamNonDeterministicUpdatePlanVisitor.visit (lines 158-226) has no StreamPhysicalProcessTableFunction branch. FROM_CHANGELOG declares ChangelogMode.all(), so the sink input is updating and the visitor descends into it. CommonSemanticTestBase:193-194 sets TRY_RESOLVE, and FromChangelogSemanticTests overrides it to IGNORE. The visitor gap predates this commit for user PTFs, but the commit exposes it with a built-in.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Overlapping input codes in op_mapping pass validation and crash with IllegalStateException",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 131,
+            "trigger": "op_mapping => MAP['c, r', 'INSERT', 'r', 'DELETE'], or a single key 'c, c' mapped to 'INSERT'.",
+            "wrong_behavior": "Collectors.toMap throws a raw IllegalStateException 'Duplicate key' when the function is specialized, instead of a ValidationException that names op_mapping.",
+            "evidence": "validateOpMappingValues (FromChangelogTypeStrategy, around lines 204-232) checks only values for duplicates and never splits keys. parseOpMapping uses toMap without a merge function. The sibling TO_CHANGELOG validates every comma-split name in its keys (ToChangelogTypeStrategy:154-184).",
+            "confidence": 0.85
+          },
+          {
+            "title": "eval mutates the RowKind of the incoming row through ProjectedRowData",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 143,
+            "trigger": "pipeline.object-reuse=true, with the same append-only source or view feeding both FROM_CHANGELOG and another chained consumer in a statement set; an 'd'/DELETE event arrives and FROM_CHANGELOG's branch runs first.",
+            "wrong_behavior": "The shared input RowData is left with RowKind DELETE or UPDATE_*, so the sibling branch, planned as insert-only, sees a retraction and can lose or corrupt data.",
+            "evidence": "projectedOutput.replaceRow(input); projectedOutput.setRowKind(rowKind). ProjectedRowData.setRowKind delegates to the wrapped row. The sibling ToChangelogFunction:113 wraps the input in its own JoinedRowData and never sets a kind on the input. The open step is whether the shared object actually reaches both chained branches in this topology; I did not reproduce it.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Changelog mode is always all(), even when op_mapping can only produce INSERT",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 832,
+            "trigger": "INSERT INTO an append-only sink SELECT * FROM FROM_CHANGELOG(input => TABLE s, op_mapping => MAP['c, r', 'INSERT']).",
+            "wrong_behavior": "The planner treats the output as I/UB/UA/D and rejects the append-only sink, or adds stateful update handling, although the function can only emit inserts.",
+            "evidence": ".changelogModeStrategy(ctx -> ChangelogMode.all()) ignores the mapping. The strategy receives only a ChangelogContext, which exposes no argument values. FromChangelogInputTypeStrategyTest calls this mapping 'append mode, no updates'.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Compiled plan restore loses the changelog strategy or cannot resolve the new function",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/serde/RexNodeJsonSerializer.java",
+            "line": 443,
+            "reason": "Built-ins are serialized by qualified name and resolved again to the same static definition, and StreamExecProcessTableFunction receives the output changelog mode directly."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 12709,
+        "cache_read_input_tokens": 834226,
+        "cache_creation_input_tokens": 120173,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 12709,
+            "cacheReadInputTokens": 834226,
+            "cacheCreationInputTokens": 120173,
+            "webSearchRequests": 0,
+            "costUSD": 0.6912406,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4627,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 120173,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6912406,
+        "estimated_cost_usd": null,
+        "duration_s": 82.006
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "BuiltInFunctionDefinition: changelogModeStrategy field, constructor, getter, builder",
+            "checked": "Final, immutable field set once by the builder; the only reader in planner main code is queryPtfChangelogMode; no shared mutable state."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions.FROM_CHANGELOG",
+            "checked": "Stateless, row-semantic input without SUPPORT_UPDATES (children must be insert-only); the strategy lambda returns ChangelogMode.all() and holds no state."
+          },
+          {
+            "location": "ChangelogModeStrategy",
+            "checked": "Stateless functional interface; no lifecycle or threading impact."
+          },
+          {
+            "location": "FromChangelogTypeStrategy (input/output strategies and helpers)",
+            "checked": "Pure functions over CallContext with immutable static constants; nothing is kept between calls."
+          },
+          {
+            "location": "SpecificInputTypeStrategies / SpecificTypeStrategies constants",
+            "checked": "Aliases only."
+          },
+          {
+            "location": "ValidationOnlyInputTypeStrategy",
+            "checked": "Stateless base class."
+          },
+          {
+            "location": "TableImpl.fromChangelog / Table.fromChangelog",
+            "checked": "Delegates to process(); no state."
+          },
+          {
+            "location": "FlinkChangelogModeInferenceProgram.queryPtfChangelogMode",
+            "checked": "Followed the ModifyKind, UpdateKind and DeleteKind visitor call sites: all() yields a retract, full-delete trait; an upsert requirement can fall back to BEFORE_AND_AFTER; runtime produced mode goes to the PTF collector."
+          },
+          {
+            "location": "FlinkChangelogModeInferenceProgram.verifyPtfTableArgsForUpdates",
+            "checked": "Relaxation for retract output; the non-keyed transformation keeps the input parallelism (StreamExecProcessTableFunction:359-371), so this operator adds no reordering."
+          },
+          {
+            "location": "FromChangelogFunction constructor",
+            "checked": "Fields (HashMap or Map.of, int, int[]) are serializable and only read after construction; no resources acquired."
+          },
+          {
+            "location": "FromChangelogFunction.open",
+            "checked": "Transient map and projection are rebuilt per task instance on every open or restart; nothing to close."
+          },
+          {
+            "location": "FromChangelogFunction.resolveOpColumnName / buildOpMap / parseOpMapping",
+            "checked": "Run at construction only; no runtime or recovery state."
+          },
+          {
+            "location": "FromChangelogFunction.eval",
+            "checked": "Traced row ownership: setRowKind on the projection writes through to the input row (see concern). No state or timers; a dropped row leaves nothing behind."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "eval() changes the RowKind of the shared input row, which corrupts sibling consumers when object reuse is on",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 144,
+            "trigger": "pipeline.object-reuse=true and the operator feeding FROM_CHANGELOG also feeds another chained consumer. Example: a statement set with a reused cdc_stream source, `INSERT INTO t SELECT * FROM FROM_CHANGELOG(input => TABLE cdc_stream)` and `INSERT INTO raw_log SELECT * FROM cdc_stream`, with the FROM_CHANGELOG branch processing each record first. A record with op='DELETE' or 'UPDATE_BEFORE' arrives.",
+            "wrong_behavior": "ProjectedRowData.setRowKind writes through to the input RowData, which is the upstream's own object. The sibling chained operator then receives the same row marked -D or -U instead of +I. The append-only raw_log branch gets retractions, so rows are deleted or lost, or the job fails on an unexpected row kind. The result depends on the order of the chained outputs.",
+            "evidence": "FromChangelogFunction.java:143-145 calls projectedOutput.replaceRow(input); projectedOutput.setRowKind(rowKind). ProjectedRowData.java:86-88 does row.setRowKind(kind). ProcessRowTableOperator.java:80-85 passes element.getValue() straight to the runner. The non-keyed transformation is chainable (StreamExecProcessTableFunction.java:359-371). The sibling ToChangelogFunction never mutates its input (it sets no kind and wraps it in JoinedRowData). The row kind is never restored after collect. Not re-read here: the standard Flink behavior that with object reuse, chained outputs share one record instance without copying.",
+            "confidence": 0.82
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Row-semantic retract output could be reordered between UPDATE_BEFORE and UPDATE_AFTER by this operator",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecProcessTableFunction.java",
+            "line": 369,
+            "reason": "createNonKeyedTransformation uses inputTransform.getParallelism(), so the edge into the PTF is forward and no rebalance is introduced by it."
+          },
+          {
+            "title": "Upsert sink requiring only UPDATE_AFTER would make the PTF collector reject UPDATE_BEFORE rows",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkChangelogModeInferenceProgram.scala",
+            "line": 1716,
+            "reason": "The strategy always returns ChangelogMode.all(), so the UpdateKind trait is derived from a mode containing UPDATE_BEFORE, and the runtime produced mode checked at PassThroughCollectorBase.java:73 includes all four kinds."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 11658,
+        "cache_read_input_tokens": 535466,
+        "cache_creation_input_tokens": 91113,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 11658,
+            "cacheReadInputTokens": 535466,
+            "cacheCreationInputTokens": 91113,
+            "webSearchRequests": 0,
+            "costUSD": 0.5346066,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6062,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 91113,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5346066,
+        "estimated_cost_usd": null,
+        "duration_s": 77.047
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "Table.fromChangelog / TableImpl.fromChangelog",
+            "checked": "Delegates to process() with the function name and varargs; zero and named args pass through."
+          },
+          {
+            "location": "BuiltInFunctionDefinition: field, constructor, getChangelogModeStrategy, Builder",
+            "checked": "Nullable strategy wired through constructor and build(); Optional accessor correct."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions.FROM_CHANGELOG",
+            "checked": "Arg order and optionality match eval signature; row-semantic table without SUPPORT_UPDATES; mode all() is unconditional."
+          },
+          {
+            "location": "ChangelogModeStrategy",
+            "checked": "Single-method interface, no logic."
+          },
+          {
+            "location": "FromChangelogTypeStrategy INPUT/OUTPUT strategies",
+            "checked": "Traced default and custom args; output drops the op column by exact name."
+          },
+          {
+            "location": "validateInputs / validateTableArg / validateOpDescriptor",
+            "checked": "Order ensures table and single-name descriptor before use; DEFAULT treated as absent."
+          },
+          {
+            "location": "validateOpColumn",
+            "checked": "Missing and non-string cases handled; CHAR(n) is accepted (see concerns)."
+          },
+          {
+            "location": "validateOpMapping / validateOpMappingValues",
+            "checked": "Trim and duplicate checks on values; NULL values and duplicate split keys not handled (see concerns)."
+          },
+          {
+            "location": "resolveOpColumnName / buildOutputFields",
+            "checked": "Default 'op'; filter matches the runtime projection."
+          },
+          {
+            "location": "SpecificInputTypeStrategies / SpecificTypeStrategies constants; ValidationOnlyInputTypeStrategy",
+            "checked": "Aliases point to the right strategies; any() arg count with static args."
+          },
+          {
+            "location": "FlinkChangelogModeInferenceProgram.queryPtfChangelogMode",
+            "checked": "New builtin branch mirrors the ChangelogFunction branch."
+          },
+          {
+            "location": "verifyPtfTableArgsForUpdates",
+            "checked": "Early return for insert-only or UB-containing modes; other modes still reject row semantics."
+          },
+          {
+            "location": "FromChangelogFunction constructor",
+            "checked": "Op index and output indices consistent with the type strategy; mapping parsed once."
+          },
+          {
+            "location": "open / resolveOpColumnName / buildOpMap / parseOpMapping",
+            "checked": "StringData map built in open; toMap throws on duplicate codes (see concerns)."
+          },
+          {
+            "location": "eval",
+            "checked": "Null and unmapped codes dropped; setRowKind on the projection writes through to the input row (see concerns); collector checks the kind against all()."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "eval mutates the input record's RowKind in place",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 144,
+            "trigger": "pipeline.object-reuse=true and the operator feeding FROM_CHANGELOG also fans out to a second chained consumer (e.g. a statement set writing the raw cdc_stream to another sink). An input record with op='DELETE' or 'UPDATE_BEFORE' reaches FROM_CHANGELOG first.",
+            "wrong_behavior": "projectedOutput.setRowKind writes through to the shared input RowData, and it is never restored. The sibling consumer then sees the +I record as -D or -U, giving wrong results or an append-only violation.",
+            "evidence": "ProjectedRowData.setRowKind calls row.setRowKind(kind) (ProjectedRowData.java:86-87); eval does replaceRow(input) then setRowKind (FromChangelogFunction.java:142-145); ProcessRowTableOperator.processElement passes element.getValue() without copying (ProcessRowTableOperator.java:81-85). The sibling ToChangelogFunction uses a JoinedRowData wrapper and never writes to the input. Open step: that the generated runner hands the same instance to eval (internal RowData conversion is identity) and that chained broadcast with object reuse shares the record.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Duplicate input codes across or within op_mapping keys crash with IllegalStateException",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 129,
+            "trigger": "op_mapping => MAP['c, r', 'INSERT', 'r', 'DELETE'], or MAP['c, c', 'INSERT'].",
+            "wrong_behavior": "Validation passes, then the function constructor fails during specialization with a raw 'IllegalStateException: Duplicate key' instead of a ValidationException naming the argument.",
+            "evidence": "validateOpMappingValues only checks values for duplicates (FromChangelogTypeStrategy.java:207-236); parseOpMapping splits keys and uses Collectors.toMap without a merge function (FromChangelogFunction.java:120-129).",
+            "confidence": 0.9
+          },
+          {
+            "title": "CHAR(n) op column is accepted but padded codes never match",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 138,
+            "trigger": "The op column is declared CHAR(13) (e.g. from CAST or a source that pads), so the value is 'INSERT' followed by spaces, or a custom mapping 'c' is compared against 'c ' in a CHAR(2) column.",
+            "wrong_behavior": "The exact StringData lookup misses, so the affected rows are silently dropped (possibly all except 'UPDATE_BEFORE', which fills all 13 characters).",
+            "evidence": "validateOpColumn accepts the whole CHARACTER_STRING family, including CHAR (FromChangelogTypeStrategy.java:154); eval looks up the untrimmed value (FromChangelogFunction.java:137-141). Open step: that the values arrive padded at runtime.",
+            "confidence": 0.45
+          },
+          {
+            "title": "NULL value in op_mapping throws NPE during validation",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/inference/strategies/FromChangelogTypeStrategy.java",
+            "line": 210,
+            "trigger": "op_mapping => MAP['c', CAST(NULL AS STRING)], or a NULL literal value in the map.",
+            "wrong_behavior": "value.trim() throws NullPointerException (or literal extraction fails obscurely) instead of producing a validation error.",
+            "evidence": "OperatorBindingCallContext.convertMap puts a possibly null value from RexLiteral.stringValue into the map (only null keys are skipped); validateOpMappingValues calls value.trim() unguarded. Open step: whether a CAST(NULL) operand reaches convertMap as a literal.",
+            "confidence": 0.35
+          },
+          {
+            "title": "Output changelog mode is always all(), even for insert-only mappings",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 832,
+            "trigger": "op_mapping => MAP['c, r', 'INSERT'] written into an append-only sink.",
+            "wrong_behavior": "The planner rejects the query because the node declares UPDATE and DELETE changes that it can never emit.",
+            "evidence": ".changelogModeStrategy(ctx -> ChangelogMode.all()) ignores the op_mapping argument; the input strategy explicitly treats INSERT-only mappings as valid.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 10218,
+        "cache_read_input_tokens": 737453,
+        "cache_creation_input_tokens": 105262,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 10218,
+            "cacheReadInputTokens": 737453,
+            "cacheCreationInputTokens": 105262,
+            "webSearchRequests": 0,
+            "costUSD": 0.5970053000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4464,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 105262,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5970053000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 68.984
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. ProjectedRowData.setRowKind writes to the wrapped row, ProcessRowTableOperator passes element.getValue() uncopied, and built-in PTFs use internal RowData so there is no conversion copy. With object reuse OperatorChain uses ChainingOutput plus CopyingBroadcastingOutputCollector, which only shallow-copies the StreamRecord, so siblings share the row."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. validateOpMappingValues never inspects keys, and parseOpMapping uses Collectors.toMap without a merge function. The sibling TO_CHANGELOG validates each comma-separated key entry for duplicates."
+          },
+          {
+            "ids": [
+              "contracts-C1"
+            ],
+            "decision": "drop",
+            "reason": "The missing visitor branch is an existing limitation for every PTF with updating output. It fails at planning with an explicit message, only under the non-default TRY_RESOLVE setting, and the existing PTF and TO_CHANGELOG tests override it the same way."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C5"
+            ],
+            "decision": "drop",
+            "reason": "Declaring all() is a conservative superset, so results stay correct. ChangelogContext exposes no scalar arguments, the function is documented as producing a potentially updating table, and an append-only sink is rejected at planning. This is an enhancement, not a defect."
+          },
+          {
+            "ids": [
+              "statements-C3"
+            ],
+            "decision": "drop",
+            "reason": "The docs require a STRING op column, and codes are matched exactly with unmapped codes documented as dropped. No producer of padded CHAR(n) op codes was shown, and a cast or trim in the query resolves it."
+          },
+          {
+            "ids": [
+              "statements-C4"
+            ],
+            "decision": "drop",
+            "reason": "A NULL target operation is an invalid argument that fails immediately at planning. Only the exception type is poor, and the null passes through the shared OperatorBindingCallContext.convertMap."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: StreamExecProcessTableFunction persists outputChangelogMode as a JSON property, so restore does not depend on the strategy."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: createNonKeyedTransformation uses the input's parallelism and adds no repartitioning."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: queryPtfChangelogMode derives the update trait from ChangelogMode.all(), so UPDATE_BEFORE is in the produced mode checked by the collector."
+          },
+          {
+            "ids": [
+              "judge-N1"
+            ],
+            "decision": "report",
+            "reason": "New. TableApiCallContext.isArgumentLiteral accepts only ValueLiteralExpression and TypeLiteralExpression, but Expressions.map() is a call to the MAP function. SystemInputStrategy runs the new validation during Table API resolution, so the documented op_mapping usage of fromChangelog always fails."
+          },
+          {
+            "ids": [
+              "judge-N2"
+            ],
+            "decision": "report",
+            "reason": "New. eval calls getString on the op column without isNullAt. ColumnarRowData.getString and HeapBytesVector.getBytes ignore the null flag and return stale or dictionary content, which can be a valid op code."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Table.fromChangelog() with op_mapping always fails validation",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/inference/strategies/FromChangelogTypeStrategy.java",
+            "line": 169,
+            "failure": "Calling `table.fromChangelog(map(\"c, r\", \"INSERT\", ...).asArgument(\"op_mapping\"))`, as shown in the new Javadoc and docs, runs this validation with the Table API's `TableApiCallContext`. Its `isArgumentLiteral` returns true only for `ValueLiteralExpression` and `TypeLiteralExpression`, while `Expressions.map(...)` resolves to a call of the MAP function. The check therefore throws \"The 'op_mapping' argument must be a constant MAP literal.\" for every mapping. Only the SQL path (`OperatorBindingCallContext`) recognizes MAP constructors, and the only Table API test passes no arguments.",
+            "fix": "Teach `ResolveCallByArgumentsRule.TableApiCallContext` to treat a MAP call with literal operands as a literal and to return it as a `Map` from `getArgumentValue`, mirroring `OperatorBindingCallContext`. Add a Table API test with `op_mapping`. Also fix the Javadoc example in `Table.java`, which maps UPDATE_AFTER without UPDATE_BEFORE and would be rejected anyway."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "eval() overwrites the RowKind of the shared input row",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 144,
+            "failure": "`ProjectedRowData.setRowKind` delegates to the wrapped row, so this line changes the upstream operator's record and never restores it. With `pipeline.object-reuse=true`, chained outputs share the same RowData instance. If a statement set writes the same `cdc_stream` both through FROM_CHANGELOG and directly to another sink, the second branch can receive a 'DELETE' or 'UPDATE_BEFORE' event as -D or -U instead of +I. A branch planned as insert-only then silently retracts or loses rows, or fails on the unexpected kind.",
+            "fix": "Set the kind on a row owned by the function instead of on the input. For example, wrap the projection in a reused `JoinedRowData` with an empty second row, as `ToChangelogFunction` does with its own wrapper, and call `setRowKind` on that wrapper."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "NULL op code is read without a null check and can be taken for a valid operation",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/functions/ptf/FromChangelogFunction.java",
+            "line": 137,
+            "failure": "The op column may be nullable, but `input.getString(opColumnIndex)` is called without `isNullAt`. For a `ColumnarRowData` (e.g. a Parquet source chained to the function with `pipeline.object-reuse=true`), `getString` ignores the null flag. `HeapBytesVector.getBytes` then returns the dictionary entry for a leftover id, or bytes left from an earlier batch. That value can be a valid code such as 'INSERT' or 'DELETE', so a row with a NULL op is emitted with an arbitrary change kind instead of being dropped as unmapped.",
+            "fix": "Return early when `input.isNullAt(opColumnIndex)` is true, before calling `getString`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Duplicate input codes in op_mapping keys pass validation and fail with IllegalStateException",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/inference/strategies/FromChangelogTypeStrategy.java",
+            "line": 203,
+            "failure": "`op_mapping => MAP['c, r', 'INSERT', 'r', 'DELETE']` or `MAP['c, c', 'INSERT']` passes validation because `validateOpMappingValues` checks only the values for duplicates. `FromChangelogFunction.parseOpMapping` later splits the keys and calls `Collectors.toMap` without a merge function. Creating the function then fails with a raw `IllegalStateException: Duplicate key` that does not mention `op_mapping`. TO_CHANGELOG reports the equivalent mistake as a ValidationException.",
+            "fix": "In the input validation, split each key on commas, trim the codes, and fail with a message naming the duplicate code if it was already seen, as `ToChangelogTypeStrategy.validateOpMappingKeys` does."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 13096,
+        "cache_read_input_tokens": 818247,
+        "cache_creation_input_tokens": 152641,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15990,
+            "cacheReadInputTokens": 818247,
+            "cacheCreationInputTokens": 152641,
+            "webSearchRequests": 0,
+            "costUSD": 1.7046414,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5068,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 152641,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.7046414,
+        "estimated_cost_usd": null,
+        "duration_s": 309.475
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:54:35.227089+00:00"
+}

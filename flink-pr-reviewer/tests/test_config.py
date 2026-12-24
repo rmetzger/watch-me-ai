@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from flink_reviewer.config import ENV_CONFIG, load_config, project_root
+from flink_reviewer.eval.models import load_variant
 
 
 def test_default_config_is_complete_and_valid() -> None:
@@ -12,6 +13,17 @@ def test_default_config_is_complete_and_valid() -> None:
     assert config.upstream.repo == "apache/flink"
     assert config.backend.type == "claude-code"
     assert config.budget.author_followups_per_pr == 3
+
+
+def test_default_reviewer_is_the_evaluated_variant() -> None:
+    """The website presents the variant's eval results as the quality of its reviews."""
+    config = load_config(include_local=False)
+    variant = load_variant("custom-flink-sonnet-5-6", root=project_root())
+
+    assert config.review.skill == variant.skill_path
+    assert config.models.review == variant.model
+    assert config.review.effort == (variant.effort or "")
+    assert (project_root() / config.review.skill).is_file()
 
 
 def test_paths_are_resolved_against_project_root() -> None:

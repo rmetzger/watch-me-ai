@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-29059",
+  "subsystem": "table",
+  "split": "holdout",
+  "introducing_sha": "8236644816a8070499ff4327b7ee71cbb4660afa",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found 6 issues: 1 blocking, 3 major and 2 minor. This comes from reading the code only; I didn't build or run anything.\n\nIn the paths below, `AnalyzeTableUtil` is in `flink-table-api-java/.../table/api/internal/`, and `SqlToOperationConverter` is in `flink-table-planner/.../planner/operations/`.\n\n## BLOCKING\n\n**1. Partition values go into the generated SQL unquoted**\n`AnalyzeTableUtil.generateAnalyzeSql`, the `partitionFilter` construction\n\n- **Failure:** the filter is built as `e.getKey() + \"=\" + e.getValue()`, using raw strings from the catalog's partition spec.\n  - A STRING partition `region=us` becomes `WHERE region=us`, so `us` is read as a column and validation fails.\n  - A DATE partition `dt=2022-01-01` becomes integer arithmetic (`2022-1-1`), which fails the type check.\n  - A numeric-looking string such as `007` isn't treated as that string.\n  - Keys aren't quoted either, so a partition column with a reserved-word name fails to parse.\n- **Coverage:** the tests only use INT and BIGINT partition keys, so none of this is exercised.\n- **Fix:** backtick-escape the keys. Render each value as a properly escaped literal of the column's type (for example `CAST('…' AS <type>)`). Also handle the default (null) partition with `IS NULL`.\n\n## MAJOR\n\n**2. Partition specs with values fail on catalogs without filter pushdown**\n`SqlToOperationConverter.getPartitionSpecs`\n\n- **Failure:** `ANALYZE TABLE t PARTITION(e=2, a) ...` calls `listPartitionsByFilter`. `GenericInMemoryCatalog`, the default catalog, throws `UnsupportedOperationException` there. The converter wraps it in a `ValidationException` with a null message. The tests pass only because `TestValuesCatalog` implements the method.\n- **Fix:** the spec is already key/value equality, so `listPartitions(path, new CatalogPartitionSpec(nonNullEntries))` would do, with no expression building or type conversion. Otherwise, fall back to `listPartitions` and prune, as `PushPartitionIntoTableSourceScanRule` does.\n\n**3. Column aliases and some identifiers aren't escaped**\n`AnalyzeTableUtil.getColumnStatsSelects`\n\n- **Failure:** source columns are backticked, but aliases are not (`AS %s` with `<col>_nullCount`, `<col>_max` and so on). A column named `` `order id` `` or `` `a-b` `` produces `AS order id_nullCount`, a parse error. A column name containing a backtick also breaks the quoted source reference.\n- **Fix:** escape both the references and the aliases, for example with `EncodingUtils.escapeIdentifier`, or use positional or generated aliases.\n\n**4. The new `equals` methods ignore `nullCount`**\n`CatalogColumnStatisticsData{Long,Double,Date,String,Boolean,Binary}.equals` and `hashCode`\n\n- **Failure:** `new CatalogColumnStatisticsDataLong(1L, 2L, 2L, 0L)` equals the same object with `nullCount = 100`. This changes public class behaviour, and it means the new ITCase never actually checks the computed null counts.\n- **Related:** `CatalogColumnStatisticsDataDouble.equals` uses a `1e-6` tolerance, but `hashCode` hashes the exact values. Two equal objects can therefore have different hash codes.\n- **Fix:** include `getNullCount()` (and properties, consistent with `CatalogTableStatistics`) in both methods. Use `Double.equals` for exact comparison, and put any tolerance in test assertions.\n\n## MINOR\n\n**5. Timestamp min/max use inconsistent units**\n`AnalyzeTableUtil.convertToColumnStatisticsData`\n\n- **Failure:** `TIMESTAMP` is stored as epoch **seconds** (`toEpochSecond`), while `TIMESTAMP_LTZ` is stored as epoch **milliseconds** (`toEpochMilli`). Both go into the same `CatalogColumnStatisticsDataLong`, which `CatalogTableStatisticsConverter` passes on without unit information. The same instant therefore differs by a factor of 1000 depending on column type.\n- **Fix:** pick one unit, document it, and use it for both types.\n\n**6. ANALYZE erases existing size statistics**\n`AnalyzeTableUtil.convertToTableStatistics`\n\n- **Failure:** it writes `new CatalogTableStatistics(rowCount, -1, -1, -1)`. `HiveCatalog.updateStats` writes all four values, so existing `numFiles`, `totalSize` and `rawDataSize` are overwritten with `-1`. Custom statistics properties are also lost in catalogs that replace the whole object.\n- **Fix:** read the current table or partition statistics first, and replace only `rowCount`.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 8302,
+    "cache_read_input_tokens": 306679,
+    "cache_creation_input_tokens": 72310,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 8302,
+        "cacheReadInputTokens": 306679,
+        "cacheCreationInputTokens": 72310,
+        "webSearchRequests": 0,
+        "costUSD": 0.4029479,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3948,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 72310,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4029479,
+    "estimated_cost_usd": null,
+    "duration_s": 54.475
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.82,
+    "matched_excerpt": "ANALYZE erases existing size statistics ... Fix: read the current table or partition statistics first, and replace only `rowCount`.",
+    "reasoning": "The ground-truth bug is that column statistics for only the requested columns are passed to alterTableColumnStatistics or alterPartitionColumnStatistics. This replaces the stored object and deletes statistics for all other columns.\n\nFinding 6 identifies the same kind of failure (ANALYZE writes a fresh statistics object without reading and merging the existing one) in the same utility class. However, it applies this only to table-level statistics in convertToTableStatistics: numFiles, totalSize, rawDataSize and custom properties. It never mentions column statistics, the alter*ColumnStatistics calls, or the loss of other columns' statistics under FOR COLUMNS. It is therefore a closely related symptom in the neighbouring path, not an identification of the actual bug.\n\nNone of the other findings (partition literal quoting, filter pushdown, alias escaping, equals/hashCode, timestamp units) concerns the bug. All six are concrete, actionable claims, so none is counted as noise; this was judged from the text alone and not checked against the code.",
+    "total_findings": 6,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 945,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2902,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 945,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2902,
+          "webSearchRequests": 0,
+          "costUSD": 0.0213401,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 381,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2902,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0213401,
+      "estimated_cost_usd": null,
+      "duration_s": 7.266
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "626bc4dba42e",
+  "scoring_hash": "e5468463da92",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:14:59.380707+00:00"
+}

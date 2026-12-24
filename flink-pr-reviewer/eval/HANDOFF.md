@@ -2,7 +2,16 @@
 
 Last updated: 2026-12-24
 
-Read this before continuing eval work or iterating on `eval/skills/custom-flink-review.md`.
+Read this before continuing eval work. The current best variant is
+`multi-flink-opus-judge`; results and the reasoning behind it are in
+[`MULTI_AGENT.md`](MULTI_AGENT.md). The sections below describe the state before it and are
+kept for the operational notes.
+
+**`bugs_100` has wrong labels.** The list of failure patterns further down was derived from
+its misses, and several of those (FLINK-39355, FLINK-34913 and others) name a commit
+that did not introduce the bug. Don't tune on them. Tune on `--set bugs_mined --split dev`
+and treat `bugs_100` and the `bugs_mined` holdout as test data. Both have now been scored
+once with skill v3, so a skill tuned further on what those runs missed needs fresh bugs.
 
 ## Where things stand
 

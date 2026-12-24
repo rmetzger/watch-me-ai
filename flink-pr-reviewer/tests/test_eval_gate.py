@@ -190,7 +190,9 @@ def test_edited_truth_does_not_count(root: Path) -> None:
         run_gate(root, "main")
 
 
-@pytest.mark.parametrize("line", ['effort = "high"', "max_budget_usd = 9.0", "timeout_s = 9"])
+@pytest.mark.parametrize(
+    "line", ['effort = "high"', "max_budget_usd = 9.0", "timeout_s = 9", 'judge_model = "x"']
+)
 def test_other_variant_change_in_the_same_pr_fails(root: Path, line: str) -> None:
     (root / SKILL).write_text("v1")
     variant = root / "eval/variants/v.toml"

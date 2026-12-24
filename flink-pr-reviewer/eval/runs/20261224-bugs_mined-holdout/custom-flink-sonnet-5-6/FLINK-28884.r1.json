@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-28884",
+  "subsystem": "network",
+  "split": "holdout",
+  "introducing_sha": "d0b133814838e3614a41e70b5e6a27b80afa0967",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two deadlocks, a read-buffer leak and a backlog bug that can stall a consumer. Nothing in this commit's diff creates an `HsSubpartitionView` outside tests, so these should only bite once it's wired into a result partition. I traced them by reading the code and ran no tests. All paths are under `flink-runtime/.../io/network/partition/hybrid/`.\n\n## BLOCKING\n\n**1. Deadlock between the view lock and the `HsFileDataManager` lock**\n`HsSubpartitionView.getNextBuffer` → `releaseInternal`\n- **Mechanism:** `releaseInternal` tries to call `releaseDataView()` outside `lock`. When it's called from the `catch` in `getNextBuffer`, the thread still holds `lock`, because the monitor is reentrant. It then takes the file manager's lock in `releaseSubpartitionReader`.\n- **Reverse order:** the IO thread holds the manager lock in `prepareAndGetAvailableReaders` → `prepareForScheduling` → `view.getConsumingOffset()`, which wants the view lock. `HsFileDataManager.release()` → `reader.fail` → `view.notifyDataAvailable()` takes the same order.\n- **Trigger:** a disk read fails, and Netty consumes the error while the IO thread is scheduling a round.\n- **Fix:** record the throwable inside `synchronized (lock)`, and call `releaseInternal(cause)` after leaving the block.\n\n**2. Deadlock between the view lock and the `HsMemoryDataManager` read/write lock**\n`HsSubpartitionView.getNextBuffer` / `getConsumingOffset`\n- **Netty thread:** holds the view lock, then takes the read lock through `memoryDataView.consumeBuffer` or `peekNextToConsumeDataType`.\n- **Task thread:** `handleDecision` holds the write lock in `decideActionWithGlobalInfo`. Both spilling strategies call `getNextBufferIndexToConsume()` there, which calls `view.getConsumingOffset()` and wants the view lock.\n- **Trigger:** memory pressure while a consumer is reading, which is an ordinary situation.\n- **Fix:** make `getConsumingOffset()` lock-free, for example with a `volatile` index. This doesn't fix issue 1 on its own, because `fail()` → `notifyDataAvailable()` also takes the view lock.\n\n## MAJOR\n\n**3. Releasing a view leaks the disk reader's loaded buffers**\n`HsSubpartitionFileReaderImpl.releaseDataView`\n- **Mechanism:** it only removes the reader from `allReaders`. Buffers still in `loadedBuffers` are never recycled. Once removed, the reader is also skipped by `HsFileDataManager.release()`, which would otherwise have drained it through `fail()`.\n- **In-flight reads:** an IO round that already queued this reader can still load more buffers into it after release.\n- **Effect:** a cancelled or failed consumer permanently takes segments from the TaskManager-wide batch shuffle read pool, and `numRequestedBuffers` stays inflated.\n- **Fix:** under the reader's monitor, mark it released, recycle everything in `loadedBuffers`, and make later `readBuffers` calls do nothing. Then deregister it.\n\n**4. Availability and backlog ignore data held in memory**\n`HsSubpartitionView.getAvailabilityAndBacklog`\n- **Backlog:** it returns only `diskDataView.getBacklog()`. If all pending data is in memory, the backlog is 0.\n- **Stall:** with zero exclusive buffers per channel and zero credit, `PartitionRequestQueue.enqueueAvailableReader` announces backlog only if it's greater than 0. The consumer may never get floating buffers.\n- **Events:** availability at zero credit relies on `cachedNextDataType`, which is null or `NONE` after the view runs dry. An event that arrives later, such as end of partition, isn't reported as available.\n- **Also affected:** `getNumberOfQueuedBuffers` and the disk path's `buffersInBacklog` leave out memory data too.\n- **Fix:** include the memory backlog, and peek the next data type from disk, then memory, instead of relying only on the cached value.\n\n## MINOR\n\n**5. `consumeBuffer` races with `fail()`**\n`HsSubpartitionFileReaderImpl.consumeBuffer`\n- **Mechanism:** the peek and the `poll()` aren't atomic. If `fail()` drains the deque between them, `poll()` returns null or the error entry. The result is an NPE that replaces the real failure cause.\n- **Fix:** after polling, check for null and for a throwable, and rethrow the original cause. Synchronizing the method instead needs care, since `fail()` holds the reader's monitor while taking the view lock.\n\n**6. Readers are identified only by subpartition ID**\n`HsSubpartitionFileReaderImpl.equals` / `HsFileDataManager.releaseSubpartitionReader`\n- **Mechanism:** if a second view registers for a subpartition before the old one is released, `allReaders.add` silently ignores the new reader. Releasing the old view then removes the entry, and the new reader is never scheduled.\n- **Why now:** the `equals` method is older, but this commit adds the per-view release path. `HsMemoryDataManager.registerSubpartitionView` explicitly allows replacing a view.\n- **Fix:** use identity equality for readers, or reject duplicate registration.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 10536,
+    "cache_read_input_tokens": 466214,
+    "cache_creation_input_tokens": 74862,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 10536,
+        "cacheReadInputTokens": 466214,
+        "cacheCreationInputTokens": 74862,
+        "webSearchRequests": 0,
+        "costUSD": 0.4514574,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6957,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 74862,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4514574,
+    "estimated_cost_usd": null,
+    "duration_s": 71.272
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.82,
+    "matched_excerpt": "Stall: with zero exclusive buffers per channel and zero credit, `PartitionRequestQueue.enqueueAvailableReader` announces backlog only if it's greater than 0. The consumer may never get floating buffers.",
+    "reasoning": "Finding 4 is in the right class and describes a closely related symptom: in HsSubpartitionView, a channel with zero credit and zero backlog can stall, and later events are not reported as available. It blames the stall on getAvailabilityAndBacklog ignoring in-memory data and relying on the cached next data type. It never mentions that needNotify starts as false and is only recomputed in updateConsumingStatus from getNextBuffer, so notifyDataAvailable() drops every notification before the first read. The actual root cause is therefore not identified. Of the six findings, the duplicate-subpartition-ID reader issue (#6) looks the most speculative.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 695,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3040,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 695,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3040,
+          "webSearchRequests": 0,
+          "costUSD": 0.0193921,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 228,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3040,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0193921,
+      "estimated_cost_usd": null,
+      "duration_s": 4.858
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "6324b936c191",
+  "scoring_hash": "a737c73da5f0",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:15:16.244367+00:00"
+}

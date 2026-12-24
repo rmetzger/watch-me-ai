@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-37570",
+  "subsystem": "metrics",
+  "split": "holdout",
+  "introducing_sha": "e1c609c377825c3f7ead145f8839be4cfb60813c",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found one major issue and several minor ones. This was a static review: I read the source but didn't build or run any tests.\n\n## MAJOR\n\n### 1. Metrics for finished splits are never unregistered\n`SourceOperator.java:725-729` (`splitFinished`), `InternalSourceSplitMetricGroup.java:58-74`\n\n`splitFinished` only removes the wrapper from `splitMetricGroups`. The `split.<id>.watermark` groups and their seven metrics stay registered on the operator metric group, and `ProxyMetricGroup` gives the wrapper no way to close them.\n\n- **Leak:** sources that keep discovering and finishing splits (new files, partitions or shards) accumulate gauges and `TimerGauge` views until the task ends. Reporters keep exporting them.\n- **Stale metrics on re-add:** if a split with the same ID comes back, `addGroup` returns the old group and each `gauge(...)` call hits a name collision. The old metrics stay registered. The new `TimerGauge`s are never registered, so the `ViewUpdater` never calls `update()` on them. The exported values are the old, frozen ones.\n\n**Fix:** keep a handle to the per-split `splitId` group, add a `close()` or `onSplitFinished()` method that closes it, and call that from `splitFinished`. Add a test for release followed by re-adding the same ID.\n\n## MINOR\n\n### 2. An idle split that gets paused ends up reported as idle\n`InternalSourceSplitMetricGroup.java` (`markPaused`, `markIdle`), `SourceOperator.java:737-754`\n\n`checkSplitWatermarkAlignment` pauses splits by watermark, whether or not they're idle. This can happen if the max desired watermark drops below an idle split's watermark.\n- `markPaused` ends the idle timer and starts the paused timer.\n- The idleness wrapper still considers the split idle, so the next periodic emit calls `markIdle()` again.\n- That ends the paused timer, although the reader is still paused. Paused time is then counted as idle, and both transitions log a warning.\n\n**Fix:** track paused and idle as separate flags and define which one takes precedence (presumably paused), rather than letting each call cancel the other.\n\n### 3. `currentWatermark` is `null` until the first watermark\n`SourceOperator.java:361`, `InternalSourceSplitMetricGroup.getCurrentWatermark`\n\nThe supplier is `splitCurrentWatermarks.get(splitId)`. For a new or restored split that hasn't emitted yet, reporters receive `null`, and `getCurrentWatermark()` throws an NPE when it unboxes to `long`. The reporter thread also reads this plain `HashMap` while the task thread changes it.\n\n**Fix:** use `getOrDefault(splitId, Watermark.UNINITIALIZED.getTimestamp())`, and consider a `ConcurrentHashMap`.\n\n### 4. Accumulated active time can go backwards\n`InternalSourceSplitMetricGroup.getAccumulatedActiveTime`\n\n`TimerGauge.getAccumulatedCount()` only advances on `markEnd()` or on the periodic `update()`, but the wall-clock term advances continuously. During a pause or idle period, active time is overstated by up to one update interval and then drops at the next update.\n\n**Fix:** have the accumulated getters include the time of the measurement in progress, or compute all terms as of the same update.\n\n### 5. Idle callback fires on every watermark, not only on changes\n`CombinedWatermarkStatus.java:120-136`\n\n`setWatermark` now always calls `setIdle(false)`, which calls `onIdleUpdate`. With punctuated generators this is once per record. Each call does two map lookups (`containsKey` and `get`) and enters a `synchronized` `markEnd()`.\n\n**Fix:** notify only when `this.idle != idle`.\n\n### 6. A split released during `addSplits` gets its metric group recreated\n`SourceOperator.java:669-673`\n\nIf a reader calls `releaseOutputForSplit` inside `addSplits` (for example, for an empty split), `createMetricGroupForSplits` runs afterwards and creates the group again. Nothing removes it later.\n\n**Fix:** create the metric groups before calling `sourceReader.addSplits`, as the restore path already does.\n\n### 7. The new public interface is mis-specified\n`SourceSplitMetricGroup.java`\n\n- It extends `OperatorCoordinatorMetricGroup`, but these metrics belong to the reader-side operator, not the coordinator.\n- Its Javadoc says it is for `SplitEnumerator`.\n- The active-time getters return `double`, while the paused and idle getters return `long`.\n\nSince it's `@PublicEvolving`, this is cheapest to fix now. It could also be `@Internal`, as I found no user-facing API that returns it.",
+  "review_usage": {
+    "input_tokens": 6,
+    "output_tokens": 7055,
+    "cache_read_input_tokens": 115589,
+    "cache_creation_input_tokens": 57863,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 7055,
+        "cacheReadInputTokens": 115589,
+        "cacheCreationInputTokens": 57863,
+        "webSearchRequests": 0,
+        "costUSD": 0.3135729,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3532,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 57863,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3135729,
+    "estimated_cost_usd": null,
+    "duration_s": 45.56
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The supplier is `splitCurrentWatermarks.get(splitId)`. For a new or restored split that hasn't emitted yet, reporters receive `null`, and `getCurrentWatermark()` throws an NPE when it unboxes to `long`.",
+    "reasoning": "Finding #3 names the same root cause as the ground truth. The gauge supplier returns null until a watermark is recorded, so new or restored splits export null, and getCurrentWatermark() throws an NPE on unboxing. It also suggests the right fix, getOrDefault with an uninitialized watermark. It is ranked as minor, but the identification is complete.\n\nThere are seven distinct findings. I count two as likely noise: #5 (redundant idle callbacks, a minor performance point) and #7 (interface design, Javadoc and type consistency, largely stylistic). The others describe plausible behavioral defects, although they were not verified here.",
+    "total_findings": 7,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 469,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2792,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 469,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2792,
+          "webSearchRequests": 0,
+          "costUSD": 0.0161401,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2792,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0161401,
+      "estimated_cost_usd": null,
+      "duration_s": 3.466
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "db1a2d65dd17",
+  "scoring_hash": "2a86dc0a29fd",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:53:49.723556+00:00"
+}

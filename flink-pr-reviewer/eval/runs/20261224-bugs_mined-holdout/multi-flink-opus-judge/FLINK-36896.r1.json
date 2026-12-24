@@ -1,0 +1,839 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-36896",
+  "subsystem": "table",
+  "split": "holdout",
+  "introducing_sha": "bc6c2cec37c45f021ae22a2a7b5ab9537b8506cd",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] TRIM is serialized without parentheses and cannot be parsed\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java:211`\n\n- **Failure:** Serializing `$(\"f0\").trim(\"ABC\")`, `trimLeading` or `trimTrailing` yields ``TRIM BOTH 'ABC' FROM `f0` ``. The SQL grammar requires ``TRIM(BOTH 'ABC' FROM `f0`)``, so the string is a parse error. A computed column using trim is now stored by CatalogPropertiesUtil and the table cannot be read back; before this commit, storing it failed with a clear error. ExpressionSerializationTest asserts the broken string without parsing it.\n- **Fix:** Use `TRIM(BOTH %s FROM %s)`, `TRIM(LEADING %s FROM %s)` and `TRIM(TRAILING %s FROM %s)` (and the same for the fallback format), and correct the expected strings in ExpressionSerializationTest.\n\n## 2. [BLOCKING] Default SQL name is wrong for camelCase built-in functions\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinition.java:114`\n\n- **Failure:** Without an explicit `sqlName`, `getSqlName()` upper-cases the Table API name, and only `regexpExtract` has an override. `charLength`, `upperCase`, `regexpReplace`, `splitIndex`, `dateFormat`, `toTimestamp`, `fromBase64`, `stddevPop`, `currentDate` and others therefore become `CHARLENGTH(..)`, `UPPERCASE(..)`, `REGEXPREPLACE(..)`, `CURRENTDATE()` and so on. SQL only knows `CHAR_LENGTH`, `UPPER`, `REGEXP_REPLACE`, `CURRENT_DATE`, and FunctionCatalogOperatorTable does not expose built-ins without a runtime implementation. A table with such a computed column is now stored successfully but fails when it is loaded, where it previously failed at creation.\n- **Fix:** Add `.sqlName(...)` to every definition whose SQL name differs from the upper-cased name, and a no-parentheses call syntax for `CURRENT_DATE`, `CURRENT_TIME`, `LOCALTIME`, `CURRENT_TIMESTAMP` and `LOCALTIMESTAMP`. Throw a TableException for functions that have no SQL equivalent.\n\n## 3. [MAJOR] IN does not parenthesize its left operand, which changes the meaning\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java:271`\n\n- **Failure:** `$(\"a\").or($(\"b\")).in(false)` serializes to `` `a` OR `b` IN (FALSE) ``. IN binds tighter than OR, so SQL reads it as `a OR (b IN (FALSE))`. For a=true, b=true the original returns false and the SQL returns true, without any error. AND and comparison operators on the left side have the same problem.\n- **Fix:** Use `CallSyntaxUtils.asSerializableOperand(operands.get(0))` for the left operand, as BINARY_OP does.\n\n## 4. [MAJOR] Interval arguments with fewer than 100 ms in the fraction serialize to a different duration\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/expressions/ValueLiteralExpression.java:292`\n\n- **Failure:** A watermark such as `$(\"ts\").minus(lit(5).millis())` serializes to `` `ts` - INTERVAL '0 00:00:00.5' DAY TO SECOND(3) ``, because the milliseconds are formatted with `%d` and no zero padding. SQL reads `.5` as 500 ms instead of 5 ms, and 50 ms also becomes 500 ms. The formatter is older, but calls could not be serialized before this commit. Watermarks and computed columns stored in a catalog now silently use the wrong delay after they are reloaded.\n- **Fix:** Format the fraction as `%03d` in the INTERVAL_DAY_TIME case.\n\n## 5. [MAJOR] SUBSTR is emitted with FROM/FOR syntax that only SUBSTRING supports\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java:810`\n\n- **Failure:** `$(\"f0\").substr(2, 5)` serializes to ``SUBSTR(`f0` FROM 2 FOR 5)``. The FROM/FOR form is special parser grammar for the SUBSTRING keyword. In Flink SQL, SUBSTR is an ordinary function documented as `SUBSTR(string, integer1[, integer2])`, so the serialized string does not parse.\n- **Fix:** Remove the `callSyntax` override from SUBSTR so the default FUNCTION syntax produces ``SUBSTR(`f0`, 2, 5)``, and correct the two expected strings in ExpressionSerializationTest.\n\n## 6. [MAJOR] String concatenation with plus is serialized as SQL '+'\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java:1207`\n\n- **Failure:** PLUS accepts character strings, and the planner's PlusConverter translates that case to CONCAT. The new call syntax always emits `+`, so `$(\"name\").plus(\"_x\")` becomes `` `name` + '_x' ``. SQL `+` is not defined for character operands and Flink disables type coercion in the validator, so the SQL is rejected. A computed column with such an expression is stored but cannot be loaded.\n- **Fix:** Give PLUS a call syntax that checks the operand types. If either operand is a character string, emit `||` and cast the non-string operand to VARCHAR, as PlusConverter does; otherwise use BINARY_OP.\n\n## 7. [MAJOR] Row field access by index serializes to a GET function that SQL does not have\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java:2012`\n\n- **Failure:** `$(\"row\").get(0)` is a public Table API overload that passes an Integer literal. `getValueAs(String.class)` returns empty for it, so the fallback emits ``GET(`row`, 0)``. GET has no runtime implementation, so the SQL function lookup rejects it and the serialized expression cannot be used.\n- **Fix:** In the fallback, read the index as an Integer, look up the field name in the logical type of operand 0, and emit `operand.fieldName` with the name escaped.\n\n## 8. [MINOR] DISTINCT on a user-defined aggregate skips name escaping and the registration check\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java:89`\n\n- **Failure:** For a non-built-in aggregate, the DISTINCT syntax uses `callExpression.getFunctionName()`, which is an unescaped summary string. An aggregate whose catalog, database or function name needs quoting, for example `my-agg`, produces invalid SQL. An unregistered inline aggregate is emitted under its `toString()` name instead of raising the TableException that the same call raises without DISTINCT.\n- **Fix:** Make `CallExpression.getSerializableFunctionName()` accessible to SqlCallSyntax (or move the logic to a shared helper) and use it here instead of `getFunctionName()`.",
+  "review_usage": {
+    "input_tokens": 46,
+    "output_tokens": 47874,
+    "cache_read_input_tokens": 1788809,
+    "cache_creation_input_tokens": 367772,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 38,
+        "outputTokens": 36288,
+        "cacheReadInputTokens": 1499220,
+        "cacheCreationInputTokens": 265864,
+        "webSearchRequests": 0,
+        "costUSD": 1.576334,
+        "thinkingTokens": 17180,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 265864
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 11586,
+        "cacheReadInputTokens": 289589,
+        "cacheCreationInputTokens": 101908,
+        "webSearchRequests": 0,
+        "costUSD": 1.1049338,
+        "thinkingTokens": 2774,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 101908
+      }
+    },
+    "reported_cost_usd": 2.6812678,
+    "estimated_cost_usd": null,
+    "duration_s": 182.882
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Serializing `$(\"f0\").trim(\"ABC\")`, `trimLeading` or `trimTrailing` yields `TRIM BOTH 'ABC' FROM `f0``. The SQL grammar requires `TRIM(BOTH 'ABC' FROM `f0`)`, so the string is a parse error.",
+    "reasoning": "Finding 1 names SqlCallSyntax.java and states that TRIM is serialized without parentheses, giving unparseable SQL for trim, trimLeading and trimTrailing. This is the same root cause as the ground-truth bug, and the proposed fix (add parentheses) is correct.\n\nThe other seven findings each describe a concrete failure mechanism in SQL serialization: function naming, IN operand precedence, interval fraction padding, SUBSTR syntax, string '+', the GET fallback, and DISTINCT name escaping. They have not been verified against the code, but they are specific and plausible defects rather than stylistic or speculative remarks, so none is counted as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 506,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3817,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 506,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3817,
+          "webSearchRequests": 0,
+          "costUSD": 0.0206101,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3817,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0206101,
+      "estimated_cost_usd": null,
+      "duration_s": 3.714
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "3a660dab2f01",
+  "scoring_hash": "8d28b5a69372",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CallExpression.asSerializableString / getSerializableFunctionName",
+            "checked": "Built-in vs other dispatch and identifier escaping; inline functions without identifier throw; previously threw TableException for all calls, now emits strings consumed by CatalogPropertiesUtil."
+          },
+          {
+            "location": "FieldReferenceExpression.asSerializableString",
+            "checked": "Name is escaped with escapeIdentifier; no table qualifier needed for single-input schemas."
+          },
+          {
+            "location": "TypeLiteralExpression.asSerializableString",
+            "checked": "Top-level nullability stripped and LogicalType serialization used; nested nullability preserved."
+          },
+          {
+            "location": "BuiltInFunctionDefinition constructor/getSqlName/getCallSyntax/builder",
+            "checked": "New fields are assigned and default to FUNCTION syntax; default SQL name is the upper-cased Table API name, compared against SQL function names."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions logical/comparison/IF/BETWEEN",
+            "checked": "Operator tokens and operand parenthesization."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions string functions (LIKE, SIMILAR, SUBSTRING, SUBSTR, TRIM, POSITION, OVERLAY, REGEXP_EXTRACT)",
+            "checked": "Syntax against the SQL grammar and operator table."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions arithmetic, FLOOR/CEIL, EXTRACT, TEMPORAL_OVERLAPS",
+            "checked": "PLUS input types include strings; % is allowed by FlinkSqlConformance."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions AT/ARRAY/MAP/GET",
+            "checked": "Bracket syntax; GET non-String index falls back to GET()."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions JSON_*, IN, CAST, AS",
+            "checked": "Syntax wiring and operand order."
+          },
+          {
+            "location": "Built-ins without callSyntax",
+            "checked": "Scanned every name() against SQL names; many do not match."
+          },
+          {
+            "location": "CallSyntaxUtils",
+            "checked": "Parenthesizes any expression with children; symbol extraction."
+          },
+          {
+            "location": "JsonFunctionsCallSyntax (all members)",
+            "checked": "Operand indices and enum-to-keyword mapping are consistent with how Expressions builds the calls."
+          },
+          {
+            "location": "SqlCallSyntax FUNCTION/DISTINCT",
+            "checked": "DISTINCT's non-built-in branch compared with CallExpression's function naming."
+          },
+          {
+            "location": "SqlCallSyntax COLLECTION_CTOR/BINARY/UNARY/CAST/SUBSTRING/FLOOR_OR_CEIL/TRIM/OVERLAY/AS/IN",
+            "checked": "Grammar and precedence of each."
+          },
+          {
+            "location": "ValueLiteralExpression.asSerializableString (newly depended on)",
+            "checked": "Literal formats now reachable from Table API calls; interval millisecond padding."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "TRIM serializes without parentheses, which SQL cannot parse",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 199,
+            "trigger": "$(\"f0\").trim(\"ABC\"), trimLeading or trimTrailing, then asSerializableString() (e.g. a computed column, or SELECT built from it).",
+            "wrong_behavior": "Emits `TRIM BOTH 'ABC' FROM `f0``. Calcite/Flink grammar requires TRIM(BOTH 'ABC' FROM f0), so the string fails to parse; a persisted view or computed column cannot be read back.",
+            "evidence": "SqlCallSyntax.TRIM formats \"TRIM BOTH %s FROM %s\" with no parentheses; FlinkSqlOperatorTable.TRIM = SqlStdOperatorTable.TRIM (FlinkSqlOperatorTable.java:1172); Flink codegen does not override the TRIM grammar. ExpressionSerializationTest asserts the broken string without parsing it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Default SQL name is the upper-cased Table API name, which is not a SQL function for many built-ins",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinition.java",
+            "line": 114,
+            "trigger": "Serialize e.g. $(\"f\").charLength(), upperCase(), lowerCase(), initCap(), regexpReplace(...), fromBase64(), splitIndex(), dateFormat(), toTimestamp(), currentDate(), sum0, stddevPop(), varSamp(), or $(\"row\").get(1).",
+            "wrong_behavior": "Returns CHARLENGTH(..), UPPERCASE(..), INITCAP(..), REGEXPREPLACE(..), FROMBASE64(..), SPLITINDEX(..), DATEFORMAT(..), TOTIMESTAMP(..), CURRENTDATE(), STDDEVPOP(..), GET(..) etc. instead of CHAR_LENGTH, UPPER, REGEXP_REPLACE and so on. The SQL does not validate. Before this commit serialization threw a clear TableException; now CatalogPropertiesUtil.serializeResolvedExpression can persist unreadable definitions.",
+            "evidence": "getSqlName() falls back to getName().toUpperCase; only REGEXP_EXTRACT uses sqlName(). Definitions named charLength (BuiltInFunctionDefinitions.java:734), upperCase (:862), lowerCase (:772), regexpReplace (:1149), etc. have no override. GET falls back to FUNCTION.unparse(sqlName) for non-string index (:2012-2014).",
+            "confidence": 0.92
+          },
+          {
+            "title": "SUBSTR is emitted with FROM/FOR syntax, which only SUBSTRING supports",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 810,
+            "trigger": "$(\"f0\").substr(2) or substr(2, 5) serialized.",
+            "wrong_behavior": "Emits SUBSTR(`f0` FROM 2 FOR 5), a parse error; SUBSTR is an ordinary comma-argument function.",
+            "evidence": "SUBSTR uses SqlCallSyntax.SUBSTRING; FlinkSqlOperatorTable.java:763 declares SUBSTR as a plain SqlFunction, and the parser grammar has FROM/FOR only for the SUBSTRING keyword (inferred from Calcite's Parser.jj, not run).",
+            "confidence": 0.88
+          },
+          {
+            "title": "String concatenation via plus serializes to SQL '+', which SQL rejects",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1207,
+            "trigger": "$(\"name\").plus(\"_suffix\") on a STRING column, then serialize.",
+            "wrong_behavior": "Emits `name` + '_suffix'. SQL '+' is not defined for character operands, so validation of the serialized text fails.",
+            "evidence": "PLUS input strategy explicitly accepts (CHARACTER_STRING, PREDEFINED) (lines 1226-1228), but the call syntax is unconditionally BINARY_OP '+'.",
+            "confidence": 0.85
+          },
+          {
+            "title": "DISTINCT over a user-defined aggregate drops catalog/database qualification and escaping",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 101,
+            "trigger": "call(\"cat.db.myAgg\", $(\"a\")).distinct() (or a function name needing quoting) serialized.",
+            "wrong_behavior": "Emits myAgg(DISTINCT `a`) with the bare unescaped name, which can fail to resolve or bind a different function of the same name in the current catalog. Anonymous inline functions, which should throw, are emitted under their class-derived name.",
+            "evidence": "The non-built-in branch passes callExpression.getFunctionName(), while the non-DISTINCT path uses getSerializableFunctionName() with ObjectIdentifier.asSerializableString() / escapeIdentifier and a null-identifier check (CallExpression.java).",
+            "confidence": 0.92
+          },
+          {
+            "title": "IN does not parenthesize its left operand",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 270,
+            "trigger": "$(\"a\").or($(\"b\")).in(false), or $(\"x\").isEqual($(\"y\")).in(true).",
+            "wrong_behavior": "Emits `a` OR `b` IN (FALSE), which parses as a OR (b IN (FALSE)), giving different results with no error.",
+            "evidence": "IN uses operands.get(0).asSerializableString() instead of CallSyntaxUtils.asSerializableOperand, unlike BINARY_OP and the other operator syntaxes; IN binds tighter than OR and the comparisons.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Zero-argument PI is emitted with parentheses",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1627,
+            "trigger": "Expressions.pi() serialized and re-parsed.",
+            "wrong_behavior": "Emits PI(), but SQL PI is niladic and Flink's conformance disallows niladic parentheses, so validation fails.",
+            "evidence": "Default FUNCTION syntax; FlinkSqlOperatorTable.PI = SqlStdOperatorTable.PI (:1203, FUNCTION_ID syntax in Calcite); FlinkSqlConformance.allowNiladicParentheses() returns false (:116-118).",
+            "confidence": 0.65
+          },
+          {
+            "title": "Sub-100ms interval literals serialize to a different duration, now reachable from Table API calls",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/expressions/ValueLiteralExpression.java",
+            "line": 220,
+            "trigger": "$(\"ts\").minus(lit(5).millis()) as a computed column or watermark, serialized through CallExpression.",
+            "wrong_behavior": "Emits INTERVAL '0 00:00:00.5' DAY TO SECOND(3), i.e. 500ms instead of 5ms, so results or watermarks are silently wrong after reload.",
+            "evidence": "Format is \"%d %02d:%02d:%02d.%d\" with duration.getNano()/1_000_000 unpadded. The formatter is unchanged, but CallExpression serialization now depends on it.",
+            "confidence": 0.85
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "% operator might be rejected by the SQL parser",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1466,
+            "reason": "FlinkSqlConformance.isPercentRemainderAllowed() returns true (FlinkSqlConformance.java:91-92)."
+          },
+          {
+            "title": "JSON_OBJECT key/value operand indices might be off by one",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/JsonFunctionsCallSyntax.java",
+            "line": 128,
+            "reason": "Operand 0 is the ON NULL symbol and pairs are at 2i+1 and 2i+2 over size/2 = n pairs for size 2n+1."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14001,
+        "cache_read_input_tokens": 372264,
+        "cache_creation_input_tokens": 81814,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14001,
+            "cacheReadInputTokens": 372264,
+            "cacheCreationInputTokens": 81814,
+            "webSearchRequests": 0,
+            "costUSD": 0.5045124,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7506,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 81814,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5045124,
+        "estimated_cost_usd": null,
+        "duration_s": 88.635
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CallExpression.asSerializableString / getSerializableFunctionName",
+            "checked": "Stateless. Newly reached by catalog persistence (CatalogPropertiesUtil.serializeResolvedExpression) for computed columns and watermarks; inline functions throw TableException, which is wrapped there."
+          },
+          {
+            "location": "FieldReferenceExpression.asSerializableString",
+            "checked": "Pure escape of the name; no state."
+          },
+          {
+            "location": "TypeLiteralExpression.asSerializableString",
+            "checked": "copy(true) does not mutate the shared type; no state."
+          },
+          {
+            "location": "BuiltInFunctionDefinition fields, constructor, getSqlName, getCallSyntax, builder methods",
+            "checked": "Fields are final. FunctionDefinition is not Serializable through this class hierarchy, so the lambda field adds no Java serialization break. Locale.ROOT is used."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions static definitions and lambdas",
+            "checked": "Lambdas are stateless. No static init cycle with SqlCallSyntax or JsonFunctionsCallSyntax. Checked default names against persistence (charLength and others)."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions EXTRACT / GET / AT / IF / BETWEEN / POSITION / TEMPORAL_OVERLAPS lambdas",
+            "checked": "No shared mutable state or lifecycle; syntax correctness is left to the other reviewers."
+          },
+          {
+            "location": "CallSyntaxUtils",
+            "checked": "Pure static helpers."
+          },
+          {
+            "location": "JsonFunctionsCallSyntax constants and factories",
+            "checked": "StringBuilder is local and the captured onNull is an immutable enum; no shared state."
+          },
+          {
+            "location": "SqlCallSyntax constants (FUNCTION, DISTINCT, COLLECTION_CTOR, operators, CAST, SUBSTRING, FLOOR_OR_CEIL, TRIM, OVERLAY, AS, IN)",
+            "checked": "Stateless singletons; interface constant initialization is acyclic."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Persisted millisecond intervals are read back with the wrong magnitude (fraction is not zero-padded)",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/expressions/ValueLiteralExpression.java",
+            "line": 292,
+            "trigger": "Table API schema with watermark(\"ts\", $(\"ts\").minus(lit(5).millis())), or a computed column with such an interval, created in a persistent catalog and loaded again.",
+            "wrong_behavior": "The catalog stores `ts` - INTERVAL '0 00:00:00.5' DAY TO SECOND(3). Reparsed, .5 means 500 ms instead of 5 ms (50 ms also becomes 500 ms), so the restarted or later job silently uses a different watermark delay.",
+            "evidence": "The literal is Long millis with INTERVAL SECOND(3) (ApiExpressionUtils.java:315-317). The format is '...%02d.%d' with getNano()/1_000_000 (ValueLiteralExpression.java:291-297). CallExpression.asSerializableString (CallExpression.java:223) plus MINUS BINARY_OP now make this reachable through CatalogPropertiesUtil.java:349 and 391-393; before this commit a CallExpression threw there. The formatting itself predates the commit.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Functions whose default upper-cased name is not their SQL name are now persisted as unparseable SQL",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinition.java",
+            "line": 114,
+            "trigger": "A computed column such as columnByExpression(\"len\", $(\"s\").charLength()) (also lowerCase, upperCase, initCap and other camelCase names) in a table created in a persistent catalog.",
+            "wrong_behavior": "CREATE now succeeds and stores CHARLENGTH(`s`), which SQL does not know (it is CHAR_LENGTH). Loading or querying the table later fails to resolve the expression, so the stored table is unusable. Before this commit, creation failed fast with 'cannot be stored in a durable catalog'.",
+            "evidence": "getSqlName falls back to getName().toUpperCase (BuiltInFunctionDefinition.java:109-115). CHAR_LENGTH is named \"charLength\" with no sqlName or callSyntax (BuiltInFunctionDefinitions.java:732-738). CatalogPropertiesUtil.java:391-393 persists the string.",
+            "confidence": 0.92
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 7127,
+        "cache_read_input_tokens": 422982,
+        "cache_creation_input_tokens": 77322,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 7127,
+            "cacheReadInputTokens": 422982,
+            "cacheCreationInputTokens": 77322,
+            "webSearchRequests": 0,
+            "costUSD": 0.4228802,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3026,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77322,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4228802,
+        "estimated_cost_usd": null,
+        "duration_s": 48.038
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CallExpression.asSerializableString / getSerializableFunctionName",
+            "checked": "Built-in vs user-function dispatch, null identifier throw and identifier escaping traced."
+          },
+          {
+            "location": "FieldReferenceExpression.asSerializableString",
+            "checked": "Backtick escaping via EncodingUtils is correct."
+          },
+          {
+            "location": "TypeLiteralExpression.asSerializableString",
+            "checked": "Top-level nullability dropped; nested types keep their own serialization."
+          },
+          {
+            "location": "BuiltInFunctionDefinition fields, getSqlName, getCallSyntax, builder",
+            "checked": "Default FUNCTION syntax and upper-cased name fallback; checked against CoreModule and FunctionCatalogOperatorTable lookup."
+          },
+          {
+            "location": "Definitions AND/OR/NOT/comparisons/IS*",
+            "checked": "Operators and parenthesization are correct."
+          },
+          {
+            "location": "IF, BETWEEN, NOT_BETWEEN",
+            "checked": "CASE and BETWEEN output correct for 3 operands."
+          },
+          {
+            "location": "DISTINCT, LIKE, SIMILAR",
+            "checked": "LIKE/SIMILAR accept only 2 args, so no escape is dropped. DISTINCT non-built-in path is faulty."
+          },
+          {
+            "location": "SUBSTRING/SUBSTR/TRIM/POSITION/OVERLAY/REGEXP_EXTRACT",
+            "checked": "Emitted strings read as SQL; TRIM and SUBSTR are faulty."
+          },
+          {
+            "location": "PLUS/MINUS/TIMES/DIVIDE/MOD/MINUS_PREFIX/AGG_DECIMAL_MINUS",
+            "checked": "Percent remainder is allowed by FlinkSqlConformance; string PLUS is questionable; unary minus spacing avoids '--'."
+          },
+          {
+            "location": "FLOOR/CEIL, EXTRACT, TEMPORAL_OVERLAPS",
+            "checked": "One- and two-operand forms and unit symbols produce the expected syntax."
+          },
+          {
+            "location": "AT, ARRAY, MAP, GET",
+            "checked": "Bracket syntax fine; GET by integer index is faulty."
+          },
+          {
+            "location": "IN, CAST, TRY_CAST, REINTERPRET_CAST, AS",
+            "checked": "IN operand precedence faulty; reinterpretCast drops an operand; AS and CAST are correct."
+          },
+          {
+            "location": "CallSyntaxUtils",
+            "checked": "Leaf vs non-leaf wrapping and symbol extraction are correct."
+          },
+          {
+            "location": "JsonFunctionsCallSyntax",
+            "checked": "IS_JSON, VALUE, EXISTS, QUERY, OBJECT (operand indices), ARRAY (empty), and the aggregates were traced against enum names."
+          },
+          {
+            "location": "SqlCallSyntax FUNCTION/COLLECTION_CTOR/BINARY/UNARY",
+            "checked": "Joining and formatting are correct."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "TRIM is serialized without parentheses",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 211,
+            "trigger": "$(\"f0\").trim(\"ABC\"), trim(), trimLeading() or trimTrailing(), then asSerializableString().",
+            "wrong_behavior": "Emits \"TRIM BOTH 'ABC' FROM `f0`\". SQL requires TRIM(BOTH 'ABC' FROM `f0`), so parsing the serialized string fails.",
+            "evidence": "SqlCallSyntax.java:209-224 uses format strings \"TRIM BOTH %s FROM %s\" etc. with no function parentheses. The new ExpressionSerializationTest asserts this string but never parses it. Parser grammar is Calcite's (not in the repo).",
+            "confidence": 0.95
+          },
+          {
+            "title": "Default syntax emits non-existent SQL names for camelCase built-ins",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinition.java",
+            "line": 114,
+            "trigger": "Serializing $(\"f0\").upperCase(), lowerCase(), charLength(), regexpReplace(), fromBase64(), stddevPop(), varSamp(), listAgg(), toTimestamp(), currentDate(), dateFormat() and similar.",
+            "wrong_behavior": "Produces UPPERCASE(`f0`), CHARLENGTH(`f0`), REGEXPREPLACE(...), STDDEVPOP(...), CURRENTDATE() and so on. SQL knows these as UPPER, CHAR_LENGTH, REGEXP_REPLACE, STDDEV_POP, CURRENT_DATE (no parentheses), so the SQL fails validation.",
+            "evidence": "getSqlName falls back to getName().toUpperCase. Only REGEXP_EXTRACT got sqlName (BuiltInFunctionDefinitions.java:957). The names at :734 charLength, :862 upperCase, :1149 regexpReplace and others have no override. CoreModule maps the upper-cased name, but FunctionCatalogOperatorTable.java:186 rejects definitions without a runtime implementation, so these names do not resolve. OVER (:2173) would likewise emit OVER(...).",
+            "confidence": 0.9
+          },
+          {
+            "title": "IN does not parenthesize its left operand",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 267,
+            "trigger": "$(\"a\").or($(\"b\")).in(true), or and(a,b).in(false), on boolean columns.",
+            "wrong_behavior": "Emits \"`a` OR `b` IN (TRUE)\", which parses as a OR (b IN (TRUE)). The query runs and returns wrong results; with a=false, b=false and IN(false) the intended result is true but the SQL yields false.",
+            "evidence": "SqlCallSyntax.IN uses operands.get(0).asSerializableString(), while BINARY_OP and BETWEEN use CallSyntaxUtils.asSerializableOperand to wrap non-leaf operands.",
+            "confidence": 0.9
+          },
+          {
+            "title": "SUBSTR is emitted with FROM/FOR keyword syntax",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 810,
+            "trigger": "$(\"f0\").substr(2) or substr(2, 5), serialized and parsed as SQL.",
+            "wrong_behavior": "Emits SUBSTR(`f0` FROM 2 FOR 5). The FROM/FOR form is special grammar for the SUBSTRING keyword only. SUBSTR is an ordinary function taking comma-separated arguments, so parsing fails.",
+            "evidence": "SUBSTR uses SqlCallSyntax.SUBSTRING (SqlCallSyntax.java:154-171). The open step is the Calcite parser grammar, which is not in the repo.",
+            "confidence": 0.8
+          },
+          {
+            "title": "GET by field index serializes to a non-existent GET function",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1997,
+            "trigger": "$(\"row\").get(0), a supported Table API overload (BaseExpressions.get(int)).",
+            "wrong_behavior": "getValueAs(String.class) on an Integer returns empty, so the output is GET(`row`, 0). SQL has no GET function, so the SQL fails.",
+            "evidence": "The lambda falls back to SqlCallSyntax.FUNCTION.unparse(sqlName, operands). ValueLiteralExpression.getValueAs has no Integer-to-String conversion. The definition has no runtime implementation, so FunctionCatalogOperatorTable.java:186 will not expose it.",
+            "confidence": 0.9
+          },
+          {
+            "title": "DISTINCT over a user-defined aggregate uses an unescaped summary name",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 89,
+            "trigger": "call(\"my-agg\", $(\"f0\")).distinct(), or a catalog function whose catalog, database or name is a reserved word or has special characters. Also an inline (unregistered) UDAF with distinct().",
+            "wrong_behavior": "The non-DISTINCT path escapes the identifier and rejects unregistered functions. The DISTINCT path emits the raw getFunctionName() (asSummaryString, or the function's toString), giving unparseable or wrongly resolved SQL instead of a clear error.",
+            "evidence": "SqlCallSyntax.java:88-89 passes callExpression.getFunctionName(), while CallExpression.getSerializableFunctionName() uses ObjectIdentifier.asSerializableString or escapeIdentifier.",
+            "confidence": 0.9
+          },
+          {
+            "title": "String concatenation through plus serializes to SQL '+'",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1207,
+            "trigger": "$(\"name\").plus(\"x\") on a STRING column, which PLUS accepts as (CHARACTER_STRING, PREDEFINED).",
+            "wrong_behavior": "Emits `name` + 'x'. Flink SQL's arithmetic + does not concatenate character strings, so the SQL fails validation or behaves differently.",
+            "evidence": "PLUS input strategy includes sequence(CHARACTER_STRING, PREDEFINED) at BuiltInFunctionDefinitions.java:1226-1228 and always uses BINARY_OP '+'. The open step is SQL validator behaviour for char + char, which I did not verify.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Day-time interval literals lose millisecond zero padding",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/expressions/ValueLiteralExpression.java",
+            "line": 297,
+            "trigger": "A call with an interval literal of 1 second 5 ms, such as $(\"ts\").plus(lit(Duration.ofMillis(1005))), serialized through the new CallExpression path.",
+            "wrong_behavior": "Emits INTERVAL '0 00:00:01.5' DAY TO SECOND(3), which means 1.500 s, not 1.005 s. Results are silently wrong.",
+            "evidence": "The format is \"%d %02d:%02d:%02d.%d\" with duration.getNano() / 1_000_000. The line is pre-existing code, but call serialization introduced here newly relies on it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "REINTERPRET_CAST serialization drops the overflow flag and names a non-SQL function",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 2388,
+            "trigger": "Serializing a reinterpretCast(value, type, checkOverflow) call.",
+            "wrong_behavior": "SqlCallSyntax.CAST emits only operands 0 and 1, silently discarding the third. REINTERPRET_CAST(x AS T) is also not parseable SQL.",
+            "evidence": "SqlCallSyntax.CAST (SqlCallSyntax.java:141-147) reads two operands, while the definition takes REINTERPRET_CAST input arguments including the boolean flag. This is mainly internal use.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "LIKE/SIMILAR ESCAPE argument dropped by BINARY_OP",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 751,
+            "reason": "The LIKE and SIMILAR input strategies are sequences of exactly two character strings (lines 753-756 and 783-786)."
+          },
+          {
+            "title": "'%' remainder rejected by the SQL conformance",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1466,
+            "reason": "FlinkSqlConformance.isPercentRemainderAllowed returns true."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 15160,
+        "cache_read_input_tokens": 703974,
+        "cache_creation_input_tokens": 106728,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15160,
+            "cacheReadInputTokens": 703974,
+            "cacheCreationInputTokens": 106728,
+            "webSearchRequests": 0,
+            "costUSD": 0.6489414,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6648,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 106728,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6489414,
+        "estimated_cost_usd": null,
+        "duration_s": 95.088
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "SqlCallSyntax.TRIM (lines 211-217) emits no parentheses. TRIM in FlinkSqlOperatorTable is the Calcite standard function, whose grammar is TRIM(BOTH x FROM y). The string is persisted through CatalogPropertiesUtil:393."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "getSqlName falls back to the upper-cased Table API name and only regexpExtract is overridden. FlinkSqlOperatorTable uses REGEXP_REPLACE, SPLIT_INDEX, DATE_FORMAT, TO_TIMESTAMP, CHAR_LENGTH and similar, and FunctionCatalogOperatorTable.verifyFunctionKind rejects built-ins without a runtime implementation. INITCAP from the report is actually correct and is left out."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "SUBSTR is a plain SqlFunction in FlinkSqlOperatorTable:763 and is documented only as SUBSTR(string, integer1[, integer2]). The FROM/FOR form is parser grammar for the SUBSTRING keyword only."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "PlusConverter maps character operands to CONCAT for the Table API. The SQL text uses '+', which is SqlStdOperatorTable.PLUS, and FlinkPlannerImpl:107 disables type coercion, so validation rejects it."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "SqlCallSyntax:88-89 uses getFunctionName(), which is the unescaped summary string or the definition's toString(). The non-DISTINCT path escapes the name and rejects anonymous functions. The claim that the catalog and database are dropped is not supported; the missing escaping and missing check are real."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "SqlCallSyntax.IN line 271 uses asSerializableString() for the left operand, while the other operator syntaxes wrap non-leaf operands. OR and AND bind weaker than IN, so the meaning changes silently."
+          },
+          {
+            "ids": [
+              "contracts-C7"
+            ],
+            "decision": "drop",
+            "reason": "FlinkSqlOperatorTable:217-222 registers PI_FUNCTION, a function named PI with a NILADIC operand checker, and PI() is the documented SQL form (sql_functions.yml:210)."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C1",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "ValueLiteralExpression:292-297 formats milliseconds with an unpadded %d. The line predates the commit, but calls with interval arguments previously could not be serialized. This commit makes watermark and computed column expressions reach it, with a silent wrong result."
+          },
+          {
+            "ids": [
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "BaseExpressions.get(int) passes an Integer literal. getValueAs(String.class) returns empty for it, so the new lambda emits GET(row, 0). GET has no runtime implementation, so the SQL lookup rejects it."
+          },
+          {
+            "ids": [
+              "statements-C9"
+            ],
+            "decision": "drop",
+            "reason": "REINTERPRET_CAST is only built inside the planner (ExpressionBuilder:163, WindowCodeGenerator:691, TableSourceUtil:293). No Table API method creates it and I found no path that serializes those expressions."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "Both specialists cite FlinkSqlConformance.isPercentRemainderAllowed() returning true, and PERCENT_REMAINDER is registered in FlinkSqlOperatorTable:1095."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "Operand 0 is the ON NULL symbol and the pairs sit at 2i+1 and 2i+2, so the indices are correct."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "LIKE and SIMILAR accept exactly two operands, so no escape argument can be lost."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "TRIM is serialized without parentheses and cannot be parsed",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 211,
+            "failure": "Serializing `$(\"f0\").trim(\"ABC\")`, `trimLeading` or `trimTrailing` yields ``TRIM BOTH 'ABC' FROM `f0` ``. The SQL grammar requires ``TRIM(BOTH 'ABC' FROM `f0`)``, so the string is a parse error. A computed column using trim is now stored by CatalogPropertiesUtil and the table cannot be read back; before this commit, storing it failed with a clear error. ExpressionSerializationTest asserts the broken string without parsing it.",
+            "fix": "Use `TRIM(BOTH %s FROM %s)`, `TRIM(LEADING %s FROM %s)` and `TRIM(TRAILING %s FROM %s)` (and the same for the fallback format), and correct the expected strings in ExpressionSerializationTest."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Default SQL name is wrong for camelCase built-in functions",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinition.java",
+            "line": 114,
+            "failure": "Without an explicit `sqlName`, `getSqlName()` upper-cases the Table API name, and only `regexpExtract` has an override. `charLength`, `upperCase`, `regexpReplace`, `splitIndex`, `dateFormat`, `toTimestamp`, `fromBase64`, `stddevPop`, `currentDate` and others therefore become `CHARLENGTH(..)`, `UPPERCASE(..)`, `REGEXPREPLACE(..)`, `CURRENTDATE()` and so on. SQL only knows `CHAR_LENGTH`, `UPPER`, `REGEXP_REPLACE`, `CURRENT_DATE`, and FunctionCatalogOperatorTable does not expose built-ins without a runtime implementation. A table with such a computed column is now stored successfully but fails when it is loaded, where it previously failed at creation.",
+            "fix": "Add `.sqlName(...)` to every definition whose SQL name differs from the upper-cased name, and a no-parentheses call syntax for `CURRENT_DATE`, `CURRENT_TIME`, `LOCALTIME`, `CURRENT_TIMESTAMP` and `LOCALTIMESTAMP`. Throw a TableException for functions that have no SQL equivalent."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "IN does not parenthesize its left operand, which changes the meaning",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 271,
+            "failure": "`$(\"a\").or($(\"b\")).in(false)` serializes to `` `a` OR `b` IN (FALSE) ``. IN binds tighter than OR, so SQL reads it as `a OR (b IN (FALSE))`. For a=true, b=true the original returns false and the SQL returns true, without any error. AND and comparison operators on the left side have the same problem.",
+            "fix": "Use `CallSyntaxUtils.asSerializableOperand(operands.get(0))` for the left operand, as BINARY_OP does."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Interval arguments with fewer than 100 ms in the fraction serialize to a different duration",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/expressions/ValueLiteralExpression.java",
+            "line": 292,
+            "failure": "A watermark such as `$(\"ts\").minus(lit(5).millis())` serializes to `` `ts` - INTERVAL '0 00:00:00.5' DAY TO SECOND(3) ``, because the milliseconds are formatted with `%d` and no zero padding. SQL reads `.5` as 500 ms instead of 5 ms, and 50 ms also becomes 500 ms. The formatter is older, but calls could not be serialized before this commit. Watermarks and computed columns stored in a catalog now silently use the wrong delay after they are reloaded.",
+            "fix": "Format the fraction as `%03d` in the INTERVAL_DAY_TIME case."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "SUBSTR is emitted with FROM/FOR syntax that only SUBSTRING supports",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 810,
+            "failure": "`$(\"f0\").substr(2, 5)` serializes to ``SUBSTR(`f0` FROM 2 FOR 5)``. The FROM/FOR form is special parser grammar for the SUBSTRING keyword. In Flink SQL, SUBSTR is an ordinary function documented as `SUBSTR(string, integer1[, integer2])`, so the serialized string does not parse.",
+            "fix": "Remove the `callSyntax` override from SUBSTR so the default FUNCTION syntax produces ``SUBSTR(`f0`, 2, 5)``, and correct the two expected strings in ExpressionSerializationTest."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "String concatenation with plus is serialized as SQL '+'",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 1207,
+            "failure": "PLUS accepts character strings, and the planner's PlusConverter translates that case to CONCAT. The new call syntax always emits `+`, so `$(\"name\").plus(\"_x\")` becomes `` `name` + '_x' ``. SQL `+` is not defined for character operands and Flink disables type coercion in the validator, so the SQL is rejected. A computed column with such an expression is stored but cannot be loaded.",
+            "fix": "Give PLUS a call syntax that checks the operand types. If either operand is a character string, emit `||` and cast the non-string operand to VARCHAR, as PlusConverter does; otherwise use BINARY_OP."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Row field access by index serializes to a GET function that SQL does not have",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 2012,
+            "failure": "`$(\"row\").get(0)` is a public Table API overload that passes an Integer literal. `getValueAs(String.class)` returns empty for it, so the fallback emits ``GET(`row`, 0)``. GET has no runtime implementation, so the SQL function lookup rejects it and the serialized expression cannot be used.",
+            "fix": "In the fallback, read the index as an Integer, look up the field name in the logical type of operand 0, and emit `operand.fieldName` with the name escaped."
+          },
+          {
+            "severity": "MINOR",
+            "title": "DISTINCT on a user-defined aggregate skips name escaping and the registration check",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/SqlCallSyntax.java",
+            "line": 89,
+            "failure": "For a non-built-in aggregate, the DISTINCT syntax uses `callExpression.getFunctionName()`, which is an unescaped summary string. An aggregate whose catalog, database or function name needs quoting, for example `my-agg`, produces invalid SQL. An unregistered inline aggregate is emitted under its `toString()` name instead of raising the TableException that the same call raises without DISTINCT.",
+            "fix": "Make `CallExpression.getSerializableFunctionName()` accessible to SqlCallSyntax (or move the logic to a shared helper) and use it here instead of `getFunctionName()`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 11586,
+        "cache_read_input_tokens": 289589,
+        "cache_creation_input_tokens": 101908,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 11586,
+            "cacheReadInputTokens": 289589,
+            "cacheCreationInputTokens": 101908,
+            "webSearchRequests": 0,
+            "costUSD": 1.1049338,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2774,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 101908,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.1049338,
+        "estimated_cost_usd": null,
+        "duration_s": 87.794
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "TRIM is serialized without parentheses and cannot be parsed",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SqlCallSyntax.TRIM uses formats such as \"TRIM BOTH %s FROM %s\" with no parentheses, and BuiltInFunctionDefinitions.TRIM (line 836) uses that syntax. The planner's TRIM is SqlStdOperatorTable.TRIM (FlinkSqlOperatorTable.java:1172), whose grammar is TRIM(BOTH x FROM y). ExpressionSerializationTest only compares strings and never parses them. CatalogPropertiesUtil.java:393 persists the string, so stored computed columns become unreadable."
+      },
+      {
+        "title": "Default SQL name is wrong for camelCase built-in functions",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "getSqlName() falls back to getName().toUpperCase(). CHAR_LENGTH (\"charLength\", line 734), UPPERCASE (\"upperCase\", 862), REGEXP_REPLACE (\"regexpReplace\", 1149), SPLIT_INDEX (1169) and CURRENT_DATE (\"currentDate\", 1733) have no sqlName, so they emit CHARLENGTH(..), CURRENTDATE() and so on. FunctionCatalogOperatorTable.java:183-188 rejects built-ins without a runtime implementation, so these names do not resolve in SQL. Common functions are affected, and the output is invalid instead of a clear exception."
+      },
+      {
+        "title": "IN does not parenthesize its left operand",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SqlCallSyntax.IN uses operands.get(0).asSerializableString(), while BINARY_OP, BETWEEN and IS_JSON use asSerializableOperand. An OR or AND call on the left is emitted without parentheses, and IN binds tighter, so `a` OR `b` IN (FALSE) parses as a OR (b IN (FALSE)). The IN type strategy only requires comparable types (SubQueryInputTypeStrategy.java:77), so boolean operands are accepted. The result is silently wrong and the fix is one line."
+      },
+      {
+        "title": "Interval literals with a fraction below 100 ms serialize to a different duration",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ValueLiteralExpression.asSerializableString formats INTERVAL_DAY_TIME as '%d %02d:%02d:%02d.%d' with getNano()/1_000_000, so 5 ms becomes '.5', which SQL reads as 500 ms. lit(5).millis() reaches it through toMilliInterval/intervalOfMillis (ApiExpressionUtils.java:315-322). The formatter predates the commit, but expressions such as ts - INTERVAL could not be serialized before CallExpression.asSerializableString was added. This commit therefore makes the silent watermark corruption reachable through CatalogPropertiesUtil.java:349."
+      },
+      {
+        "title": "SUBSTR is emitted with FROM/FOR syntax that only SUBSTRING supports",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "BuiltInFunctionDefinitions.java:810 gives SUBSTR the SqlCallSyntax.SUBSTRING syntax, which emits SUBSTR(x FROM 2 FOR 5). The planner's SUBSTR is a plain SqlFunction of kind OTHER_FUNCTION (FlinkSqlOperatorTable.java:763-772), and ordinary function calls take comma-separated arguments. Existing SQL tests use only the comma form, for example CompiledPlanITCase.java:282. The FROM/FOR form is special grammar for the SUBSTRING keyword."
+      },
+      {
+        "title": "String concatenation with plus is serialized as SQL '+'",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PLUS accepts (CHARACTER_STRING, PREDEFINED) at BuiltInFunctionDefinitions.java:1226-1228, and PlusConverter.java:45-56 translates string operands to CONCAT. The new syntax at line 1207 always emits '+'. SQL '+' is SqlStdOperatorTable.PLUS (FlinkSqlOperatorTable.java:1093), which does not accept character operands, and type coercion is disabled at FlinkPlannerImpl.scala:107. The serialized SQL therefore fails validation."
+      },
+      {
+        "title": "Row field access by index serializes to a non-existent GET function",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "BaseExpressions.get(int) (line 1317) is public API and passes an integer literal, which the GET type strategy allows (BuiltInFunctionDefinitions.java:2022-2024). getValueAs(String.class) is empty for it, so the fallback at lines 2011-2014 emits GET(row, 0). GET is of kind OTHER with no runtime implementation, so FunctionCatalogOperatorTable.verifyFunctionKind (lines 183-206) rejects it. The field name can be derived from the operand type."
+      },
+      {
+        "title": "DISTINCT on a user-defined aggregate skips name escaping and the registration check",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The non-built-in branch of SqlCallSyntax.DISTINCT passes callExpression.getFunctionName(). That method (CallExpression.java:189-195) is documented as being for logging and returns asSummaryString(), or functionDefinition.toString() when unregistered. The non-DISTINCT path uses getSerializableFunctionName() (line 233), which escapes identifiers and throws a TableException for inline functions. DISTINCT UDAGGs thus produce unescaped or meaningless names, and the fix is small."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 6765,
+      "cache_read_input_tokens": 262809,
+      "cache_creation_input_tokens": 87871,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 6765,
+          "cacheReadInputTokens": 262809,
+          "cacheCreationInputTokens": 87871,
+          "webSearchRequests": 0,
+          "costUSD": 0.8908617999999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1671,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 87871,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.8908617999999999,
+      "estimated_cost_usd": null,
+      "duration_s": 51.616
+    }
+  },
+  "timestamp": "2026-12-24T15:04:58.133643+00:00"
+}

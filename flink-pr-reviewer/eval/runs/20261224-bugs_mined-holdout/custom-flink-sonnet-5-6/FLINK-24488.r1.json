@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-24488",
+  "subsystem": "connectors",
+  "split": "holdout",
+  "introducing_sha": "c6f943ec29608ef3ce66d9b41968fd1136915e13",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found problems that need fixing before this merges; the first stops any builder-made schema from being used with `KafkaSink`. I traced these by reading the code and didn't run any tests. Paths are under `flink-connectors/flink-connector-kafka/src/main/java/org/apache/flink/connector/kafka/sink/`.\n\n## BLOCKING\n\n**1. Schemas from the builder aren't serializable**\n`KafkaRecordSerializationSchemaBuilder.java`: `setTopic`, `setTopicSelector`, `CachingTopicSelector`, `TopicSelectorCacheLoader`\n\n- **Failure:** `KafkaRecordSerializationSchema` extends `Serializable`, and the wrapper stores a `CachingTopicSelector` in a non-transient field. Neither that class, the `(e) -> topic` lambda, nor a user's plain `Function` is serializable.\n- **Effect:** `KafkaSinkBuilder.setRecordSerializer` runs `ClosureCleaner.clean(..., RECURSIVE, true)`, which checks serializability. Even the simplest `setTopic(\"t\").setValueSerializationSchema(...)` configuration is rejected when the job is built. `KafkaSerializerWrapper` holds the same selector, so it fails too.\n- **Fix:** Add a `TopicSelector<T> extends Function<T, String>, Serializable` interface and accept it in `setTopicSelector`. Make the selector wrapper serializable, and if a cache stays, make it `transient` and create it lazily. Add a test that passes the built schema through `InstantiationUtil.serializeObject` or `KafkaSink.builder().setRecordSerializer(...)`. The current tests only call `serialize()` directly, so they miss this.\n\n## MAJOR\n\n**2. The topic cache can send records to the wrong topic**\n`KafkaRecordSerializationSchemaBuilder.java`, `CachingTopicSelector`\n\n- **Failure:** The cache is keyed on the record itself. With object reuse, or an operator that emits one mutable instance repeatedly, a class using identity `hashCode` always hits the cache after the first call. The record is changed to belong to topic B, but the cached topic A is returned.\n- **Also:** For value-based `hashCode`, mutating a cached key corrupts the cache entry. A selector returning `null` produces an obscure Guava `InvalidCacheLoadException`, and every record pays for hashing even with a constant topic.\n- **Fix:** Remove the cache and call the selector once per record. To avoid calling it up to three times (topic, key serializer, value serializer), compute the topic once in `serialize` and pass it to the Kafka serializer wrappers.\n\n**3. Setting a Kafka serializer before the topic throws an NPE**\n`setKafkaKeySerializer` and `setKafkaValueSerializer` (all four overloads)\n\n- **Failure:** Each passes the current `topicSelector` straight to `new KafkaSerializerWrapper<>`, which calls `checkNotNull` on it. So `builder().setKafkaValueSerializer(StringSerializer.class).setTopic(\"t\")` fails, although nothing documents an order.\n- **Fix:** Store the serializer class and config in the builder, and create the wrappers in `build()`.\n\n**4. Kafka serializers aren't configured the way Kafka expects**\n`KafkaSerializerWrapper.open` and the configuration overloads\n\n- **Failure:** `open` only calls `Configurable.configure(config)`, never `Serializer.configure(config, isKey)`. Most Kafka serializers implement only the latter.\n- **Effect:** They can't be passed to the configuration overloads, which require `Configurable`. Through the class-only overloads they are never configured, so serializers that need settings (a schema registry URL, for example) fail or use defaults.\n- **Fix:** Always call `serializer.configure(config, isKey)`, pass `isKey` into the wrapper, and relax the bound to `Serializer<? super T>`.\n\n**5. The serializer is loaded with the wrong classloader**\n`KafkaSerializerWrapper.open`\n\n- **Failure:** It looks up `serializerClass.getName()` with `getClass().getClassLoader()`, not the `userCodeClassLoader` obtained just above. `InstantiationUtil.instantiate` uses exactly the loader it is given.\n- **Effect:** If the connector is in `lib/` and a custom serializer is in the user jar, `open` fails with a class-not-found error.\n- **Fix:** Pass `userCodeClassLoader`, or instantiate `serializerClass` directly.\n\n## MINOR\n\n**6. The instantiation error message always says `null`**\n`KafkaSerializerWrapper.open`: the message concatenates `serializer`, which is still unassigned if instantiation fails. Use `serializerClass.getName()`. If `configure` is what failed, the message should say so.\n\n**7. The class Javadoc examples don't compile**\n`KafkaRecordSerializationSchemaBuilder.java`:\n- `\"topic)` is missing its closing quote in all three examples.\n- `setKeySerializer` doesn't exist; it should be `setKafkaKeySerializer`.\n- `setValueSerializationSchema(StringSerializer.class)` passes a Kafka serializer class to the wrong method.",
+  "review_usage": {
+    "input_tokens": 6,
+    "output_tokens": 4651,
+    "cache_read_input_tokens": 104557,
+    "cache_creation_input_tokens": 33419,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 4651,
+        "cacheReadInputTokens": 104557,
+        "cacheCreationInputTokens": 33419,
+        "webSearchRequests": 0,
+        "costUSD": 0.19065369999999998,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 2007,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 33419,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.19065369999999998,
+    "estimated_cost_usd": null,
+    "duration_s": 30.97
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.97,
+    "matched_excerpt": "",
+    "reasoning": "The ground-truth bug is that KafkaRecordSerializationSchemaWrapper.serialize ignores the timestamp argument when building the ProducerRecord, so element event timestamps are lost. The review never mentions timestamps or the ProducerRecord construction. Its closest remark, about computing the topic once in serialize, concerns topic selection and not this failure.\n\nThe review raises seven distinct findings: serializability, cache misrouting, setter-order NPE, serializer configuration, classloader, error message and Javadoc examples. The error-message and Javadoc items are minor but real and actionable. None of the seven is clearly speculative or unrelated to a real defect, though the Javadoc item is documentation-only and is counted as the one likely noise finding.",
+    "total_findings": 7,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 425,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2935,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 425,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2935,
+          "webSearchRequests": 0,
+          "costUSD": 0.016272099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2935,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.016272099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 3.493
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ee84fd675d5f",
+  "scoring_hash": "3d6b35447fe6",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:33:28.394974+00:00"
+}

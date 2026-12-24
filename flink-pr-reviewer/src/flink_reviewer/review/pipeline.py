@@ -88,6 +88,10 @@ def skill_path(config: Config) -> Path:
     return project_root() / config.review.skill
 
 
+def skill_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
 def system_prompt(config: Config, prompt_dir: Path) -> str:
     """``system.md`` of the prompt set, or ``skill.md`` with the skill inserted."""
     if not config.review.skill:
@@ -219,6 +223,7 @@ def review_pr(
             model=result.model,
             effort=config.review.effort or "default",
             skill=config.review.skill,
+            skill_hash=skill_hash(skill_path(config)) if config.review.skill else "",
             created_at=started_at.isoformat(timespec="seconds"),
             duration_s=round(result.duration_s, 1),
             num_turns=result.num_turns,

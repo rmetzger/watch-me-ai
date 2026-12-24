@@ -146,7 +146,7 @@ def collect_evidence(
                 result = SampleRunResult.model_validate(json.loads(path.read_text("utf-8")))
             except (json.JSONDecodeError, ValidationError) as e:
                 raise GateError(f"{path.relative_to(root)} is not a valid eval result: {e}") from e
-            if result.variant_hash == variant_hash:
+            if (result.eval_set, result.variant_hash) == (eval_set.name, variant_hash):
                 by_repeat.setdefault(result.repeat, {})[result.sample_id] = result
 
         for repeat, results in sorted(by_repeat.items()):
@@ -234,7 +234,8 @@ def _judge(
 
 
 def _check_same_setup(policy: GatePolicy, base: VariantConfig, head: VariantConfig) -> None:
-    for name in ("skill_path", "backend", "model", "effort", "max_budget_usd", "timeout_s"):
+    labels = {"name", "skill", "description", "notes"}
+    for name in sorted(VariantConfig.model_fields.keys() - labels):
         before, after = getattr(base, name), getattr(head, name)
         if before != after:
             raise GateError(

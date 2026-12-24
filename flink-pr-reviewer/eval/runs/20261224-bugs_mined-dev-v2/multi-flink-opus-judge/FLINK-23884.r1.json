@@ -1,0 +1,797 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23884",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "e3010c16947ed8da2ecb7d89a3aa08dacecc524a",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "9355f6971a56",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Drain savepoint is taken after the legacy source was cancelled, so connectors store stale or wrong state\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java:296`\n\n- **Failure:** On `stop --drain`, `mainOperator.stop()` calls `userFunction.cancel()`, and the savepoint is triggered only after the source thread has exited. `FlinkKafkaConsumerBase.snapshotState()` and `FlinkKinesisConsumer.snapshotState()` do nothing when `running == false`, so the savepoint keeps the offsets of the previous checkpoint, or none, although later records were already processed and flushed. Kafka's `notifyCheckpointComplete()` also returns early, so the final offsets are not committed. `ContinuousFileMonitoringFunction.cancel()` sets `globalModificationTime = Long.MAX_VALUE`, which is then snapshotted, so a job restored from the savepoint ignores all new files.\n- **Fix:** Make the source functions snapshot their real final position after a drain stop. For Kafka and Kinesis, keep snapshotting the fetcher state (and committing offsets) after `cancel()`. For file monitoring, do not overwrite `globalModificationTime` in `cancel()`. Alternatively, give `StreamSource.stop()` a stop path that does not put the function into its cancelled state before the snapshot.\n\n## 2. [BLOCKING] Any failure of the drain trigger future halts the whole TaskManager JVM\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:1222`\n\n- **Failure:** `assertTriggeringCheckpointExceptions` rethrows every error and passes the future to `FutureUtils.assertNoException`, which calls `FatalExitExceptionHandler` and exits the process. The future fails in ordinary situations: the job is cancelled while a legacy source is draining (the source thread completes with `CancelTaskException`), the source's `run()` throws, the checkpoint mail throws, or `MultipleInputStreamTask.abortCheckpointOnBarrier` completes the pending future exceptionally. Every other task and job on that TaskManager is killed instead of one task failing or one checkpoint being declined.\n- **Fix:** Do not use `assertNoException` here. Ignore the error if the task is cancelled, failing or no longer running, or if the checkpoint was declined. Otherwise fail only this task, for example through `asyncExceptionHandler.handleAsyncException(...)`.\n\n## 3. [MAJOR] RejectedExecutionException is never recognised because it arrives wrapped in CompletionException\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:1209`\n\n- **Failure:** A drain RPC can reach a source that has already finished and closed its mailbox while the task is still RUNNING. `super.triggerCheckpointAsync` then throws `RejectedExecutionException` inside the `thenCompose` function, and the dependent stage receives it wrapped in `CompletionException`. The check `error instanceof RejectedExecutionException` is therefore false, and the case meant to be ignored during shutdown is rethrown and ends in the fatal exit handler.\n- **Fix:** Unwrap the error first, for example `ExceptionUtils.stripCompletionException(error) instanceof RejectedExecutionException`, or use `ExceptionUtils.findThrowable(error, RejectedExecutionException.class).isPresent()`.\n\n## 4. [MAJOR] SourceOperator.stop() changes operatingMode from the RPC thread and races with emitNext()\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java:290`\n\n- **Failure:** `SourceOperatorStreamTask` and `MultipleInputStreamTask` call `stop()` directly on the RPC thread, while the task thread reads and writes the same plain `operatingMode` field in `emitNext()`. If `stop()` writes `SOURCE_STOPPED` just before the task thread's first call writes `READING`, the stop is lost: an unbounded source never completes `emittedEndOfData`, the savepoint hangs until it times out, and the completed `forcedStop` makes an idle source busy-loop. If `stop()` overwrites a concurrent `DATA_FINISHED` with `SOURCE_STOPPED`, `END_OF_DATA` is returned twice and `endData()` runs again.\n- **Fix:** Run `stop()` in the task mailbox, as `SourceStreamTask` already does: submit it through `mainMailboxExecutor` in both tasks and chain the checkpoint on the resulting future.\n\n## 5. [MAJOR] Drain never triggers the savepoint for FLIP-27 sources that were finished on restore\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceOperatorStreamTask.java:134`\n\n- **Failure:** With checkpoints after tasks finish enabled, a job is restored with a finished source task, and `stop --drain` arrives while that task is still RUNNING, for example waiting in `afterInvoke()` for a backpressured downstream. `stop()` returns `emittedEndOfData`, which only `SourceOperator.emitNext()` completes, but `StreamTaskFinishedOnRestoreSourceInput.emitNext()` never calls the operator. The checkpoint is neither performed nor declined on this task, so the savepoint hangs until it times out and the job is failed. `MultipleInputStreamTask` has the same problem with chained sources.\n- **Fix:** When `operatorChain.isFinishedOnRestore()` is true, skip `stop()` and trigger the checkpoint directly in both tasks, or have `StreamTaskFinishedOnRestoreSourceInput` complete the operator's end-of-data future when it returns `END_OF_DATA`.\n\n## 6. [MAJOR] Exceptions or interrupts caused by the drain cancel fail the savepoint, e.g. with FlinkKinesisConsumer\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java:333`\n\n- **Failure:** For a drain, `stop()` cancels the user function before the savepoint, but the source thread swallows resulting exceptions only for `STOP_WITH_SAVEPOINT_NO_DRAIN`. `KinesisDataFetcher.shutdownFetcher()` sets `running = false` and later interrupts the source thread. If that thread has already left its discovery sleep, the interrupt hits `awaitTermination()` or the `.get()` in `completeProcessing()` and throws `InterruptedException`. `completionFuture` then fails, so the savepoint is never taken and the task fails, whereas before this commit the source was cancelled only after the savepoint had completed.\n- **Fix:** In the drain case, handle an exception or leftover interrupt caused by the requested stop: clear the interrupt flag after `mainOperator.run()` returns, ignore an `InterruptedException` raised after the stop, and still run `completeProcessing()`. Also stop `KinesisDataFetcher` from interrupting the source thread outside its discovery sleep.\n\n## 7. [MAJOR] endData() sends MAX_WATERMARK into operators that were never opened when the task is finished on restore\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:523`\n\n- **Failure:** With checkpoints after tasks finish enabled, a job is restored with a finished legacy source chained to `assignTimestampsAndWatermarks(...)`. `OperatorChain` skips `open()` for such chains, but `completeProcessing()` still calls `endData()`, which now unconditionally calls `advanceToEndOfEventTime()`. `TimestampsAndWatermarksOperator.processWatermark()` dereferences `wmOutput`, which is created only in `open()`, and throws a NullPointerException. The task fails the same way on every restart, so the job cannot recover from that checkpoint.\n- **Fix:** For a finished-on-restore chain, do not send the watermark through the chained operators. Guard the call with `if (!operatorChain.isFinishedOnRestore())` and, if downstream needs it, emit `MAX_WATERMARK` directly to `operatorChain.getStreamOutputs()`.",
+  "review_usage": {
+    "input_tokens": 60,
+    "output_tokens": 82959,
+    "cache_read_input_tokens": 2593887,
+    "cache_creation_input_tokens": 436120,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 48,
+        "outputTokens": 62476,
+        "cacheReadInputTokens": 2070646,
+        "cacheCreationInputTokens": 302959,
+        "webSearchRequests": 0,
+        "costUSD": 2.0437566,
+        "thinkingTokens": 37214,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 302959
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 20483,
+        "cacheReadInputTokens": 523241,
+        "cacheCreationInputTokens": 133161,
+        "webSearchRequests": 0,
+        "costUSD": 1.5796442,
+        "thinkingTokens": 7977,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 133161
+      }
+    },
+    "reported_cost_usd": 3.6234007999999998,
+    "estimated_cost_usd": null,
+    "duration_s": 312.871
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.92,
+    "matched_excerpt": "`SourceOperatorStreamTask` and `MultipleInputStreamTask` call `stop()` directly on the RPC thread, while the task thread reads and writes the same plain `operatingMode` field in `emitNext()`.",
+    "reasoning": "Finding 4 identifies the main root cause: SourceOperator.stop() runs on the RPC thread in both tasks and races on the non-thread-safe operatingMode. It also proposes the right fix, running stop() in the mailbox. Finding 3 identifies the second part, the RejectedExecutionException wrapped in CompletionException that the direct instanceof check misses.\n\nThe review does not identify the third part: the synchronous drain savepoint is not registered until after the source stops, so the task can reach end of input and finish without waiting for it. Finding 5 concerns a different finished-on-restore hang.\n\nOf the other findings, most are concrete and plausibly real. Finding 6, about Kinesis interrupt timing, is a narrow and more speculative race, so it is counted as likely noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 689,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4194,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 689,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4194,
+          "webSearchRequests": 0,
+          "costUSD": 0.0239481,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 176,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4194,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0239481,
+      "estimated_cost_usd": null,
+      "duration_s": 5.175
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "f04d1c796da1",
+  "scoring_hash": "bd3edebb3356",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointType.shouldAdvanceToEndOfTime/shouldDrain",
+            "checked": "Both mean TERMINATE. shouldIgnoreEndOfInput now has no production caller, which is harmless."
+          },
+          {
+            "location": "SourceOperator fields, OperatingMode, constructor",
+            "checked": "Initial state is set. Subclasses (TestingSourceOperator) go through this constructor."
+          },
+          {
+            "location": "SourceOperator.stop",
+            "checked": "The returned future completes only through emitNext; checked which inputs never call it (finished-on-restore)."
+          },
+          {
+            "location": "SourceOperator.emitNext/convertToInternalStatus",
+            "checked": "The END_OF_DATA then END_OF_INPUT contract is kept for bounded and stopped readers."
+          },
+          {
+            "location": "SourceOperator.getAvailableFuture",
+            "checked": "forcedStop wakes an idle source, and the stopped states report AVAILABLE."
+          },
+          {
+            "location": "StreamSource.run/stop",
+            "checked": "endInput moved to SourceStreamTask. stop() calls userFunction.cancel(); checked connector snapshotState and notifyCheckpointComplete after cancel."
+          },
+          {
+            "location": "StreamTaskSourceInput.getOperator",
+            "checked": "Plain accessor. The finished-on-restore subclass inherits it."
+          },
+          {
+            "location": "MultipleInputStreamTask.triggerCheckpointAsync/triggerSourcesCheckpointAsync/emitBarrierForSources",
+            "checked": "Waits for every chained source to emit END_OF_DATA before barriers. The return type narrowing is compatible."
+          },
+          {
+            "location": "OperatorChain.endInput/finishOperators, setIgnoreEndOfInput removal",
+            "checked": "No remaining callers. Suspend without drain emits no EndOfData from sources, so downstream does not finish."
+          },
+          {
+            "location": "SourceOperatorStreamTask trigger and drain path; afterInvoke removal",
+            "checked": "The checkpoint mail is queued before the END_OF_INPUT suspend. The externally induced path is unchanged."
+          },
+          {
+            "location": "SourceStreamTask FinishingReason/finishTask/cancelOperator",
+            "checked": "The no-drain path still swallows exceptions and skips finish."
+          },
+          {
+            "location": "SourceStreamTask drain trigger and stopOperatorForStopWithSavepointWithDrain",
+            "checked": "The source is cancelled and run() returns before the savepoint is taken (see concern)."
+          },
+          {
+            "location": "LegacySourceFunctionThread.run/completeProcessing",
+            "checked": "endInput and endData run on the mailbox. Exceptions during drain now propagate."
+          },
+          {
+            "location": "StreamOperatorWrapper.finish",
+            "checked": "Signature change is applied at all callers."
+          },
+          {
+            "location": "StreamTask endData and sync savepoint fields/accessors",
+            "checked": "advanceToEndOfEventTime now runs in endData; checked the overrides."
+          },
+          {
+            "location": "StreamTask.afterInvoke",
+            "checked": "Waits for drain savepoint completion. A coordinator-side synchronous savepoint failure calls failJob, which releases waiting tasks."
+          },
+          {
+            "location": "StreamTask.assertTriggeringCheckpointExceptions",
+            "checked": "Only rejected execution is swallowed."
+          },
+          {
+            "location": "StreamTask abort, performCheckpoint, notify paths",
+            "checked": "Drain abort throws. Abort-before-perform races are covered by CheckpointFailureManager.handleSynchronousSavepointFailure."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Drain savepoint is taken after the legacy source is cancelled, so Kafka and Kinesis do not snapshot their offsets",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java",
+            "line": 296,
+            "trigger": "`flink stop --drain` on a job reading through FlinkKafkaConsumer (or FlinkKinesisConsumer). The task calls StreamSource.stop(), which is userFunction.cancel() and sets running=false. It waits for run() to return and only then triggers the savepoint.",
+            "wrong_behavior": "snapshotState() sees !running and returns without updating union offset state. The savepoint holds the offsets from the previous checkpoint, or none if there was no checkpoint, although the records up to the stop point were processed and flushed by the drain. Restoring from it reprocesses data (duplicates), or with no prior state starts from the configured startup position, which can lose data. notifyCheckpointComplete() is also ignored, so offsets are not committed to Kafka for this savepoint. Before this commit the barrier was injected while the source was still running, and it was cancelled only after completion.",
+            "evidence": "SourceStreamTask.java:282-297 (stop, then the checkpoint is composed on sourceThread completion); StreamSource.java:133-135; FlinkKafkaConsumerBase.java:924-927 (cancel sets running=false), :1010-1013 (snapshotState is a no-op when !running), :1064-1067 (notify ignored); FlinkKinesisConsumer.java:400-401 and :475-477 have the same pattern. The commit also @Ignores FlinkKinesisITCase (FLINK-23528).",
+            "confidence": 0.95
+          },
+          {
+            "title": "Drain never triggers the savepoint for a FLIP-27 source that was finished on restore",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 286,
+            "trigger": "Checkpoints after tasks finish is enabled. A job is restored with a source subtask already finished, and stop-with-savepoint --drain reaches that task while it is still running (for example, waiting for downstream to process its data). This applies to SourceOperatorStreamTask, and to chained sources in MultipleInputStreamTask that use the finished-on-restore input.",
+            "wrong_behavior": "stop() returns emittedEndOfData, which only SourceOperator.emitNext completes. StreamTaskFinishedOnRestoreSourceInput overrides emitNext and never calls the operator, so the future never completes. The checkpoint is neither performed nor declined, and the savepoint hangs until timeout, which then fails the job. Open step: that the coordinator includes such a still-running task in the trigger set.",
+            "evidence": "SourceOperator.java:286-295 and :317-333; StreamTaskFinishedOnRestoreSourceInput.java:41-48; SourceOperatorStreamTask.java:131-140; MultipleInputStreamTask.java:198-207.",
+            "confidence": 0.45
+          },
+          {
+            "title": "Exceptions thrown by a legacy source in response to the drain cancel now fail the job",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java",
+            "line": 333,
+            "trigger": "Drain stop of a SourceFunction whose run() throws after cancel(), for example because cancel() closes a client or connection that run() is blocked on.",
+            "wrong_behavior": "Previously every exception after an external stop was swallowed, drain included. Now only STOP_WITH_SAVEPOINT_NO_DRAIN swallows, so completionFuture completes exceptionally, the savepoint is never taken and the task fails.",
+            "evidence": "SourceStreamTask.java:328-339; the old `wasStoppedExternally` branch covered both modes.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "A drain savepoint aborted before a task performed it leaves the task waiting forever in afterInvoke, or lets the job finish without a savepoint",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 1273,
+            "reason": "CheckpointCoordinator.abortPendingCheckpoint calls failureManager.handleSynchronousSavepointFailure (CheckpointCoordinator.java:2061-2063), which calls failJob for non-preflight failures (CheckpointFailureManager.java:182-186), so the job fails over."
+          },
+          {
+            "title": "Suspend without drain now finishes downstream operators because ignoreEndOfInput was removed",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/OperatorChain.java",
+            "line": 425,
+            "reason": "For no-drain stops the legacy source skips completeProcessing (FinishingReason.shouldCallFinish is false), and SourceOperatorStreamTask.finishTask calls allActionsCompleted without endData, so no EndOfData reaches downstream."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 18206,
+        "cache_read_input_tokens": 572365,
+        "cache_creation_input_tokens": 92991,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 18206,
+            "cacheReadInputTokens": 572365,
+            "cacheCreationInputTokens": 92991,
+            "webSearchRequests": 0,
+            "costUSD": 0.6112885,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 12212,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 92991,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6112885,
+        "estimated_cost_usd": null,
+        "duration_s": 131.907
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointType.shouldAdvanceToEndOfTime/shouldDrain",
+            "checked": "Pure accessors on an immutable enum; no threading or lifecycle issue."
+          },
+          {
+            "location": "SourceOperator fields/OperatingMode/constructor",
+            "checked": "operatingMode is a plain field written by both the task thread and the RPC thread: see concern. forcedStop and emittedEndOfData are futures."
+          },
+          {
+            "location": "SourceOperator.stop",
+            "checked": "Runs on the RPC thread from both callers; check-then-act race; its future never completes for finished-on-restore inputs."
+          },
+          {
+            "location": "SourceOperator.emitNext/convertToInternalStatus",
+            "checked": "State transitions against a concurrent stop(); natural end completes emittedEndOfData; END_OF_INPUT follows END_OF_DATA."
+          },
+          {
+            "location": "SourceOperator.getAvailableFuture",
+            "checked": "Wake-up on stop() works; repeated anyOf on the long-lived forcedStop checked for retention."
+          },
+          {
+            "location": "StreamSource.run/stop",
+            "checked": "endInput moved to SourceStreamTask; stop() calls userFunction.cancel() from a mail under the checkpoint lock, as finishTask already did."
+          },
+          {
+            "location": "StreamTaskSourceInput.getOperator",
+            "checked": "Accessor. Read emitNext: a blocked input does not call the operator, but aligned savepoints block a source only once its own barrier is processed."
+          },
+          {
+            "location": "MultipleInputStreamTask.triggerCheckpointAsync/triggerSourcesCheckpointAsync",
+            "checked": "Threads of stop() and callbacks, exceptional completion of resultFuture, finished-on-restore sources."
+          },
+          {
+            "location": "MultipleInputStreamTask.emitBarrierForSources",
+            "checked": "Rename only; runs in a mail."
+          },
+          {
+            "location": "OperatorChain.endInput/finishOperators/setIgnoreEndOfInput removal",
+            "checked": "Without drain, sources send no END_OF_DATA, so downstream does not call endInput or finish."
+          },
+          {
+            "location": "SourceOperatorStreamTask.triggerCheckpointAsync/triggerStopWithSavepointWithDrainAsync",
+            "checked": "RPC-thread call into the operator, mail ordering against END_OF_INPUT, future failure, finished-on-restore."
+          },
+          {
+            "location": "SourceOperatorStreamTask.advanceToEndOfEventTime/removed afterInvoke",
+            "checked": "MAX_WATERMARK now emitted from endData on the task thread before finish."
+          },
+          {
+            "location": "SourceStreamTask FinishingReason/finishingReason/finishTask/cancelOperator",
+            "checked": "Volatile field; writes in mails, reads on the source thread; no-drain swallow path is preserved."
+          },
+          {
+            "location": "SourceStreamTask.triggerCheckpointAsync/triggerStopWithSavepointWithDrainAsync/stopOperator...",
+            "checked": "Mail ordering, source thread completion future, exception propagation into assertNoException."
+          },
+          {
+            "location": "SourceStreamTask.LegacySourceFunctionThread.run/completeProcessing",
+            "checked": "endInput and endData run in one mail; source thread blocks on it; finished-on-restore path."
+          },
+          {
+            "location": "StreamOperatorWrapper.finish",
+            "checked": "endOperatorInput is now always called for non-head operators; reached only via endData."
+          },
+          {
+            "location": "StreamTask.endData/setSynchronousSavepoint/getters/runSynchronousSavepointMailboxLoop",
+            "checked": "Fields are touched on the task or mailbox thread; only the no-drain path spins the loop."
+          },
+          {
+            "location": "StreamTask.afterInvoke",
+            "checked": "Waits for the drain completion future; completed from notifyCheckpointComplete on the mailbox."
+          },
+          {
+            "location": "StreamTask.triggerCheckpointAsync/assertTriggeringCheckpointExceptions",
+            "checked": "Exception wrapping in dependent futures and the fatal-exit handler: see concerns."
+          },
+          {
+            "location": "StreamTask.abortCheckpointOnBarrier/notifyCheckpointAbortAsync/performCheckpoint/notifyCheckpointComplete",
+            "checked": "Reset and throw transitions; an abort before the drain id is set is covered by the coordinator's failJob for synchronous savepoints."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A failed drain trigger future halts the whole TaskManager JVM",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 1218,
+            "trigger": "During stop-with-savepoint --drain, any of: a legacy source's run() throws after cancel(), or the task is cancelled (sourceThread future fails); the checkpoint mail fails in triggerCheckpointAsyncInMailbox; in MultipleInputStreamTask the drain checkpoint is declined (abortCheckpointOnBarrier completes resultFuture exceptionally) or evicted as 'Too many pending checkpoints'.",
+            "wrong_behavior": "exceptionally() rethrows as WrappingRuntimeException, and FutureUtils.assertNoException passes it to FatalExitExceptionHandler, which exits the process. All other jobs and tasks on that TaskManager die instead of one task failing or the checkpoint being declined.",
+            "evidence": "StreamTask.java:1204-1223; FutureUtils.java:1274-1275; SourceStreamTask.java:282-289 and 332/337; MultipleInputStreamTask.java:205-208 and 298-299.",
+            "confidence": 0.9
+          },
+          {
+            "title": "RejectedExecutionException is never recognised in the async drain path",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 1209,
+            "trigger": "The mailbox is closed (task shutting down) when the thenCompose callback calls super.triggerCheckpointAsync, so mainMailboxExecutor.execute throws RejectedExecutionException.",
+            "wrong_behavior": "A dependent future delivers it wrapped in CompletionException, so the instanceof check fails and the intended ignore becomes a fatal JVM exit.",
+            "evidence": "StreamTask.java:1207-1219: error instanceof RejectedExecutionException on the result of thenCompose (SourceStreamTask.java:283-288, SourceOperatorStreamTask.java:133-138, MultipleInputStreamTask.java:206-207).",
+            "confidence": 0.85
+          },
+          {
+            "title": "SourceOperator.stop() mutates operatingMode from the RPC thread, racing with emitNext",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 286,
+            "trigger": "Drain trigger arrives while the task thread is in emitNext. (a) OUTPUT_NOT_INITIALIZED: stop() writes SOURCE_STOPPED and the task thread then writes READING. (b) stop() reads READING, the task thread gets END_OF_INPUT and writes DATA_FINISHED, then stop() writes SOURCE_STOPPED. The field is also non-volatile.",
+            "wrong_behavior": "(a) The stop is lost: emittedEndOfData never completes for an unbounded source, so the savepoint hangs, and forcedStop is already done so the task busy-spins. (b) END_OF_DATA is returned a second time, so endInput and endData (finish on the operators) run twice.",
+            "evidence": "Task.java:1308 calls triggerCheckpointAsync on the RPC thread; SourceOperatorStreamTask.java:133-134 and MultipleInputStreamTask.java:202 call stop() directly there, not in a mail; SourceOperator.java:314-327 and 341-344 write the same plain field.",
+            "confidence": 0.9
+          },
+          {
+            "title": "stop-with-savepoint --drain never triggers for sources finished on restore",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceOperatorStreamTask.java",
+            "line": 133,
+            "trigger": "A job restored from a checkpoint where this source subtask (or a multiple-input task with chained sources) had finished, then stop-with-savepoint --drain while the task is still RUNNING, e.g. waiting in afterInvoke or a multiple-input task still consuming.",
+            "wrong_behavior": "stop() returns emittedEndOfData, which only SourceOperator.emitNext completes. The finished-on-restore input never calls it, so no barrier or checkpoint is ever issued and the savepoint times out.",
+            "evidence": "StreamTaskFinishedOnRestoreSourceInput.java:40-48 returns END_OF_DATA/END_OF_INPUT without touching the operator; OperatorChain.java:348-350; SourceOperator.java:286-295; MultipleInputStreamTask.java:198-207 waits for all stop futures.",
+            "confidence": 0.8
+          },
+          {
+            "title": "anyOf on the never-completing forcedStop may accumulate completions",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 365,
+            "trigger": "A long-running idle or bursty source that is repeatedly unavailable: every getAvailableFuture call creates a new anyOf that registers a dependent on the operator-lifetime forcedStop.",
+            "wrong_behavior": "Dependents are removed from forcedStop only by the JDK's lazy stack cleanup. On JDK 8 they can be retained, giving steadily growing heap use.",
+            "evidence": "SourceOperator.java:362-365; forcedStop is completed only in stop(). Open step: how completely the target JDK's cleanStack unlinks dead anyOf relays was not verified.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Multiple-input drain deadlocks because a network barrier blocks the chained source before it can return END_OF_DATA",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskSourceInput.java",
+            "line": 67,
+            "reason": "Savepoint barriers are aligned, so a source input is blocked only when its own barrier is processed (emitBarrierForSources), which happens after the stop futures complete. checkpointStarted is the unaligned path. The added multiple-input test processes network barriers before the RPC. This rests on the aligned handler behaviour; I did not reread the handler."
+          },
+          {
+            "title": "The END_OF_INPUT handling could reach afterInvoke before the drain checkpoint id is set in SourceOperatorStreamTask",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceOperatorStreamTask.java",
+            "line": 133,
+            "reason": "For a forced stop, emittedEndOfData completes inside emitNext, so the checkpoint mail is enqueued before the next default action returns END_OF_INPUT, and mails run first."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 21984,
+        "cache_read_input_tokens": 659605,
+        "cache_creation_input_tokens": 101382,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 21984,
+            "cacheReadInputTokens": 659605,
+            "cacheCreationInputTokens": 101382,
+            "webSearchRequests": 0,
+            "costUSD": 0.6913604999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 12819,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 101382,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6913604999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 145.106
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FlinkKinesisITCase @Ignore",
+            "checked": "Test only, but FLINK-23528 points to the Kinesis cancel/interrupt path on drain (see concerns)."
+          },
+          {
+            "location": "CheckpointType.shouldDrain / shouldAdvanceToEndOfTime",
+            "checked": "True only for TERMINATE; equivalent to the previous condition."
+          },
+          {
+            "location": "SourceOperator fields, OperatingMode, constructor",
+            "checked": "Non-volatile operatingMode is written by both the RPC and task threads."
+          },
+          {
+            "location": "SourceOperator.stop",
+            "checked": "Traced all four modes and its calling threads, including finished-on-restore."
+          },
+          {
+            "location": "SourceOperator.emitNext / convertToInternalStatus",
+            "checked": "END_OF_DATA then END_OF_INPUT for natural and forced stop; stop before the first poll is handled if single-threaded."
+          },
+          {
+            "location": "SourceOperator.getAvailableFuture",
+            "checked": "anyOf with forcedStop wakes an idle reader; blocked source inputs resume later."
+          },
+          {
+            "location": "StreamSource.run (removed endInput)",
+            "checked": "endInput moved to SourceStreamTask.completeProcessing."
+          },
+          {
+            "location": "StreamSource.stop",
+            "checked": "Calls only userFunction.cancel before the snapshot; checked Kafka, Kinesis and file monitoring behaviour."
+          },
+          {
+            "location": "StreamTaskSourceInput.getOperator",
+            "checked": "Plain accessor; the finished-on-restore subclass bypasses the operator."
+          },
+          {
+            "location": "MultipleInputStreamTask.triggerCheckpointAsync / triggerSourcesCheckpointAsync / emitBarrierForSources",
+            "checked": "Aligned barriers do not block sources before they end; exception path goes to fatal handler."
+          },
+          {
+            "location": "OperatorChain.endInput / finishOperators / removed ignoreEndOfInput",
+            "checked": "Suspend path calls neither finish nor endData; downstream gets no EndOfData."
+          },
+          {
+            "location": "SourceOperatorStreamTask.triggerCheckpointAsync / triggerStopWithSavepointWithDrainAsync / advanceToEndOfEventTime",
+            "checked": "Threading of stop and ordering of the checkpoint mail against endData."
+          },
+          {
+            "location": "SourceStreamTask.FinishingReason, finishTask, cancelTask, cancelOperator",
+            "checked": "NO_DRAIN skips finish; the rename preserves behaviour."
+          },
+          {
+            "location": "SourceStreamTask.triggerCheckpointAsync / triggerStopWithSavepointWithDrainAsync / stopOperator...",
+            "checked": "Stop mail, thread completion future, error propagation."
+          },
+          {
+            "location": "SourceStreamTask.LegacySourceFunctionThread.run / completeProcessing",
+            "checked": "Interrupted status, exception handling in drain mode, finished-on-restore."
+          },
+          {
+            "location": "StreamOperatorWrapper.finish",
+            "checked": "Non-head operators always get endInput; head mailbox priority 0 does not pick up the MIN_PRIORITY checkpoint mail."
+          },
+          {
+            "location": "StreamTask fields, setSynchronousSavepoint, getSynchronousSavepointId, isCurrentSavepoint*",
+            "checked": "Repeated set with the same drain id is accepted; long/Long comparisons unbox correctly."
+          },
+          {
+            "location": "StreamTask.endData",
+            "checked": "advanceToEndOfEventTime now precedes finish for all completions."
+          },
+          {
+            "location": "StreamTask.afterInvoke",
+            "checked": "Waits for drain completion; non-source tasks see the barrier before END_OF_INPUT."
+          },
+          {
+            "location": "StreamTask.assertTriggeringCheckpointExceptions",
+            "checked": "Read FutureUtils.assertNoException and CompletionException wrapping."
+          },
+          {
+            "location": "StreamTask.triggerCheckpointOnBarrier / abortCheckpointOnBarrier / notifyCheckpointAbortAsync / notifyCheckpointComplete / performCheckpoint",
+            "checked": "Drain no longer blocks in a mailbox loop; abort throws to force failover."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Legacy sources are cancelled before the drain savepoint is snapshotted, so connectors write stale or wrong state",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/StreamSource.java",
+            "line": 134,
+            "trigger": "stop-with-savepoint --drain on a job with FlinkKafkaConsumer, FlinkKinesisConsumer or ContinuousFileMonitoringFunction. stop() calls userFunction.cancel(), and the checkpoint is triggered only after the source thread has exited.",
+            "wrong_behavior": "Kafka and Kinesis snapshotState skip the update because running=false, so the savepoint keeps offsets from the previous checkpoint and a restore replays records already drained. Kafka also skips the final offset commit in notifyCheckpointComplete. The file monitoring source stores globalModificationTime=Long.MAX_VALUE, so a restore ignores all files.",
+            "evidence": "StreamSource.stop -> cancel(); SourceStreamTask.triggerStopWithSavepointWithDrainAsync chains the checkpoint after sourceThread completion. FlinkKafkaConsumerBase.java:927 running=false, :1011 snapshotState skips when !running, :1065 notifyCheckpointComplete returns. FlinkKinesisConsumer.java:401,476. ContinuousFileMonitoringFunction.java:393, with snapshotState at :405 persisting that value.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Any failure of the drain trigger future kills the TaskManager JVM",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 1204,
+            "trigger": "During drain: the legacy source thread fails (completionFuture exceptional, including CancelTaskException on cancel), performCheckpoint throws, MultipleInput completes the pending future exceptionally on an abort, or super.triggerCheckpointAsync throws RejectedExecutionException inside thenCompose.",
+            "wrong_behavior": "exceptionally() rethrows as WrappingRuntimeException and FutureUtils.assertNoException hands it to FatalExitExceptionHandler, which exits the process and takes down every task and job on that TaskManager instead of failing one task. The RejectedExecutionException ignore branch also misses, because errors from a composed stage arrive wrapped in CompletionException.",
+            "evidence": "StreamTask.assertTriggeringCheckpointExceptions; FutureUtils.java:1274-1276 uses FatalExitExceptionHandler.INSTANCE; callers SourceStreamTask, SourceOperatorStreamTask, MultipleInputStreamTask.triggerCheckpointAsync (abortCheckpointOnBarrier calls resultFuture.completeExceptionally).",
+            "confidence": 0.85
+          },
+          {
+            "title": "SourceOperator.stop() is called from the RPC thread and races with emitNext on unsynchronized operatingMode",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 286,
+            "trigger": "Drain RPC arrives while the task thread is in emitNext. It has read OUTPUT_NOT_INITIALIZED and then assigns READING after stop() wrote SOURCE_STOPPED, or convertToInternalStatus and stop() interleave, so that stop() overwrites DATA_FINISHED with SOURCE_STOPPED. The field is also not volatile, so the task thread may see a stale value.",
+            "wrong_behavior": "A lost SOURCE_STOPPED means emittedEndOfData never completes: the source keeps reading, the savepoint is never triggered and stop-with-savepoint hangs until timeout. An overwrite of DATA_FINISHED can produce a second END_OF_DATA.",
+            "evidence": "SourceOperatorStreamTask.triggerStopWithSavepointWithDrainAsync calls mainOperator.stop() directly, and MultipleInputStreamTask.triggerCheckpointAsync calls s.getOperator().stop() directly, not through the mailbox as SourceStreamTask does. operatingMode is a plain field.",
+            "confidence": 0.8
+          },
+          {
+            "title": "A source that interrupts its own thread in cancel() (Kinesis) fails drain",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java",
+            "line": 344,
+            "trigger": "stop-with-savepoint --drain with FlinkKinesisConsumer. cancel() -> shutdownFetcher() -> mainThread.interrupt() on the legacy source thread; run() returns with the interrupt flag set, or throws InterruptedException.",
+            "wrong_behavior": "completeProcessing's submit(...).get() throws InterruptedException. The reason is STOP_WITH_SAVEPOINT_DRAIN, so it is not swallowed and completionFuture fails. The savepoint fails, and through assertNoException the TaskManager exits.",
+            "evidence": "KinesisDataFetcher.java:824-826 mainThread.interrupt(); SourceStreamTask.run catch block swallows only for NO_DRAIN; FlinkKinesisITCase is @Ignore'd with FLINK-23528 in this commit.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Drain on a source restored as finished never completes the stop future",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceOperatorStreamTask.java",
+            "line": 134,
+            "trigger": "A drain savepoint is triggered on a FLIP-27 source task (or chained source) that is finished on restore and still running.",
+            "wrong_behavior": "StreamTaskFinishedOnRestoreSourceInput emits END_OF_DATA without calling SourceOperator.emitNext, so the future returned by stop() is never completed and the checkpoint is never triggered on that task.",
+            "evidence": "StreamTaskFinishedOnRestoreSourceInput.java:41-47 bypasses the operator; SourceOperator completes emittedEndOfData only inside emitNext and convertToInternalStatus. Open step: whether the coordinator can trigger such a task before it ends.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Finished-on-restore legacy source now pushes MAX_WATERMARK into unopened chained operators",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java",
+            "line": 343,
+            "trigger": "A job is restored with a finished legacy source chained to an operator whose processWatermark depends on state created in open().",
+            "wrong_behavior": "completeProcessing calls endData, which now calls advanceToEndOfEventTime and emits MAX_WATERMARK through the chain even though the operators were never opened, so an NPE is possible.",
+            "evidence": "completeProcessing has no isFinishedOnRestore check; StreamTask.endData calls advanceToEndOfEventTime unconditionally, while OperatorChain.initializeStateAndOpenOperators returns early when finishedOnRestore. Open step: no finished-on-restore guard found in the output path, but it was not read in full.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Checkpoint mail runs inside the head operator's finish() yield loop, before finish completes",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamOperatorWrapper.java",
+            "line": 153,
+            "reason": "The head executor has priority chainIndex 0 and only takes mails with priority >= 0 (TaskMailboxImpl.java:236). The checkpoint mail from mainMailboxExecutor has MIN_PRIORITY = -1."
+          },
+          {
+            "title": "An aligned barrier on a network input blocks chained sources so they never reach END_OF_DATA",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/MultipleInputStreamTask.java",
+            "line": 198,
+            "reason": "Aligned handler states only call blockChannel for the channel that received a barrier (AbstractAlignedBarrierHandlerState.java:59). checkpointStarted, which blocks sources, is called only on the unaligned paths, and savepoints are aligned."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 22286,
+        "cache_read_input_tokens": 838676,
+        "cache_creation_input_tokens": 108586,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 22286,
+            "cacheReadInputTokens": 838676,
+            "cacheCreationInputTokens": 108586,
+            "webSearchRequests": 0,
+            "costUSD": 0.7411076000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 12183,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 108586,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7411076000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 157.651
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. SourceStreamTask chains the checkpoint on the source thread's completion after StreamSource.stop() calls userFunction.cancel(). FlinkKafkaConsumerBase and FlinkKinesisConsumer skip snapshotState when !running, and ContinuousFileMonitoringFunction.cancel() sets globalModificationTime to Long.MAX_VALUE, which snapshotState then stores. Before this commit the snapshot was taken while the source was still running."
+          },
+          {
+            "ids": [
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. exceptionally() rethrows as WrappingRuntimeException and FutureUtils.assertNoException routes it to FatalExitExceptionHandler. Task cancellation during drain, a throwing source, a failed checkpoint mail and an aborted multiple-input barrier all complete the future exceptionally."
+          },
+          {
+            "ids": [
+              "runtime-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The RejectedExecutionException is thrown inside the thenCompose function, so the dependent stage sees it wrapped in CompletionException and the instanceof check never matches. It is reachable when the drain RPC arrives while a finished source task has closed its mailbox but is still RUNNING. The root cause differs from the fatal handler finding."
+          },
+          {
+            "ids": [
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Task.triggerCheckpointBarrier calls triggerCheckpointAsync on the RPC thread, and both FLIP-27 paths call stop() there directly. operatingMode is a plain field with unsynchronized check-then-write on both sides."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. StreamTaskFinishedOnRestoreSourceInput.emitNext never calls the operator, so emittedEndOfData is never completed. DefaultCheckpointPlanCalculator triggers every source execution that is not yet finished, and a restored-finished task stays RUNNING while it waits in afterInvoke for downstream."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The catch block swallows exceptions only for NO_DRAIN. KinesisDataFetcher.shutdownFetcher sets running=false and later interrupts the source thread, so the interrupt can hit awaitTermination() or completeProcessing().get(). Both reports share one root cause: exceptions caused by the drain cancel are not tolerated."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. completeProcessing runs endData for finished-on-restore chains, and endData now emits MAX_WATERMARK unconditionally although initializeStateAndOpenOperators returned early. TimestampsAndWatermarksOperator.processWatermark dereferences wmOutput, which is created only in open(). ChainingOutput has no guard."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "drop",
+            "reason": "No proof of unbounded growth. When the reader future completes, the anyOf relay fires and the JDK cleans the dead entry from forcedStop. The case where an idle reader future collects dependents in StreamMultipleInputProcessor already existed through its thenRun on that same future."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. abortPendingCheckpoint calls handleSynchronousSavepointFailure, which fails the job for every non-preflight reason."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. No-drain stops skip completeProcessing and endData, and input processors call endInput only on END_OF_DATA."
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. checkpointStarted, which blocks the whole source input, is called only from the unaligned states. Aligned handling blocks only the channel whose barrier was processed, and source barriers are emitted after the stop futures complete."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. For a forced stop, emittedEndOfData completes inside emitNext, so the checkpoint mail is queued before the next default action can return END_OF_INPUT."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "No contradicting evidence found. The checkpoint mail is submitted through mainMailboxExecutor, and per the report an operator's yield takes only mails at its own chain priority or higher."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Drain savepoint is taken after the legacy source was cancelled, so connectors store stale or wrong state",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java",
+            "line": 296,
+            "failure": "On `stop --drain`, `mainOperator.stop()` calls `userFunction.cancel()`, and the savepoint is triggered only after the source thread has exited. `FlinkKafkaConsumerBase.snapshotState()` and `FlinkKinesisConsumer.snapshotState()` do nothing when `running == false`, so the savepoint keeps the offsets of the previous checkpoint, or none, although later records were already processed and flushed. Kafka's `notifyCheckpointComplete()` also returns early, so the final offsets are not committed. `ContinuousFileMonitoringFunction.cancel()` sets `globalModificationTime = Long.MAX_VALUE`, which is then snapshotted, so a job restored from the savepoint ignores all new files.",
+            "fix": "Make the source functions snapshot their real final position after a drain stop. For Kafka and Kinesis, keep snapshotting the fetcher state (and committing offsets) after `cancel()`. For file monitoring, do not overwrite `globalModificationTime` in `cancel()`. Alternatively, give `StreamSource.stop()` a stop path that does not put the function into its cancelled state before the snapshot."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Any failure of the drain trigger future halts the whole TaskManager JVM",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 1222,
+            "failure": "`assertTriggeringCheckpointExceptions` rethrows every error and passes the future to `FutureUtils.assertNoException`, which calls `FatalExitExceptionHandler` and exits the process. The future fails in ordinary situations: the job is cancelled while a legacy source is draining (the source thread completes with `CancelTaskException`), the source's `run()` throws, the checkpoint mail throws, or `MultipleInputStreamTask.abortCheckpointOnBarrier` completes the pending future exceptionally. Every other task and job on that TaskManager is killed instead of one task failing or one checkpoint being declined.",
+            "fix": "Do not use `assertNoException` here. Ignore the error if the task is cancelled, failing or no longer running, or if the checkpoint was declined. Otherwise fail only this task, for example through `asyncExceptionHandler.handleAsyncException(...)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "RejectedExecutionException is never recognised because it arrives wrapped in CompletionException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 1209,
+            "failure": "A drain RPC can reach a source that has already finished and closed its mailbox while the task is still RUNNING. `super.triggerCheckpointAsync` then throws `RejectedExecutionException` inside the `thenCompose` function, and the dependent stage receives it wrapped in `CompletionException`. The check `error instanceof RejectedExecutionException` is therefore false, and the case meant to be ignored during shutdown is rethrown and ends in the fatal exit handler.",
+            "fix": "Unwrap the error first, for example `ExceptionUtils.stripCompletionException(error) instanceof RejectedExecutionException`, or use `ExceptionUtils.findThrowable(error, RejectedExecutionException.class).isPresent()`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "SourceOperator.stop() changes operatingMode from the RPC thread and races with emitNext()",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 290,
+            "failure": "`SourceOperatorStreamTask` and `MultipleInputStreamTask` call `stop()` directly on the RPC thread, while the task thread reads and writes the same plain `operatingMode` field in `emitNext()`. If `stop()` writes `SOURCE_STOPPED` just before the task thread's first call writes `READING`, the stop is lost: an unbounded source never completes `emittedEndOfData`, the savepoint hangs until it times out, and the completed `forcedStop` makes an idle source busy-loop. If `stop()` overwrites a concurrent `DATA_FINISHED` with `SOURCE_STOPPED`, `END_OF_DATA` is returned twice and `endData()` runs again.",
+            "fix": "Run `stop()` in the task mailbox, as `SourceStreamTask` already does: submit it through `mainMailboxExecutor` in both tasks and chain the checkpoint on the resulting future."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Drain never triggers the savepoint for FLIP-27 sources that were finished on restore",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceOperatorStreamTask.java",
+            "line": 134,
+            "failure": "With checkpoints after tasks finish enabled, a job is restored with a finished source task, and `stop --drain` arrives while that task is still RUNNING, for example waiting in `afterInvoke()` for a backpressured downstream. `stop()` returns `emittedEndOfData`, which only `SourceOperator.emitNext()` completes, but `StreamTaskFinishedOnRestoreSourceInput.emitNext()` never calls the operator. The checkpoint is neither performed nor declined on this task, so the savepoint hangs until it times out and the job is failed. `MultipleInputStreamTask` has the same problem with chained sources.",
+            "fix": "When `operatorChain.isFinishedOnRestore()` is true, skip `stop()` and trigger the checkpoint directly in both tasks, or have `StreamTaskFinishedOnRestoreSourceInput` complete the operator's end-of-data future when it returns `END_OF_DATA`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Exceptions or interrupts caused by the drain cancel fail the savepoint, e.g. with FlinkKinesisConsumer",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SourceStreamTask.java",
+            "line": 333,
+            "failure": "For a drain, `stop()` cancels the user function before the savepoint, but the source thread swallows resulting exceptions only for `STOP_WITH_SAVEPOINT_NO_DRAIN`. `KinesisDataFetcher.shutdownFetcher()` sets `running = false` and later interrupts the source thread. If that thread has already left its discovery sleep, the interrupt hits `awaitTermination()` or the `.get()` in `completeProcessing()` and throws `InterruptedException`. `completionFuture` then fails, so the savepoint is never taken and the task fails, whereas before this commit the source was cancelled only after the savepoint had completed.",
+            "fix": "In the drain case, handle an exception or leftover interrupt caused by the requested stop: clear the interrupt flag after `mainOperator.run()` returns, ignore an `InterruptedException` raised after the stop, and still run `completeProcessing()`. Also stop `KinesisDataFetcher` from interrupting the source thread outside its discovery sleep."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "endData() sends MAX_WATERMARK into operators that were never opened when the task is finished on restore",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 523,
+            "failure": "With checkpoints after tasks finish enabled, a job is restored with a finished legacy source chained to `assignTimestampsAndWatermarks(...)`. `OperatorChain` skips `open()` for such chains, but `completeProcessing()` still calls `endData()`, which now unconditionally calls `advanceToEndOfEventTime()`. `TimestampsAndWatermarksOperator.processWatermark()` dereferences `wmOutput`, which is created only in `open()`, and throws a NullPointerException. The task fails the same way on every restart, so the job cannot recover from that checkpoint.",
+            "fix": "For a finished-on-restore chain, do not send the watermark through the chained operators. Guard the call with `if (!operatorChain.isFinishedOnRestore())` and, if downstream needs it, emit `MAX_WATERMARK` directly to `operatorChain.getStreamOutputs()`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 20483,
+        "cache_read_input_tokens": 523241,
+        "cache_creation_input_tokens": 133161,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 20483,
+            "cacheReadInputTokens": 523241,
+            "cacheCreationInputTokens": 133161,
+            "webSearchRequests": 0,
+            "costUSD": 1.5796442,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7977,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 133161,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.5796442,
+        "estimated_cost_usd": null,
+        "duration_s": 155.22
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:11:43.346775+00:00"
+}

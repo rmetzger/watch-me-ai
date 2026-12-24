@@ -10,6 +10,9 @@ commits, measuring **recall**, **noise**, **wall time**, and **cost per review**
 - `sets/bugs_100.toml` — 100 verified bug-introducing commits (`bugs_10` plus 90
   additional 1:1 git-blamed production bug/fix pairs: 22 holdout from 2024-07 to
   2026-09, 78 dev). Contains **no ground truth**.
+- `sets/bugs_mined.toml`: 131 more pairs written by `eval mine`, none of them in
+  `bugs_100` (78 dev, 53 holdout). Each pair was checked by an LLM.
+- `truth/label_check_bugs_100.json`: the same check applied to `bugs_100`.
 - `truth/<FLINK-ID>.json` — bug descriptions, fix commits, and bug JIRAs (100
   files). Loaded **only** by the judge, never by the reviewer.
 - `skills/` — vendored review skill prompts:
@@ -17,7 +20,9 @@ commits, measuring **recall**, **noise**, **wall time**, and **cost per review**
     `anthropics/claude-plugins-official@c905cd8f`; see `claude-code-review.NOTICE.md`)
   - `mattpocock-code-review/SKILL.md` (MIT-licensed `mattpocock/skills@688f28b1`)
   - `custom-flink-review.md` (general Apache Flink v0 baseline — iterate here)
-- `variants/*.toml` — 9 variants (`3 skills × {claude-opus-5-6, claude-sonnet-5-6, gemini-helium-high}`).
+  - `custom-flink-review-multi/`: multi-agent review (`shared.md`, `specialists/*.md`,
+    `judge.md`), see [`MULTI_AGENT.md`](MULTI_AGENT.md)
+- `variants/*.toml` — the first 9 variants (`3 skills × {claude-opus-5-6, claude-sonnet-5-6, gemini-helium-high}`).
 - `runs/` — output directories (`<variant>/<sample>.r<repeat>.json` + `report.md`).
 
 ## Usage
@@ -42,6 +47,16 @@ uv run flink-reviewer eval run \
   --repo /path/to/flink \
   --judge-model claude-sonnet-5-6 \
   --repeat 1
+
+# Best variant so far: three Sonnet specialists, Opus judge
+uv run flink-reviewer eval run --set bugs_mined --split dev --repo /path/to/flink \
+  --variant multi-flink-opus-judge --run-dir eval/runs/<name> --concurrency 10
+
+# Check every finding of a run against the code (precision)
+uv run flink-reviewer eval audit eval/runs/<name> --set bugs_mined --repo /path/to/flink
+
+# Mine and validate new bug/fix pairs that are in no other set
+uv run flink-reviewer eval mine <set-name> --repo /path/to/flink --holdout-from 2021-08-14
 
 # Re-render report from an existing run directory
 uv run flink-reviewer eval report eval/runs/<run-dir>
@@ -77,6 +92,13 @@ PR's base, so change those in a separate PR. After a change to the set, the trut
 or the variant, the next skill PR also needs a new run of the old skill.
 
 The gate calls no model and trusts the committed JSON files.
+
+`bugs_100` stays the gate's set although 27 of its labels were rejected
+(`truth/label_check_bugs_100.json`): both sides are scored on the same bugs, and
+unlike `bugs_mined` dev nobody tunes on it. The current skill already catches 63 of
+the 73 bugs that weren't rejected, so about 10 more are within reach.
+
+The gate covers `custom-flink-review.md` only, not `custom-flink-review-multi/`.
 
 ## Notes on cost & fairness
 

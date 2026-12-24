@@ -1,0 +1,759 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-35531",
+  "subsystem": "fs",
+  "split": "dev",
+  "introducing_sha": "c8ecfadfb968ed805c033911c8a68d30f35f9eee",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [MAJOR] ABFSCommitter ignores a false result from rename and reports the commit as successful\n`flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java:278`\n\n- **Failure:** Hadoop's FileSystem.rename can signal failure by returning false instead of throwing, for example when the target part file already exists after a job is rerun into the same directory. commit() discards the boolean and only handles IOException, so it returns normally. The sink then treats the file as committed while the data stays in the hidden in-progress temp file, which is silent data loss for readers. Checkpoint metadata on ABFS now goes through the same committer, so a checkpoint could also complete without its _metadata file.\n- **Fix:** Check the return value of fs.rename(src, dest) and throw an IOException when it is false, as the private rename() helper in this class already does. If overwriting an existing target is intended, delete it explicitly first.\n\n## 2. [MAJOR] HDFS recoverable stream flush() changed from hflush() to hsync()\n`flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java:63`\n\n- **Failure:** HadoopRecoverableFsDataOutputStream.flush() used to call out.hflush(). The method moved to the base class now calls out.hsync(), and the HDFS stream does not override it. Every flush() from an encoder or bulk writer on an HDFS or ViewFS sink therefore forces a disk sync on the datanodes instead of only pushing data through the pipeline. For writers that flush per record or batch this is a severe throughput regression for existing HDFS users, unrelated to ABFS.\n- **Fix:** Call out.hflush() in the base flush(). If ABFS really needs hsync() on flush, override flush() only in AzureBlobFsRecoverableDataOutputStream.\n\n## 3. [MAJOR] getPos() omits the existing file length after ABFS recovery\n`flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java:48`\n\n- **Failure:** When an ABFS in-progress file of N bytes is resumed, the appended stream starts at position 0 and N is stored in initialFileSize. getPos() still returns only out.getPos(), because the offset is added only in createHadoopFsRecoverable(). OutputStreamBasedPartFileWriter uses getPos() for getSize() and for the size stored in the pending file. Size-based rolling therefore lets part files grow up to N bytes past the limit after each recovery, and compaction receives a file size that is too small.\n- **Fix:** Return out.getPos() + initialFileSize from getPos(), and stop adding initialFileSize in createHadoopFsRecoverable() so it is not counted twice in persist() and closeForCommit().\n\n## 4. [MAJOR] ABFS commitAfterRecovery() fails instead of truncating data written after persist()\n`flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java:296`\n\n- **Failure:** A caller persists at offset N, more bytes reach the temp file, the job fails, and the ResumeRecoverable is passed to recoverForCommit(...).commitAfterRecovery(). The method only calls commit(), which throws because the file length differs from N, and every retry fails the same way. RecoverableWriter documents this flow and requires publishing exactly the data up to the recoverable, which the HDFS committer does by truncating first. The built-in sinks normally resume through recover(), so this affects users who call the RecoverableWriter API directly.\n- **Fix:** In commitAfterRecovery(), when the temp file is longer than recoverable.offset(), truncate it with the existing copy-and-rename logic (made static or shared) before renaming to the target. Also handle a leftover .rename file from an interrupted truncation, as the recovery constructor does.\n\n## 5. [MINOR] Streams are not closed when the truncate copy fails during recovery\n`flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java:138`\n\n- **Failure:** If fs.open, read, write or close throws while truncate() copies the temp file, for example on throttling or a network error, the catch block only logs and rethrows. The output stream to the .rename file and the input stream on the temp file are closed only on the success path. Each failed recovery attempt therefore leaks both streams and their upload buffers in a TaskManager that keeps running across restarts.\n- **Fix:** Open both streams in a try-with-resources block around the copy loop.",
+  "review_usage": {
+    "input_tokens": 36,
+    "output_tokens": 40134,
+    "cache_read_input_tokens": 843459,
+    "cache_creation_input_tokens": 235540,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 28,
+        "outputTokens": 31227,
+        "cacheReadInputTokens": 651091,
+        "cacheCreationInputTokens": 167753,
+        "webSearchRequests": 0,
+        "costUSD": 1.0484471,
+        "thinkingTokens": 13558,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 167753
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8907,
+        "cacheReadInputTokens": 192368,
+        "cacheCreationInputTokens": 67787,
+        "webSearchRequests": 0,
+        "costUSD": 0.7589416,
+        "thinkingTokens": 2716,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 67787
+      }
+    },
+    "reported_cost_usd": 1.8073887,
+    "estimated_cost_usd": null,
+    "duration_s": 153.414
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "The method moved to the base class now calls out.hsync()... Every flush() from an encoder or bulk writer on an HDFS or ViewFS sink therefore forces a disk sync on the datanodes instead of only pushing data through the pipeline.",
+    "reasoning": "Finding #2 identifies the exact bug: flush() in BaseHadoopFsRecoverableFsDataOutputStream calls out.hsync() instead of out.hflush(). It explains the performance impact and proposes the same fix as the real one, calling hflush() in the base flush().\n\nThe other four findings are concrete claims with specific failure scenarios about rename return values, getPos() offset, commitAfterRecovery truncation and stream leaks. None is stylistic. Their correctness cannot be verified from the text alone. The stream leak is minor but a real resource-handling concern, so none is counted as noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 457,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2819,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 457,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2819,
+          "webSearchRequests": 0,
+          "costUSD": 0.0161281,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2819,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0161281,
+      "estimated_cost_usd": null,
+      "duration_s": 3.333
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "a5461484251b",
+  "scoring_hash": "178d9a795757",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-azure-fs-hadoop/pom.xml shade filters",
+            "checked": "With the exclude filter removed, HadoopUtils and HadoopRecoverable* are bundled and relocated by the existing relocation rules, so the new subclasses can resolve them. The serializer stays in the same relocated package."
+          },
+          {
+            "location": "AbstractAzureFSFactory.create",
+            "checked": "All Azure factories, including wasb, now return AzureBlobFileSystem. wasb still throws UnsupportedOperationException from the writer constructor. abfs now takes the recoverable path in FsCheckpointMetadataOutputStream and in the sinks."
+          },
+          {
+            "location": "AzureBlobFileSystem (constructor, createRecoverableWriter)",
+            "checked": "It extends HadoopFileSystem, so other FileSystem behaviour is inherited and the override returns the new writer."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream new-file constructor",
+            "checked": "Sets the base fields and creates the temp file. initialFileSize is 0."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream resume constructor",
+            "checked": "Compared with HDFS recover: rename-file fallback, length checks and initialFileSize offset. getPos is not adjusted by initialFileSize (reported)."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream.truncate / rename",
+            "checked": "Copy, delete and rename sequence is re-enterable through the .rename fallback in the constructor. rename checks the boolean result."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream.sync / closeForCommit",
+            "checked": "sync calls hsync. closeForCommit adds initialFileSize to the recoverable offset."
+          },
+          {
+            "location": "ABFSCommitter constructor / commit",
+            "checked": "Compared with HadoopFsCommitter. The rename result is ignored (reported)."
+          },
+          {
+            "location": "ABFSCommitter.commitAfterRecovery / getRecoverable",
+            "checked": "Compared with the sibling and the RecoverableWriter Javadoc. Truncation is missing (reported). getRecoverable returns the recoverable."
+          },
+          {
+            "location": "AzureBlobRecoverableWriter (constructor, checkSupportedFSSchemes)",
+            "checked": "The abfs and abfss schemes are accepted. The overridable call from the superclass constructor uses no subclass state."
+          },
+          {
+            "location": "AzureBlobRecoverableWriter.getRecoverableFsDataOutputStream / recover / recoverForCommit",
+            "checked": "Each constructs the ABFS types. Serializers, supportsResume and cleanup are inherited and compatible with HadoopFsRecoverable."
+          },
+          {
+            "location": "BaseHadoopFsRecoverableFsDataOutputStream fields, getPos, write",
+            "checked": "write is unchanged from HDFS. getPos ignores initialFileSize (reported)."
+          },
+          {
+            "location": "BaseHadoopFsRecoverableFsDataOutputStream.flush",
+            "checked": "Differs from the removed HDFS flush: hsync replaces hflush (reported)."
+          },
+          {
+            "location": "BaseHadoopFsRecoverableFsDataOutputStream.sync / persist / createHadoopFsRecoverable / close",
+            "checked": "Same as the old HDFS behaviour when initialFileSize is 0."
+          },
+          {
+            "location": "HadoopFsRecoverable visibility",
+            "checked": "Only visibility and Javadoc changed. The serialized format is unchanged."
+          },
+          {
+            "location": "HadoopRecoverableFsDataOutputStream (fields, closeForCommit, removed methods)",
+            "checked": "Constructors assign the inherited fields. All removed methods match the base class except flush."
+          },
+          {
+            "location": "HadoopRecoverableWriter (fs visibility, checkSupportedFSSchemes, open, factory method)",
+            "checked": "HDFS and viewfs check and version warning are preserved. recover and recoverForCommit are unchanged."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "ABFS commitAfterRecovery does not truncate data written after the persisted offset",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 296,
+            "trigger": "persist() records offset N, more bytes are written and reach ABFS, then the job fails. The ResumeRecoverable is passed to recoverForCommit(...).commitAfterRecovery(), for example through OutputStreamBasedBucketWriter.recoverPendingFile with an InProgressFileRecoverable.",
+            "wrong_behavior": "commitAfterRecovery just calls commit(), which throws 'does not match the expected length'. The data can never be published and retries fail the same way. The HDFS committer truncates to N and commits.",
+            "evidence": "AzureBlobFsRecoverableDataOutputStream.java:265-276 throws on any length mismatch and :296 delegates to commit(). HadoopRecoverableFsDataOutputStream.HadoopFsCommitter.commitAfterRecovery calls safelyTruncateFile when srcStatus.getLen() > expectedLength. The RecoverableWriter.recoverForCommit Javadoc (lines 146-150) requires publishing exactly the data up to the recoverable, and OutputStreamBasedPartFileWriter.java:162-172 passes ResumeRecoverables to it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "getPos() of a resumed ABFS stream omits the pre-existing file length",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 51,
+            "trigger": "recover() on ABFS for a temp file that already has, say, 100 MB. fs.append returns a stream with getPos()==0, so initialFileSize=100 MB.",
+            "wrong_behavior": "getPos() reports only the bytes written since recovery. Size-based rolling lets part files grow well past the limit, and closeForCommit records a too-small size in the PendingFileRecoverable (used by compaction). Writers that depend on the stream position also see wrong offsets.",
+            "evidence": "Base getPos() returns out.getPos(); initialFileSize is added only in createHadoopFsRecoverable (line 80). The ABFS resume constructor comment at AzureBlobFsRecoverableDataOutputStream.java:130-137 confirms getPos()==0 after append. OutputStreamBasedPartFileWriter.java:73 and :87 use getPos() as the file size.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Refactoring changes HDFS recoverable stream flush() from hflush to hsync",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 66,
+            "trigger": "Any flush() call on an HDFS recoverable stream, for example from a bulk or row encoder flushing per record or batch, or the checkpoint metadata stream's flush().",
+            "wrong_behavior": "Each flush now forces the datanodes to sync to disk, not just push data into the pipeline. This adds large latency and I/O load and is a throughput regression for existing HDFS users who did not opt into any change.",
+            "evidence": "The removed HadoopRecoverableFsDataOutputStream.flush() was `out.hflush();`. The inherited base flush() at line 66-68 is `out.hsync();`, and HadoopRecoverableFsDataOutputStream does not override it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "ABFSCommitter ignores a false return from rename and reports the commit as successful",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 278,
+            "trigger": "ABFS rename returns false instead of throwing, for example because the destination already exists or a recoverable service-side condition makes the rename fail.",
+            "wrong_behavior": "commit() returns normally, so the sink (or checkpoint metadata finalization, which now uses this writer on abfs) treats the file as published. It stays under the hidden .inprogress name, so data or checkpoint metadata is effectively lost.",
+            "evidence": "Line 278-283 calls `fs.rename(src, dest);` and discards the boolean, catching only IOException. The same file's rename() helper (lines ~182-190) treats false as failure. FsCheckpointMetadataOutputStream.java:172-173 now obtains this writer for abfs. The HDFS sibling also ignores the result; the open step is which conditions make the bundled ABFS driver return false rather than throw.",
+            "confidence": 0.65
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "wasb/wasbs behaviour changes now that every Azure factory returns AzureBlobFileSystem",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobRecoverableWriter.java",
+            "line": 40,
+            "reason": "checkSupportedFSSchemes throws UnsupportedOperationException for any scheme other than abfs or abfss, the same type as before. FsCheckpointMetadataOutputStream.java:171-179 still falls back to the ordinary writer."
+          },
+          {
+            "title": "Shaded jar lacks or mislocates the Hadoop recoverable classes used by the new writer",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/pom.xml",
+            "line": 185,
+            "reason": "The diff removes the filter that excluded HadoopUtils and HadoopRecoverable*. The relocations for org.apache.flink.runtime.fs.hdfs and org.apache.flink.runtime.util apply to them consistently."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9961,
+        "cache_read_input_tokens": 236718,
+        "cache_creation_input_tokens": 68625,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 9961,
+            "cacheReadInputTokens": 236718,
+            "cacheCreationInputTokens": 68625,
+            "webSearchRequests": 0,
+            "costUSD": 0.3978018,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4241,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 68625,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3978018,
+        "estimated_cost_usd": null,
+        "duration_s": 65.416
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-azure-fs-hadoop/pom.xml shade filters",
+            "checked": "Removing the excludes lets HadoopRecoverable*, HadoopFsRecoverable and HadoopUtils into the plugin jar, which the new classes need. No runtime-over-time defect found; classloading was not examined further."
+          },
+          {
+            "location": "AbstractAzureFSFactory.create",
+            "checked": "Returns AzureBlobFileSystem for wasb and abfs. wasb still throws UnsupportedOperationException from the writer constructor. abfs now takes the recoverable-writer path in checkpoint metadata, CompactOperator and the sinks."
+          },
+          {
+            "location": "AzureBlobFileSystem constructor and createRecoverableWriter",
+            "checked": "Stateless wrapper with a new writer per call. Traced consumers: FsCheckpointMetadataOutputStream, CompactOperator, FileSink and StreamingFileSink."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream static minBufferLength",
+            "checked": "Mutable static that only tests write."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream(fs, target, temp)",
+            "checked": "Creates the temp file; initialFileSize is 0; nothing is left to release on failure."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream(fs, recoverable)",
+            "checked": "Missing temp, .rename fallback, shorter, longer and equal length, append, and initialFileSize. getPos and fencing problems reported."
+          },
+          {
+            "location": "truncate",
+            "checked": "Each step failing: a crash mid-copy overwrites .rename on retry; a crash between delete and rename is handled by resume. Stream leak reported."
+          },
+          {
+            "location": "rename",
+            "checked": "A false result throws; an IOException is rethrown."
+          },
+          {
+            "location": "sync / closeForCommit",
+            "checked": "hsync is used; the position is read before close and adjusted by initialFileSize."
+          },
+          {
+            "location": "ABFSCommitter constructor, commit, commitAfterRecovery, getRecoverable",
+            "checked": "Already committed, neither file present, longer file and rename result. Problems reported."
+          },
+          {
+            "location": "AzureBlobRecoverableWriter constructor, checkSupportedFSSchemes, getRecoverableFsDataOutputStream, recover, recoverForCommit",
+            "checked": "The override called from the super constructor uses no subclass state. Serializers and supportsResume are inherited. Casts receive HadoopFsRecoverable from the matching serializer."
+          },
+          {
+            "location": "BaseHadoopFsRecoverableFsDataOutputStream getPos, write, flush, sync, persist, createHadoopFsRecoverable, close",
+            "checked": "flush changed from hflush to hsync; getPos omits initialFileSize. Both reported."
+          },
+          {
+            "location": "HadoopFsRecoverable",
+            "checked": "Only visibility changed; serialized fields are unchanged."
+          },
+          {
+            "location": "HadoopRecoverableFsDataOutputStream constructors and closeForCommit",
+            "checked": "Behaviour is the same apart from the inherited flush; initialFileSize stays 0 for HDFS."
+          },
+          {
+            "location": "HadoopRecoverableWriter constructor, checkSupportedFSSchemes, open, getRecoverableFsDataOutputStream",
+            "checked": "The extraction preserves the HDFS behaviour."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "HDFS flush() now does hsync instead of hflush",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 64,
+            "trigger": "Any flush() on an HDFS recoverable stream. For example, CsvBulkWriter.addElement calls Jackson csvWriter.writeValue(stream, r), which by default flushes after each value, or a user Encoder that flushes per record.",
+            "wrong_behavior": "Each flush now forces a disk sync on all datanodes on the task thread, where before it was only hflush. This can sharply reduce sink throughput and add backpressure and checkpoint delay. It is an unintended change to the existing HDFS path.",
+            "evidence": "The removed HadoopRecoverableFsDataOutputStream.flush() called out.hflush(). The base class flush() calls out.hsync() and the HDFS class no longer overrides it. CsvBulkWriter.java:101 calls writeValue per element; the per-value flush relies on Jackson's default FLUSH_AFTER_WRITE_VALUE, which I did not read in the library.",
+            "confidence": 0.9
+          },
+          {
+            "title": "getPos() is wrong after ABFS recovery: it leaves out the pre-existing file length",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 54,
+            "trigger": "A sink resumes an in-progress ABFS part that already holds N bytes. The appended stream reports out.getPos()==0, so initialFileSize=N.",
+            "wrong_behavior": "getPos() returns only the bytes written since recovery. DefaultRollingPolicy sees a too-small getSize(), so parts grow up to N bytes past the limit, and more with repeated recoveries. OutputStreamBasedPartFileWriter.closeForCommit records the wrong size in the pending file, which compaction uses to group files. It also breaks the position contract of the stream.",
+            "evidence": "getPos() returns out.getPos(); initialFileSize is added only in createHadoopFsRecoverable (line 80). AzureBlobFsRecoverableDataOutputStream sets initialFileSize when out.getPos()==0. OutputStreamBasedPartFileWriter.java:73 and :87 use getPos() for size.",
+            "confidence": 0.93
+          },
+          {
+            "title": "ABFS committer ignores a false result from rename",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 277,
+            "trigger": "ABFS rename returns false rather than throwing, for example when the destination is a directory or the store rejects the rename with a condition the driver maps to false.",
+            "wrong_behavior": "commit() returns normally. The sink treats the file as committed while the data stays in the hidden .inprogress file, so it is lost to readers. Checkpoint metadata is now written this way on ABFS (FsCheckpointMetadataOutputStream), so a checkpoint could be reported complete with no _metadata at the target.",
+            "evidence": "Line 277 calls fs.rename(src, dest) and discards the boolean, while the private rename() at lines 201-210 does check it. RecoverableStreamWrapper.java:46 runs closeForCommit().commit(). HadoopFsCommitter has the same weakness, but this code is new for ABFS. The driver's exact false-returning cases were not read.",
+            "confidence": 0.65
+          },
+          {
+            "title": "ABFSCommitter.commitAfterRecovery does not truncate trailing data",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 295,
+            "trigger": "A persist() recoverable (offset P) is passed to recoverForCommit after more data reached the temp file, so its length is greater than P. OutputStreamBasedBucketWriter.recoverPendingFile accepts in-progress recoverables for this.",
+            "wrong_behavior": "commit() throws a length mismatch on every attempt, so recovery fails repeatedly. The HDFS committer instead truncates to P and commits.",
+            "evidence": "commitAfterRecovery() just calls commit(), which throws when srcStatus.getLen() != expectedLength (lines 260-274). HadoopFsCommitter.commitAfterRecovery (HadoopRecoverableFsDataOutputStream.java:239-243) truncates first. The current sinks prefer resume because supportsResume is true, so reaching this path is limited.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Recovery does not fence a still-running previous writer on ABFS",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 123,
+            "trigger": "A TaskManager is partitioned or declared lost but is still alive and uploading to tempFile while the restarted task recovers the same file, truncating or appending.",
+            "wrong_behavior": "The old attempt can still append or flush to the same path, including the file renamed over it after truncation. The new attempt's appends then fail or the committed content has the wrong length.",
+            "evidence": "The recovery constructor calls truncate and fs.append with no lease acquisition or revocation. The HDFS sibling calls revokeLeaseByFileSystem before truncating. The ABFS driver's behaviour for concurrent position-based appends was not verified.",
+            "confidence": 0.35
+          },
+          {
+            "title": "Streams leak when the truncate copy fails",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 134,
+            "trigger": "An IOException from fs.open, read or write while copying during recovery, such as throttling or a network error.",
+            "wrong_behavior": "The output stream to .rename and the input stream on tempFile are never closed. Each restart attempt in the same TaskManager leaks them along with their ABFS buffers.",
+            "evidence": "Lines 134-171 close both streams only on the success path, with no try-with-resources or finally; the catch only logs and rethrows.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Aborted ABFS checkpoint metadata writes now leave temp files behind",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFileSystem.java",
+            "line": 43,
+            "trigger": "The checkpoint metadata write on abfs fails or the stream is closed without finalizing.",
+            "wrong_behavior": "The .<name>.inprogress.<uuid> file stays in the checkpoint directory. Before this commit ABFS used the plain stream wrapper, which cleans up the file.",
+            "evidence": "FsCheckpointMetadataOutputStream.java:171-173 now gets a recoverable writer for abfs. RecoverableStreamWrapper.cleanup() at line 55 is empty. I did not read FSDataOutputStreamWrapper.cleanup to confirm the old deletion.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "A crash between delete(tempFile) and rename during truncation loses the in-progress file",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 83,
+            "reason": "The next resume finds tempFile missing, sees .rename with length equal to the offset, and renames it back (lines 83-90). A crash mid-copy leaves tempFile in place and fs.create overwrites .rename."
+          },
+          {
+            "title": "persist() offsets are wrong after a second recovery because append reports position 0",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 124,
+            "reason": "initialFileSize is set from getFileStatus and added in createHadoopFsRecoverable, which both persist and closeForCommit use."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 13326,
+        "cache_read_input_tokens": 304051,
+        "cache_creation_input_tokens": 57103,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 13326,
+            "cacheReadInputTokens": 304051,
+            "cacheCreationInputTokens": 57103,
+            "webSearchRequests": 0,
+            "costUSD": 0.39210110000000004,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5856,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 57103,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.39210110000000004,
+        "estimated_cost_usd": null,
+        "duration_s": 84.826
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "pom.xml shade filters",
+            "checked": "HadoopUtils and HadoopRecoverable* are now bundled and relocated, which covers the new writer's superclass and serializer."
+          },
+          {
+            "location": "AbstractAzureFSFactory.create",
+            "checked": "All Azure schemes now get AzureBlobFileSystem; wasb(s) still throws UnsupportedOperationException on writer creation, as before."
+          },
+          {
+            "location": "AzureBlobFileSystem constructor and createRecoverableWriter",
+            "checked": "Passes the Hadoop FS through; no problem found."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream(fs,target,temp)",
+            "checked": "Creates the temp file; fields are set; no problem found."
+          },
+          {
+            "location": "AzureBlobFsRecoverableDataOutputStream(fs,recoverable)",
+            "checked": "Traced temp present, longer, shorter and missing, with and without the .rename file, and the initialFileSize logic."
+          },
+          {
+            "location": "truncate",
+            "checked": "Copy loop, short read, stream closing and the crash window between delete and rename."
+          },
+          {
+            "location": "rename",
+            "checked": "The boolean result is checked here and the exception is rethrown."
+          },
+          {
+            "location": "sync / closeForCommit",
+            "checked": "hsync is used for ABFS; the offset includes initialFileSize exactly once."
+          },
+          {
+            "location": "ABFSCommitter constructor, commit, commitAfterRecovery, getRecoverable",
+            "checked": "Traced length equal, longer and shorter, src missing with and without dest, and rename returning false."
+          },
+          {
+            "location": "AzureBlobRecoverableWriter constructor, checkSupportedFSSchemes, getRecoverableFsDataOutputStream, recover, recoverForCommit",
+            "checked": "Scheme check accepts abfs and abfss; overrides avoid the HDFS stream; casts are safe for recoverables from this writer's serializer."
+          },
+          {
+            "location": "BaseHadoopFsRecoverableFsDataOutputStream (getPos, write, flush, sync, persist, createHadoopFsRecoverable, close)",
+            "checked": "Compared each with the removed HDFS methods; flush differs and getPos ignores initialFileSize."
+          },
+          {
+            "location": "HadoopFsRecoverable visibility",
+            "checked": "Only visibility changed; serializer format is unchanged."
+          },
+          {
+            "location": "HadoopRecoverableFsDataOutputStream.closeForCommit",
+            "checked": "initialFileSize is 0 for HDFS, so the recoverable is unchanged."
+          },
+          {
+            "location": "HadoopRecoverableWriter constructor, checkSupportedFSSchemes, open, getRecoverableFsDataOutputStream",
+            "checked": "The overridable call from the constructor uses no subclass state; HDFS behaviour is the same."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "HDFS flush() silently changed from hflush() to hsync()",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 64,
+            "trigger": "Any HDFS or ViewFS recoverable stream where flush() is called, for example by a row or bulk encoder that flushes per record or batch.",
+            "wrong_behavior": "Each flush now forces a disk sync on every datanode in the pipeline instead of only pushing buffers. This is a large latency and throughput regression for existing HDFS users, unrelated to ABFS.",
+            "evidence": "The removed HadoopRecoverableFsDataOutputStream.flush() called out.hflush() (diff); the new base flush() at BaseHadoopFsRecoverableFsDataOutputStream.java:63-65 calls out.hsync(), and the HDFS stream does not override it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "getPos() omits the pre-existing length after ABFS recovery",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 49,
+            "trigger": "Recover an ABFS in-progress file of N>0 bytes, then keep writing. ABFS append() reports position 0, so initialFileSize = N.",
+            "wrong_behavior": "getPos() returns only the bytes written since recovery, not the file position. The part-file size seen by the sink is too small by N, so size-based rolling produces oversized files, and any caller using getPos as a file offset gets wrong values.",
+            "evidence": "getPos() at lines 49-51 returns out.getPos(); only createHadoopFsRecoverable (line 79) adds initialFileSize. AzureBlobFsRecoverableDataOutputStream.java:121-127 sets initialFileSize precisely because out.getPos() is 0 after append. The part writer's getSize() uses the stream's getPos().",
+            "confidence": 0.9
+          },
+          {
+            "title": "ABFSCommitter ignores a false return from rename",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 279,
+            "trigger": "ABFS rename fails in a way the driver reports as false rather than by throwing, for example when the destination already exists or a path condition is not met.",
+            "wrong_behavior": "commit() returns normally, the checkpoint's pending file is considered committed, and the data remains in the hidden .inprogress file. The output is silently missing.",
+            "evidence": "Lines 278-283 discard the result of fs.rename(src, dest), while the same class's rename() helper at lines 189-196 treats false as a failure. The HDFS sibling also ignores it. Which ABFS errors map to false comes from my knowledge of the hadoop-azure driver and was not read here.",
+            "confidence": 0.65
+          },
+          {
+            "title": "commitAfterRecovery does not truncate a longer temp file",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 295,
+            "trigger": "persist() at offset N, more bytes are written and flushed, the job fails, then recoverForCommit(resumeRecoverable).commitAfterRecovery() is called.",
+            "wrong_behavior": "commitAfterRecovery() delegates to commit(), which throws 'does not match the expected length'. The data up to N can never be published, although the RecoverableWriter contract requires exactly that data to be published. Every retry fails the same way.",
+            "evidence": "Lines 296-297 call commit(), and lines 262-276 throw on any length mismatch. The sibling HadoopFsCommitter.commitAfterRecovery (HadoopRecoverableFsDataOutputStream.java:238-243) truncates when longer. ResumeRecoverable extends CommitRecoverable, and this class's Javadoc (lines 232-233) says it truncates. The default sink resume path uses recover(), so this affects the recover-for-commit path only.",
+            "confidence": 0.75
+          },
+          {
+            "title": "commitAfterRecovery throws when neither temp nor target exists",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 284,
+            "trigger": "A file is committed, a downstream consumer moves or deletes the target, then the job restores from the checkpoint that still holds the pending committable and re-commits.",
+            "wrong_behavior": "An IOException is thrown during recovery, which can put the job into a restart loop. commitAfterRecovery is meant to tolerate an already committed file, and the HDFS sibling does nothing in this case.",
+            "evidence": "Lines 284-291 throw, and commitAfterRecovery (lines 296-297) reuses commit(). Compare HadoopRecoverableFsDataOutputStream.java:252-261, which is a no-op.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Truncate-by-copy accepts a short read and leaks streams on failure",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 160,
+            "trigger": "During recovery, read() returns -1 before recoverable.offset() bytes are copied, or a read or write throws.",
+            "wrong_behavior": "On early EOF, remaining is set to 0, the original temp file is deleted and replaced by the shorter copy, and recovery continues with lost bytes. On an exception neither stream is closed, so each restart attempt leaks them.",
+            "evidence": "Lines 147-175: there is no check that dataWritten == offset before the delete at line 185, and no try-with-resources; close() is only reached on the success path. Early EOF needs the file length reported at line 100 to disagree with its readable content, which I did not show can happen.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "A crash between delete and rename in truncate loses the temp file",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 185,
+            "reason": "The recovery constructor (lines 71-81) finds the .rename file, checks that its length equals the offset, and renames it back."
+          },
+          {
+            "title": "The recoverable offset double-counts initialFileSize on closeForCommit",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 219,
+            "reason": "getPos() returns the raw out.getPos(), and createHadoopFsRecoverable adds initialFileSize exactly once."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 7940,
+        "cache_read_input_tokens": 110322,
+        "cache_creation_input_tokens": 42025,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 7940,
+            "cacheReadInputTokens": 110322,
+            "cacheCreationInputTokens": 42025,
+            "webSearchRequests": 0,
+            "costUSD": 0.2585442,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3461,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 42025,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2585442,
+        "estimated_cost_usd": null,
+        "duration_s": 50.811
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "ABFSCommitter.commitAfterRecovery (line 296) delegates to commit(), which throws on any length mismatch (262-276). The RecoverableWriter Javadoc documents recoverForCommit(ResumeRecoverable) as a supported recovery path that publishes exactly the persisted data, and HadoopFsCommitter truncates here. The built-in sinks use recover() because supportsResume is true, so the path is limited to direct API users: MAJOR."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "getPos() returns out.getPos(), and only createHadoopFsRecoverable adds initialFileSize. OutputStreamBasedPartFileWriter lines 73 and 87 use getPos() as the part size for rolling and for the pending-file size."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "The removed HDFS flush() called hflush. The inherited base flush() calls hsync and HadoopRecoverableFsDataOutputStream does not override it. Encoders and bulk writers that flush reach it, for example NoCompressionBulkWriter, CsvBulkWriter and PhysicalWriterImpl."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Line 278 discards the boolean from fs.rename, while the rename() helper in the same new class treats false as failure. Hadoop's rename contract allows false. From knowledge of the hadoop-azure driver (the jar could not be inspected here), it returns false for cases such as an existing destination file. The result is a silently uncommitted file."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "drop",
+            "reason": "No proof found. The report itself did not verify how the ABFS driver handles concurrent position-based appends, and the checkout has nothing that shows corruption rather than a failed append."
+          },
+          {
+            "ids": [
+              "runtime-C6"
+            ],
+            "decision": "report",
+            "reason": "Lines 138-170 close both streams only on the success path. The catch at 171 logs and rethrows, so every failed recovery attempt abandons an open output and input stream. Limited effect, so MINOR."
+          },
+          {
+            "ids": [
+              "runtime-C7"
+            ],
+            "decision": "drop",
+            "reason": "The leftover temp file comes from the shared RecoverableStreamWrapper, whose cleanup does nothing for any recoverable-writer file system. ABFS gets the same existing limitation as HDFS, and the leftover is only a stray file."
+          },
+          {
+            "ids": [
+              "statements-C5"
+            ],
+            "decision": "drop",
+            "reason": "Deliberate and documented in the comment at lines 284-287. Throwing when both the staging and target files are missing surfaces possible data loss, and the HDFS sibling only has an open TODO about what to do there. An already committed file is tolerated by the fs.exists(dest) check at line 283."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "The short-read part is not reachable as described: truncate() is only called when the file length is greater than the offset (line 104), so EOF before the offset would need the store to misreport the length. The stream-leak part is reported under runtime-C6."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal confirmed. checkSupportedFSSchemes throws UnsupportedOperationException for wasb as before, and FsCheckpointMetadataOutputStream lines 171-179 fall back to the ordinary writer."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal stands. The commit removes the shade filter that excluded HadoopUtils and HadoopRecoverable*, so the classes are now bundled."
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal confirmed. Lines 71-80 find the .rename file, check that its length equals the offset, and rename it back."
+          },
+          {
+            "ids": [
+              "runtime-D2",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal confirmed. initialFileSize is added exactly once, in createHadoopFsRecoverable, for both persist() and closeForCommit()."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "MAJOR",
+            "title": "ABFSCommitter ignores a false result from rename and reports the commit as successful",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 278,
+            "failure": "Hadoop's FileSystem.rename can signal failure by returning false instead of throwing, for example when the target part file already exists after a job is rerun into the same directory. commit() discards the boolean and only handles IOException, so it returns normally. The sink then treats the file as committed while the data stays in the hidden in-progress temp file, which is silent data loss for readers. Checkpoint metadata on ABFS now goes through the same committer, so a checkpoint could also complete without its _metadata file.",
+            "fix": "Check the return value of fs.rename(src, dest) and throw an IOException when it is false, as the private rename() helper in this class already does. If overwriting an existing target is intended, delete it explicitly first."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "HDFS recoverable stream flush() changed from hflush() to hsync()",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 63,
+            "failure": "HadoopRecoverableFsDataOutputStream.flush() used to call out.hflush(). The method moved to the base class now calls out.hsync(), and the HDFS stream does not override it. Every flush() from an encoder or bulk writer on an HDFS or ViewFS sink therefore forces a disk sync on the datanodes instead of only pushing data through the pipeline. For writers that flush per record or batch this is a severe throughput regression for existing HDFS users, unrelated to ABFS.",
+            "fix": "Call out.hflush() in the base flush(). If ABFS really needs hsync() on flush, override flush() only in AzureBlobFsRecoverableDataOutputStream."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "getPos() omits the existing file length after ABFS recovery",
+            "file": "flink-filesystems/flink-hadoop-fs/src/main/java/org/apache/flink/runtime/fs/hdfs/BaseHadoopFsRecoverableFsDataOutputStream.java",
+            "line": 48,
+            "failure": "When an ABFS in-progress file of N bytes is resumed, the appended stream starts at position 0 and N is stored in initialFileSize. getPos() still returns only out.getPos(), because the offset is added only in createHadoopFsRecoverable(). OutputStreamBasedPartFileWriter uses getPos() for getSize() and for the size stored in the pending file. Size-based rolling therefore lets part files grow up to N bytes past the limit after each recovery, and compaction receives a file size that is too small.",
+            "fix": "Return out.getPos() + initialFileSize from getPos(), and stop adding initialFileSize in createHadoopFsRecoverable() so it is not counted twice in persist() and closeForCommit()."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ABFS commitAfterRecovery() fails instead of truncating data written after persist()",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 296,
+            "failure": "A caller persists at offset N, more bytes reach the temp file, the job fails, and the ResumeRecoverable is passed to recoverForCommit(...).commitAfterRecovery(). The method only calls commit(), which throws because the file length differs from N, and every retry fails the same way. RecoverableWriter documents this flow and requires publishing exactly the data up to the recoverable, which the HDFS committer does by truncating first. The built-in sinks normally resume through recover(), so this affects users who call the RecoverableWriter API directly.",
+            "fix": "In commitAfterRecovery(), when the temp file is longer than recoverable.offset(), truncate it with the existing copy-and-rename logic (made static or shared) before renaming to the target. Also handle a leftover .rename file from an interrupted truncation, as the recovery constructor does."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Streams are not closed when the truncate copy fails during recovery",
+            "file": "flink-filesystems/flink-azure-fs-hadoop/src/main/java/org/apache/flink/fs/azurefs/AzureBlobFsRecoverableDataOutputStream.java",
+            "line": 138,
+            "failure": "If fs.open, read, write or close throws while truncate() copies the temp file, for example on throttling or a network error, the catch block only logs and rethrows. The output stream to the .rename file and the input stream on the temp file are closed only on the success path. Each failed recovery attempt therefore leaks both streams and their upload buffers in a TaskManager that keeps running across restarts.",
+            "fix": "Open both streams in a try-with-resources block around the copy loop."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 8907,
+        "cache_read_input_tokens": 192368,
+        "cache_creation_input_tokens": 67787,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 8907,
+            "cacheReadInputTokens": 192368,
+            "cacheCreationInputTokens": 67787,
+            "webSearchRequests": 0,
+            "costUSD": 0.7589416,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2716,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 67787,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7589416,
+        "estimated_cost_usd": null,
+        "duration_s": 68.588
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:15:34.745471+00:00"
+}

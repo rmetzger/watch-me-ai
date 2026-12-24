@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-17315",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "5cebfb76c717568ede8f7e8a82e9bbdf774c19ed",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found eight issues, four of them blocking. Some root causes are in code that predates this commit, but this commit is what makes them reachable. I traced these by reading the source; I didn't compile or run anything.\n\n## BLOCKING\n\n**1. Barriers to local channels overtake data that is never saved**\n`SubtaskCheckpointCoordinatorImpl.checkpointState` (line 150) with `PipelinedSubpartition.add` (lines 119-124)\n- **Failure:** The barrier is now sent as a priority event. With a co-located consumer, `LocalInputChannel.notifyPriorityEvent` accepts it and `add` returns early. `handleAddingBarrier` never runs, so `inflightBufferSnapshot` stays empty.\n- **Effect:** The barrier overtakes the queued buffers. `LocalInputChannel.requestInflightBuffers` returns nothing, so neither side persists them. Those records are lost on restore.\n- **Fix:** Capture the queued buffers into the output snapshot before offering the priority event to the read view.\n\n**2. Savepoints lose in-flight data**\n`SubtaskCheckpointCoordinatorImpl`, lines 150-157 and 258-260\n- **Failure:** Priority broadcast and spilling depend only on `unalignedCheckpointEnabled`, so they also apply to savepoints. `takeSnapshotSync` attaches channel state only when the type is `CHECKPOINT`, and uses `EMPTY` otherwise.\n- **Effect:** A savepoint barrier overtakes buffered records, the spilled data is left out of the savepoint metadata, and restoring from it loses those records.\n- **Fix:** Either keep savepoint barriers aligned (no priority, and the barrier handler must align them too) or include channel state in savepoints.\n\n**3. The second input uses the first input's barrier flags**\n`CheckpointedInputGate.requestInflightBuffers` (line 180), now called from `StreamTaskNetworkInput.prepareSnapshot`\n- **Failure:** `hasInflightData(checkpointId, channelIndex)` gets the gate-local index without `offsetChannelIndex`. For input 2 of a two-input or multiple-input task, it reads input 1's `hasInflightBuffers` entry.\n- **Effect:** If that input 1 channel has already consumed its barrier, input 2's buffers are skipped and lost from the checkpoint.\n- **Fix:** Pass `offsetChannelIndex(channelIndex)` to `hasInflightData`, and keep the local index for `getChannel`.\n\n**4. Snapshotting fails after any input channel has finished**\n`StreamTaskNetworkInput.prepareSnapshot`, line 210\n- **Failure:** `releaseDeserializer` sets `recordDeserializers[i] = null` on end of partition. The new loop dereferences every entry.\n- **Effect:** The next checkpoint throws a `NullPointerException` outside the `try` in `checkpointState`, which fails the task.\n- **Fix:** Skip the deserializer step when the entry is null.\n\n## MAJOR\n\n**5. Queued events are passed to the writer as data buffers**\n`SubtaskCheckpointCoordinatorImpl.prepareInflightDataSnapshot`, lines 214-218\n- **Failure:** `PipelinedSubpartition.handleAddingBarrier` copies every queued `BufferConsumer`, including events such as an earlier `CancelCheckpointMarker`.\n- **Effect:** Under backpressure, `addOutputData` reaches `checkBufferType`, which throws `IllegalArgumentException` and fails the task.\n- **Fix:** Include only `isBuffer()` entries in the subpartition snapshot, and recycle the rest.\n\n**6. Input buffers can be written out of order**\n`StreamTaskNetworkInput.prepareSnapshot`, lines 217-221\n- **Failure:** `RemoteInputChannel.requestInflightBuffers` releases the `receivedBuffers` lock before the task thread calls `addInputData`. In that gap, the Netty thread can receive a newer buffer and enqueue it first through `notifyBufferReceived`.\n- **Effect:** The persisted order for that channel is wrong, which can corrupt records that span buffers on restore.\n- **Fix:** Make collecting and enqueuing the older buffers atomic with respect to the listener, or have the listener hold new buffers until the older ones are enqueued.\n\n**7. Write results accumulate until the task fails**\n`ChannelStateWriterImpl.start`, lines 94-97, now active through this commit\n- **Failure:** Entries leave `results` only through `abort` or `notifyCheckpointComplete`, and the limit is 5. A checkpoint that expires at the JobManager, or is declined by a sync or async snapshot failure, triggers neither.\n- **Effect:** After five such entries, the next `start` throws `IllegalStateException`.\n- **Fix:** Abort the writer on every decline path, and drop older entries when a newer checkpoint starts or completes.\n\n**8. Unaligned plus `AT_LEAST_ONCE` throws `ClassCastException`**\n`CheckpointedInputGate`, lines 180 and 188\n- **Failure:** `InputProcessorUtil` creates a `CheckpointBarrierTracker` for at-least-once, while the coordinator still enables spilling from the flag alone. I found no check that rejects this combination, although the `CheckpointConfig` Javadoc says it isn't allowed.\n- **Effect:** The first checkpoint on a task with network inputs casts the tracker to `CheckpointBarrierUnaligner` and fails.\n- **Fix:** Enable unaligned behavior only when the mode is also exactly-once, or reject the combination when the job graph is built.\n\nThe commit adds no tests for the new spilling path; the test changes only adapt to the new signatures. Tests with local channels, a two-input task, a finished channel and a savepoint would cover issues 1-4.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 14870,
+    "cache_read_input_tokens": 411735,
+    "cache_creation_input_tokens": 89579,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 14870,
+        "cacheReadInputTokens": 411735,
+        "cacheCreationInputTokens": 89579,
+        "webSearchRequests": 0,
+        "costUSD": 0.5482175,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 7849,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 89579,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5482175,
+    "estimated_cost_usd": null,
+    "duration_s": 93.164
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`releaseDeserializer` sets `recordDeserializers[i] = null` on end of partition. The new loop dereferences every entry.",
+    "reasoning": "Finding 4 matches the ground-truth bug exactly. It names StreamTaskNetworkInput.prepareSnapshot, explains that the deserializer is set to null on end of partition, says the loop dereferences every entry and throws a NullPointerException on the next checkpoint, and proposes a null check.\n\nThe review raises eight findings. The others describe concrete failure mechanisms about data loss, channel indexing, event buffers, ordering, result accumulation and the at-least-once cast. None is stylistic or pedantic. I did not verify them against the source, so the noise count is a judgment from the text alone. Finding 6, a narrow race, and finding 7, partly rooted in older code, are the most debatable, but both give specific mechanisms, so I count no findings as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 476,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3167,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 476,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3167,
+          "webSearchRequests": 0,
+          "costUSD": 0.0177101,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3167,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0177101,
+      "estimated_cost_usd": null,
+      "duration_s": 3.462
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "a95d125a3e99",
+  "scoring_hash": "81e6dea89f38",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T13:46:18.250391+00:00"
+}
