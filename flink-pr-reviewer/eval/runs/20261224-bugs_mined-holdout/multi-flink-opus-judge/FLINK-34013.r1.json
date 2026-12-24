@@ -1,0 +1,936 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-34013",
+  "subsystem": "runtime",
+  "split": "holdout",
+  "introducing_sha": "240494fd6169cb98b47808a003ee00804a780360",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [MAJOR] stopProfiling is scheduled twice for every profiling request\n`flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java:117`\n\n- **Failure:** Every successful start schedules stopProfiling here, and the ProfilingFuture created two lines below schedules the same handler again with the same delay. Both runs execute `stop,file=...` and update the same ProfilingInfo, with no check that it is already finished. If async-profiler rejects the second stop, the successful result is overwritten with FAILED. If it dumps again, finishedTime and outputFile are replaced, and when the timestamp in the file name has moved to the next second, the first HTML file is orphaned and never removed by rollingClearing.\n- **Fix:** Remove the direct `scheduledExecutor.schedule(...)` call and let ProfilingFuture do the only scheduling.\n\n## 2. [MAJOR] Concurrent profiling requests can attach the result to the wrong entry\n`flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java:94`\n\n- **Failure:** Two POSTs handled on different REST threads can both pass the `profilingFuture` check, because the field is assigned only after the native start and nothing is synchronized. The second start fails, but its entry can be at the head of the deque. stopProfiling then uses `getFirst()` and marks that failed entry FINISHED with the other run's output, while the real entry stays RUNNING forever. The plain HashMap and ArrayDeque are also modified concurrently.\n- **Fix:** Make the check, start and assignment in requestProfiling atomic with a lock, and pass the started ProfilingInfo to stopProfiling instead of using getFirst().\n\n## 3. [MAJOR] Failure to load async-profiler leaves a permanent RUNNING entry\n`flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java:101`\n\n- **Failure:** The RUNNING entry is added to the history before `AsyncProfiler.getInstance()`, which is outside the try block. On a platform where the native library cannot be loaded (for example Windows, an unsupported architecture or a noexec tmp directory), the call throws, and an UnsatisfiedLinkError would not be caught by `catch (Exception)` anyway. The request returns 500 and the entry stays RUNNING forever. The UI then rejects every new attempt with 'Please wait for last profiling finished.' instead of showing the cause.\n- **Fix:** Move `AsyncProfiler.getInstance()` into the try block and catch Throwable, so that the entry is marked failed with the load error.\n\n## 4. [MAJOR] Profiler file endpoint serves any file in the system temp directory\n`flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingFileHandler.java:61`\n\n- **Failure:** With profiling enabled and the default `rest.profiling.dir` (java.io.tmpdir), GET /jobmanager/profiler/<name> returns any file directly in that directory that the JobManager user can read. getFile strips directory components but never checks that the name is a profiling result. Any REST client that knows or guesses a name can download unrelated temp files, such as a Kerberos credential cache `krb5cc_<uid>`.\n- **Fix:** Serve only names that match an outputFile in the ProfilingService history, or store results in a dedicated subdirectory and serve only from there.\n\n## 5. [MAJOR] ProfilingInfo serializes an extra 'profilingMode' property that breaks deserialization\n`flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java:96`\n\n- **Failure:** The field is exposed as `mode`, but Jackson auto-detects the public getter getProfilingMode() as a second property, so responses contain both `mode` and `profilingMode`. The @JsonCreator has no such property, and the strict mapper used by RestClient does not tolerate unknown or ignored properties. Reading any ProfilingInfo or non-empty ProfilingInfoList response with Flink's own REST client therefore fails.\n- **Fix:** Annotate getProfilingMode() with @JsonIgnore, or rename it to getMode().\n\n## 6. [MAJOR] RUNNING ProfilingInfo cannot be deserialized because finishedTime is null\n`flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java:134`\n\n- **Failure:** `create(duration, mode)` never sets finishedTime, so a running instance is serialized with `\"finishedTime\": null`. The @JsonCreator binds it to a primitive `long`, and RestMapperUtils enables FAIL_ON_NULL_FOR_PRIMITIVES. Flink's RestClient therefore fails on the response of every successful POST and on any list with a running entry.\n- **Fix:** Use `Long finishedTime` in the @JsonCreator method and in the private constructor.\n\n## 7. [MINOR] Profiling list endpoint serializes the live ArrayDeque while other threads modify it\n`flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java:181`\n\n- **Failure:** getProfilingList returns the internal ArrayDeque, and ProfilingInfoList keeps that reference until the REST thread serializes it. A concurrent POST (addFirst) or the profiling thread (pollLast in rollingClearing) can change it during iteration. The GET then fails with a ConcurrentModificationException and a 500, or returns an inconsistent list. ProfilingInfo entries are also updated in place without synchronization, so a response can show FINISHED without an output file.\n- **Fix:** Guard the deque and entry updates with a common lock, and return a copy of the list with copied entries taken under that lock.\n\n## 8. [MINOR] Invalid duration and 'already profiling' are returned as 500 Internal Server Error\n`flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingHandler.java:69`\n\n- **Failure:** A POST with a duration outside (0, rest.profiling.duration-max] completes with a plain IllegalArgumentException, and a POST during a running profile completes with an IllegalStateException from ProfilingService. AbstractHandler.handleException maps only RestHandlerException to its own status. These expected client errors are therefore logged as 'Unhandled exception' and answered with 500 and a server stack trace. The UI input has no maximum, so users can trigger this directly.\n- **Fix:** Complete with a RestHandlerException, using BAD_REQUEST for the duration check and CONFLICT for a profile that is already running.\n\n## 9. [MINOR] ProfilingService singleton is never closed, so a later endpoint uses stale configuration\n`flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java:165`\n\n- **Failure:** No code calls close(), and neither profiling handler overrides closeHandlerAsync(). When a WebMonitorEndpoint shuts down in a JVM that keeps running, such as consecutive MiniClusters, the static instance, its thread, its history and any active profile survive. The next endpoint gets the old instance with the old result directory and history size, while its JobManagerProfilingFileHandler reads the new directory. Downloads then fail if `rest.profiling.dir` has changed.\n- **Fix:** Close the ProfilingService when the endpoint shuts down, for example by overriding closeHandlerAsync() in JobManagerProfilingHandler.\n\n## 10. [MINOR] Failed starts are never trimmed to rest.profiling.history-size\n`flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java:109`\n\n- **Failure:** Each request adds an entry to the deque, but both start-failure branches return without calling rollingClearing, which is called only from stopProfiling. If starting always fails, for example because perf events are not permitted in a container, every retry adds an entry. The history and the list response then grow past the configured `rest.profiling.history-size` without limit.\n- **Fix:** Call rollingClearing for the resource's deque right after addFirst, or in both failure branches.\n\n## 11. [MINOR] One failed list request permanently stops refreshing the profiler page\n`flink-runtime-web/web-dashboard/src/app/pages/job-manager/profiler/job-manager-profiler.component.ts:109`\n\n- **Failure:** loadProfilingList() has no catchError inside the mergeMap, so a single transient HTTP error terminates the whole refresh$ subscription, and the error callback also completes destroy$. The list is then never reloaded while the page stays open. If the newest entry was RUNNING, it stays RUNNING in the UI and createProfilingInstance() refuses new requests until the user leaves the page and returns.\n- **Fix:** Handle the error on the inner observable, for example `loadProfilingList().pipe(catchError(() => EMPTY))` with isLoading reset, and stop polling only when the response shows that the profiler endpoint is not available.",
+  "review_usage": {
+    "input_tokens": 32,
+    "output_tokens": 41728,
+    "cache_read_input_tokens": 857208,
+    "cache_creation_input_tokens": 233596,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 26,
+        "outputTokens": 31454,
+        "cacheReadInputTokens": 699731,
+        "cacheCreationInputTokens": 158825,
+        "webSearchRequests": 0,
+        "costUSD": 1.0198651,
+        "thinkingTokens": 13476,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 158825
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 10274,
+        "cacheReadInputTokens": 157477,
+        "cacheCreationInputTokens": 74771,
+        "webSearchRequests": 0,
+        "costUSD": 0.8351674,
+        "thinkingTokens": 3287,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 74771
+      }
+    },
+    "reported_cost_usd": 1.8550325,
+    "estimated_cost_usd": null,
+    "duration_s": 159.994
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Every successful start schedules stopProfiling here, and the ProfilingFuture created two lines below schedules the same handler again with the same delay. ... If async-profiler rejects the second stop, the successful result is overwritten with FAILED.",
+    "reasoning": "Finding #1 names the exact root cause: stopProfiling is scheduled both directly and by the ProfilingFuture constructor with the same delay. It also describes the consequence, a successful result being overwritten with FAILED, and proposes the correct fix of removing the direct schedule call.\n\nThe other ten findings were judged from the text alone, without checking the code. They mostly describe concrete, plausible defects: concurrency, native library load failure, file exposure, serialization, status codes, lifecycle, history trimming and UI error handling. Finding #9, on the singleton never being closed, mainly affects MiniCluster or reused-JVM scenarios and is marginal, so it is counted as likely noise.",
+    "total_findings": 11,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 482,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4318,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 482,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4318,
+          "webSearchRequests": 0,
+          "costUSD": 0.022374099999999997,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4318,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.022374099999999997,
+      "estimated_cost_usd": null,
+      "duration_s": 3.584
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "67016ab87423",
+  "scoring_hash": "c8e027eb3afd",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs generated html (expert_rest_section, rest_configuration)",
+            "checked": "Option keys and defaults match RestOptions."
+          },
+          {
+            "location": "RestOptions: 4 new options",
+            "checked": "Read by WebMonitorEndpoint, handlers and ProfilingService from the cluster Configuration. Units (seconds) match. The default result dir is java.io.tmpdir, which matters for the file handler."
+          },
+          {
+            "location": "flink-dist NOTICE; flink-runtime/pom.xml dependency",
+            "checked": "flink-runtime's shade includes only aircompressor, so async-profiler flows to flink-dist unrelocated (required for JNI). The NOTICE entry is present."
+          },
+          {
+            "location": "HumanizeWatermarkToDatetimePipe.transform",
+            "checked": "Other user is the watermark drawer; its only change is '-' to 'N/A'."
+          },
+          {
+            "location": "job-profiler.ts interfaces",
+            "checked": "Field names match ProfilingInfo JSON and the profilingList wrapper."
+          },
+          {
+            "location": "job-manager.component.ts tabs; routes.ts",
+            "checked": "Tab path and lazy route match."
+          },
+          {
+            "location": "profiler component html/less/ts",
+            "checked": "Mode 'CPU' matches the enum, request body shape matches, the 404-when-disabled path shows the warning."
+          },
+          {
+            "location": "JobManagerService load/create/result",
+            "checked": "URLs match the headers' paths."
+          },
+          {
+            "location": "JobManagerProfilingFileHandler",
+            "checked": "Compared with JobManagerCustomLogHandler: same basename stripping, but the base directory defaults to the shared tmp dir."
+          },
+          {
+            "location": "JobManagerProfilingHandler",
+            "checked": "Error types compared with REST conventions; no closeHandlerAsync override; mode is not validated."
+          },
+          {
+            "location": "JobManagerProfilingListHandler",
+            "checked": "Returns the service's live deque to the serializer."
+          },
+          {
+            "location": "ProfilingFileNamePathParameter",
+            "checked": "Key matches the URL placeholder; identity conversion."
+          },
+          {
+            "location": "ProfilingInfo",
+            "checked": "Jackson round trip against RestMapperUtils' strict mapper."
+          },
+          {
+            "location": "ProfilingInfoList",
+            "checked": "The getter merges with the annotated field by implicit name. The lack of equals on elements only affects comparisons."
+          },
+          {
+            "location": "JobManagerProfilingFileHeaders / Headers / ListHeaders",
+            "checked": "URL, method, classes and API version are consistent; same path with different methods is fine."
+          },
+          {
+            "location": "ProfilingFileMessageParameters",
+            "checked": "Path parameter is listed."
+          },
+          {
+            "location": "ProfilingRequestBody",
+            "checked": "@JsonIgnore on getters with @JsonProperty on fields and creator keeps the properties; a missing mode becomes null."
+          },
+          {
+            "location": "ProfilingService (ctor, getInstance, request, stop, clearing, close, list, ProfilingFuture)",
+            "checked": "Lifecycle, thread access, scheduling and history trimming."
+          },
+          {
+            "location": "WebMonitorEndpoint handler registration",
+            "checked": "Gated on ENABLE_PROFILER; all three handlers registered; shutDownInternal does not close the service."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Stop is scheduled twice, so a successful profile is overwritten as FAILED",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 123,
+            "trigger": "Any profiling request whose profiler start succeeds.",
+            "wrong_behavior": "stopProfiling runs twice after `duration`. The first call marks FINISHED; the second executes stop on an inactive profiler, which fails, and info.fail() overwrites the status and message.",
+            "evidence": "ProfilingService: scheduledExecutor.schedule(() -> stopProfiling(resourceID), ...) is followed by new ProfilingFuture(duration, () -> stopProfiling(resourceID)), whose constructor schedules the handler again. ProfilingInfo.fail sets status=FAILED unconditionally. That a second stop errors is async-profiler behavior, not read in source.",
+            "confidence": 0.9
+          },
+          {
+            "title": "ProfilingInfo serializes an extra 'profilingMode' property that its own creator rejects",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java",
+            "line": 100,
+            "trigger": "A Java RestClient (or any user of RestMapperUtils' strict mapper) reads a POST or GET /jobmanager/profiler response.",
+            "wrong_behavior": "The JSON contains both \"mode\" and \"profilingMode\". Deserialization fails with an unrecognized property, and the REST schema carries a duplicate field.",
+            "evidence": "Field `mode` is annotated @JsonProperty(\"mode\") but the public getter is getProfilingMode(), which Jackson auto-detects as a separate property. JacksonMapperFactory sets no visibility override; RestClient.java:123/635 uses the strict mapper with FAIL_ON_UNKNOWN_PROPERTIES left at its default (on).",
+            "confidence": 0.93
+          },
+          {
+            "title": "A RUNNING entry cannot be deserialized: null finishedTime bound to a primitive long",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java",
+            "line": 130,
+            "trigger": "Deserializing the POST response (always RUNNING on success) or a list with a running entry.",
+            "wrong_behavior": "\"finishedTime\": null hits the @JsonCreator `long finishedTime` parameter and throws MismatchedInputException.",
+            "evidence": "create(long duration, mode) leaves the Long finishedTime null; the creator takes `long finishedTime`; RestMapperUtils enables FAIL_ON_NULL_FOR_PRIMITIVES.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Client errors are returned as 500 Internal Server Error instead of a RestHandlerException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingHandler.java",
+            "line": 69,
+            "trigger": "POST with duration <= 0 or above rest.profiling.duration-max, or a second POST while profiling is running.",
+            "wrong_behavior": "The plain IllegalArgumentException or IllegalStateException is treated as an unexpected server failure: logged as unhandled and answered with 500 and a stack trace, not 400/409 with the message. handleRequest declares RestHandlerException for this.",
+            "evidence": "JobManagerProfilingHandler returns FutureUtils.completedExceptionally(new IllegalArgumentException(...)); ProfilingService.requestProfiling does the same with IllegalStateException. AbstractHandler maps only RestHandlerException to its status code.",
+            "confidence": 0.85
+          },
+          {
+            "title": "The profiler file endpoint serves any file in java.io.tmpdir",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingFileHandler.java",
+            "line": 61,
+            "trigger": "Profiler enabled with the default rest.profiling.dir (/tmp), then GET /jobmanager/profiler/<any basename>, e.g. krb5cc_<uid> or another process's temp file.",
+            "wrong_behavior": "Any REST client can download unrelated files in the shared temp directory that the JM user can read, including credential caches. The sibling log handler is confined to Flink's log dir.",
+            "evidence": "getFile returns new File(profilingResultDir, basename) with no check that the name is a profiling output; RestOptions.PROFILING_RESULT_DIR defaults to System.getProperty(\"java.io.tmpdir\").",
+            "confidence": 0.75
+          },
+          {
+            "title": "ProfilingService is never closed on REST endpoint shutdown",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingHandler.java",
+            "line": 58,
+            "trigger": "A cluster or WebMonitorEndpoint shuts down in a JVM that lives on (MiniCluster, leader/component restart), possibly during an active profile.",
+            "wrong_behavior": "The static singleton, its executor thread and the native profiler session stay alive. A later endpoint reuses the old instance with the old configuration (dir, history size) and old history.",
+            "evidence": "ProfilingService implements Closeable, but a grep finds no caller of close(). Neither handler overrides AbstractHandler.closeHandlerAsync (AbstractHandler.java:301), and WebMonitorEndpoint.shutDownInternal does not touch it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "The list endpoint hands out the live, unsynchronized ArrayDeque",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 184,
+            "trigger": "GET /jobmanager/profiler serializes while a POST does addFirst or the scheduler thread does pollLast. Two concurrent POSTs also race the unsynchronized check-then-start.",
+            "wrong_behavior": "ConcurrentModificationException or inconsistent history; two requests can both pass the 'still under profiling' check.",
+            "evidence": "getProfilingList returns profilingMap.getOrDefault(...) without copying; profilingMap is a HashMap of ArrayDeques and requestProfiling is not synchronized; stopProfiling runs on a different thread.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Profiler load failure leaves a RUNNING entry forever",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 105,
+            "trigger": "Unsupported platform or native library load failure in AsyncProfiler.getInstance().",
+            "wrong_behavior": "The exception escapes after the RUNNING entry was added. The entry never changes state, and the UI refuses new requests with 'Please wait for last profiling finished'.",
+            "evidence": "addFirst(profilingInfo) precedes AsyncProfiler.getInstance(), which is outside the try block; the component checks profilingList[0].status === 'RUNNING'.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Failed starts are never trimmed to rest.profiling.history-size",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 116,
+            "trigger": "Repeated POSTs where the start fails (e.g. perf_events not permitted for CPU mode).",
+            "wrong_behavior": "The history grows past the configured limit without bound until some later stop runs.",
+            "evidence": "The failed-start branches return early; rollingClearing is called only from stopProfiling.",
+            "confidence": 0.9
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "@JsonIgnore on ProfilingRequestBody getters might drop mode and duration from JSON",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/cluster/ProfilingRequestBody.java",
+            "line": 48,
+            "reason": "Both properties have explicit @JsonProperty on the field and creator parameter, so Jackson removes only the ignored getter accessor, not the property."
+          },
+          {
+            "title": "ProfilingInfoList getter could serialize a duplicate 'profilingInfos' property",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfoList.java",
+            "line": 49,
+            "reason": "getProfilingInfos has the same implicit name as the field profilingInfos, so it merges and takes the explicit name 'profilingList'."
+          },
+          {
+            "title": "flink-runtime shading could relocate or drop async-profiler",
+            "file": "flink-runtime/pom.xml",
+            "line": 220,
+            "reason": "The shade artifactSet at pom.xml:427-431 includes only aircompressor, so async-profiler remains an ordinary compile dependency."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 12160,
+        "cache_read_input_tokens": 283211,
+        "cache_creation_input_tokens": 58450,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 12160,
+            "cacheReadInputTokens": 283211,
+            "cacheCreationInputTokens": 58450,
+            "webSearchRequests": 0,
+            "costUSD": 0.3837411,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4944,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 58450,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3837411,
+        "estimated_cost_usd": null,
+        "duration_s": 77.2
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs/*.html",
+            "checked": "Generated docs, no runtime behavior over time."
+          },
+          {
+            "location": "RestOptions.java: four profiling options",
+            "checked": "Read where consumed: history size checked >0 in the ProfilingService constructor, duration max in the POST handler, dir in both the service and the file handler."
+          },
+          {
+            "location": "NOTICE / pom.xml",
+            "checked": "Adds a native-library dependency. Load failure is handled, or not, in requestProfiling."
+          },
+          {
+            "location": "humanize-watermark.pipe.ts",
+            "checked": "Pure pipe with no state; a null finishedTime for a running entry is handled."
+          },
+          {
+            "location": "job-profiler.ts, job-manager.component.ts, routes.ts, html, less",
+            "checked": "Declarations and wiring only. The template relies on profilingList[0] being the newest entry."
+          },
+          {
+            "location": "JobManagerProfilerComponent.createProfilingInstance",
+            "checked": "isCreating is reset on success and error; it blocks on a RUNNING head entry."
+          },
+          {
+            "location": "JobManagerProfilerComponent.ngOnInit",
+            "checked": "Refresh stream behavior on error."
+          },
+          {
+            "location": "JobManagerProfilerComponent.downloadProfilingResult / ngOnDestroy",
+            "checked": "On error isLoading is only reset by the next refresh; destroy$ is completed correctly."
+          },
+          {
+            "location": "job-manager.service.ts",
+            "checked": "Stateless HTTP calls."
+          },
+          {
+            "location": "JobManagerProfilingFileHandler",
+            "checked": "Immutable field; resolves the file per request. It can serve a file that rolling deletion has removed, which is handled as a missing file."
+          },
+          {
+            "location": "JobManagerProfilingHandler constructor and handleRequest",
+            "checked": "Obtains the singleton and never closes it; duration bounds are checked before the call."
+          },
+          {
+            "location": "JobManagerProfilingListHandler",
+            "checked": "Returns the service's live deque to be serialized."
+          },
+          {
+            "location": "ProfilingFileNamePathParameter, headers classes, ProfilingFileMessageParameters, ProfilingRequestBody",
+            "checked": "Immutable or per-request objects with no temporal state."
+          },
+          {
+            "location": "ProfilingInfo",
+            "checked": "Mutable non-volatile fields written by the scheduler thread through success/fail and read by serialization threads."
+          },
+          {
+            "location": "ProfilingInfoList",
+            "checked": "Holds the collection by reference, without a copy."
+          },
+          {
+            "location": "ProfilingService constructor and getInstance",
+            "checked": "Double-checked locking on a volatile is correct; executor lifecycle has no owner."
+          },
+          {
+            "location": "ProfilingService.requestProfiling",
+            "checked": "Check-then-act, failure paths and scheduling."
+          },
+          {
+            "location": "ProfilingService.stopProfiling / rollingClearing / formatOutputFileName",
+            "checked": "Double execution, head-entry selection, trimming paths; SimpleDateFormat is normally used only on the scheduler thread."
+          },
+          {
+            "location": "ProfilingService.close / ProfilingFuture",
+            "checked": "Searched for callers of close: none."
+          },
+          {
+            "location": "ProfilingService.getProfilingList",
+            "checked": "Unsynchronized HashMap read that exposes the live deque."
+          },
+          {
+            "location": "WebMonitorEndpoint registration",
+            "checked": "Handlers are not AutoCloseableAsync, so RestServerEndpoint.closeHandlersAsync (lines 398-403) never touches the service."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Stop task is scheduled twice, so every successful profiling ends up FAILED",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 117,
+            "trigger": "Any successful POST /jobmanager/profiler, once the duration elapses.",
+            "wrong_behavior": "The first stopProfiling writes the file and marks the entry FINISHED. The second runs right after on the same entry (still the deque head) and calls profiler stop on an inactive profiler. async-profiler reports 'Profiler is not active' as an exception, so info.fail() overwrites status, message and finishedTime. Every successful run is shown as FAILED.",
+            "evidence": "Line 117 calls scheduledExecutor.schedule(() -> stopProfiling(resourceID), ...). Line 119 creates a ProfilingFuture whose constructor (line 207) schedules the same handler again with the same delay. stopProfiling (lines 123-141) has no status guard. The behavior of stop on an inactive profiler comes from async-profiler 2.9 knowledge; its source was not read here.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Unsynchronized check-then-act in requestProfiling lets a concurrent request steal the running entry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 94,
+            "trigger": "Two POST /jobmanager/profiler requests handled concurrently on different REST threads (two tabs or clients). Both pass the isDone check before line 119 assigns profilingFuture.",
+            "wrong_behavior": "Both add entries to a plain HashMap/ArrayDeque. The loser's start fails ('already started') and its FAILED entry can sit at the head. The winner's stopProfiling then uses getFirst() and applies the result to the wrong entry, so the real one stays RUNNING forever. The UI only checks profilingList[0]. The unsynchronized collections can also be corrupted.",
+            "evidence": "Lines 94-119: no lock, and profilingFuture is not volatile. Line 127 picks profilingList.getFirst() instead of the entry that was started.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Profiling list serves the live ArrayDeque and mutable entries across threads",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 181,
+            "trigger": "A GET /jobmanager/profiler is being serialized while a POST does addFirst, or while the scheduler thread does rollingClearing (pollLast) or success/fail.",
+            "wrong_behavior": "Serialization can throw ConcurrentModificationException (request fails; the UI then stops refreshing) or emit a half-updated entry. There is no happens-before edge, so status updates may also be read stale.",
+            "evidence": "getProfilingList returns profilingMap.getOrDefault(...) itself. ProfilingInfoList stores the reference without copying. ProfilingInfo fields are non-final and non-volatile. No synchronization anywhere in the service.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Native library load failure escapes the catch and leaves a permanent RUNNING entry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 101,
+            "trigger": "Profiling enabled on a platform where async-profiler's native library cannot load (for example Windows, musl/Alpine, an unsupported architecture, or a noexec tmp directory), then a POST.",
+            "wrong_behavior": "The entry is added with status RUNNING before AsyncProfiler.getInstance(), which is outside the try. It throws UnsatisfiedLinkError, an Error that 'catch (Exception)' would not catch anyway. The request fails and the entry stays RUNNING forever, so the UI refuses to create new instances ('Please wait for last profiling finished').",
+            "evidence": "Lines 98-101 add the entry and then call getInstance() before 'try'; line 112 catches only Exception. The UI check is in job-manager-profiler.component.ts createProfilingInstance. getInstance throwing UnsatisfiedLinkError is library knowledge, not read here.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Failed starts are never trimmed, so history grows past the configured limit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 109,
+            "trigger": "Profiler start keeps failing (for example perf_events not permitted in a container for CPU mode, or an unsupported event) and the user retries repeatedly.",
+            "wrong_behavior": "Each attempt adds an entry and returns early. rollingClearing is only reached from a successful stop path, so the list grows without bound, beyond rest.profiling.history-size. A stop that throws also skips trimming.",
+            "evidence": "Lines 99-100 add the entry; lines 109-115 return without calling rollingClearing; the only call is line 138, inside the try in stopProfiling.",
+            "confidence": 0.85
+          },
+          {
+            "title": "ProfilingService is never closed: profiler, thread and history outlive the REST endpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 165,
+            "trigger": "The WebMonitorEndpoint shuts down (cluster shutdown, or restart in the same JVM as with MiniCluster), possibly while a profiling run is active.",
+            "wrong_behavior": "close() has no caller. The static singleton keeps its executor thread, history and first-seen configuration. An active native profiling session is not stopped by endpoint shutdown, and a later endpoint in the same JVM reuses the old result directory and history size while its file handler reads the new directory.",
+            "evidence": "A grep for ProfilingService shows only the two getInstance calls in the handlers. The handlers are not AutoCloseableAsync, so RestServerEndpoint.closeHandlersAsync (lines 398-403) skips them.",
+            "confidence": 0.75
+          },
+          {
+            "title": "One failed list refresh permanently stops auto-refresh in the profiler tab",
+            "file": "flink-runtime-web/web-dashboard/src/app/pages/job-manager/profiler/job-manager-profiler.component.ts",
+            "line": 113,
+            "trigger": "A transient HTTP error on any refresh tick (JM restart, network blip, or the serialization race above).",
+            "wrong_behavior": "The error callback completes destroy$ and the mergeMap stream is errored, so the list is never reloaded. A RUNNING entry stays RUNNING in the UI and blocks new runs until the component is recreated.",
+            "evidence": "ngOnInit has no catchError inside mergeMap; the error handler calls destroy$.next() and complete(). Some sibling pages use an inner catchError, which was not verified here.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 7593,
+        "cache_read_input_tokens": 137710,
+        "cache_creation_input_tokens": 45255,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 7593,
+            "cacheReadInputTokens": 137710,
+            "cacheCreationInputTokens": 45255,
+            "webSearchRequests": 0,
+            "costUSD": 0.270733,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2947,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 45255,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.270733,
+        "estimated_cost_usd": null,
+        "duration_s": 51.222
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs shortcodes, NOTICE, pom.xml",
+            "checked": "Generated option rows and dependency coordinates match; packaging and relocation not examined."
+          },
+          {
+            "location": "RestOptions: four profiler options",
+            "checked": "Types and defaults are consistent; the default directory is the shared java.io.tmpdir (see file handler)."
+          },
+          {
+            "location": "humanize-watermark.pipe.ts transform",
+            "checked": "null, NaN and LONG_MIN return 'N/A'; the watermark view also changes from '-' to 'N/A', which is cosmetic."
+          },
+          {
+            "location": "job-profiler.ts, job-manager.component.ts, routes.ts",
+            "checked": "Fields match the backend JSON names; tab and route paths agree."
+          },
+          {
+            "location": "profiler component html/less",
+            "checked": "Null finishedTime and outputFile render safely; duration has min 1."
+          },
+          {
+            "location": "JobManagerProfilerComponent create/ngOnInit/download/destroy",
+            "checked": "Traced success and error paths; download has no error callback, so isLoading stays set until the next refresh."
+          },
+          {
+            "location": "job-manager.service.ts profiling methods",
+            "checked": "URLs and methods match the headers; generated filenames need no encoding."
+          },
+          {
+            "location": "JobManagerProfilingFileHandler",
+            "checked": "getName() confines to direct children of the directory; '..' resolves to a directory; any file in the directory is servable."
+          },
+          {
+            "location": "JobManagerProfilingHandler ctor/handleRequest",
+            "checked": "Duration bounds correct; null mode is caught inside start's try; errors are not RestHandlerException."
+          },
+          {
+            "location": "JobManagerProfilingListHandler",
+            "checked": "Returns the live deque."
+          },
+          {
+            "location": "ProfilingFileNamePathParameter, ProfilingFileMessageParameters",
+            "checked": "Identity conversion and a single path parameter; correct."
+          },
+          {
+            "location": "ProfilingInfo",
+            "checked": "Traced Jackson serialization and creator deserialization; state mutated across threads."
+          },
+          {
+            "location": "ProfilingInfoList",
+            "checked": "Creator, null check, equals and factories are trivial."
+          },
+          {
+            "location": "ProfilingFile/Profiling/ProfilingList headers",
+            "checked": "Method, URL, classes and status are consistent."
+          },
+          {
+            "location": "ProfilingRequestBody",
+            "checked": "Missing duration is rejected; missing mode gives a null mode."
+          },
+          {
+            "location": "ProfilingService ctor/getInstance",
+            "checked": "History limit validated; double-checked lock on a volatile field is correct; the scheduler thread is a daemon."
+          },
+          {
+            "location": "ProfilingService.requestProfiling",
+            "checked": "Concurrency, failure paths, native load and double scheduling."
+          },
+          {
+            "location": "ProfilingService.stopProfiling/rollingClearing/formatOutputFileName",
+            "checked": "Success string, eviction bound and null outputFile handling; runs twice per request."
+          },
+          {
+            "location": "ProfilingService.close/getProfilingList/ProfilerConstants/ProfilingFuture",
+            "checked": "close has no callers; cancel only covers the second scheduled task; live collection returned."
+          },
+          {
+            "location": "WebMonitorEndpoint handler registration",
+            "checked": "Gated on the enable flag; header and handler pairs match."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "stopProfiling is scheduled twice for every request",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 123,
+            "trigger": "Any successful POST /jobmanager/profiler.",
+            "wrong_behavior": "The profiler is stopped and dumped twice on the same ProfilingInfo. The second run either overwrites the successful result with FAILED ('Stop profiler failed'), or, if async-profiler 2.9 still dumps after stop, rewrites finishedTime and outputFile. If the second timestamp differs, the first HTML file is orphaned and never deleted by rollingClearing.",
+            "evidence": "ProfilingService.java:123 calls scheduledExecutor.schedule(() -> stopProfiling(resourceID), ...), and line 125 builds ProfilingFuture, whose constructor (line ~208) schedules the same handler again.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Concurrent profiling requests corrupt state: unsynchronized check-then-act",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 93,
+            "trigger": "Two POSTs handled on different REST threads both pass the profilingFuture check. A starts the profiler; B's start then fails, but B's entry is now the head of the deque.",
+            "wrong_behavior": "A's stop takes getFirst(), which is B's entry, and marks it FINISHED with A's output. A stays RUNNING forever. The HashMap and ArrayDeque are also mutated unsafely.",
+            "evidence": "requestProfiling is not synchronized and profilingFuture is not volatile; it is set only at line 125, after profiler.execute. stopProfiling uses profilingList.getFirst().",
+            "confidence": 0.8
+          },
+          {
+            "title": "Profiling list returns the live ArrayDeque, serialized while other threads modify it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 180,
+            "trigger": "GET /jobmanager/profiler serializes while a POST does addFirst or the scheduler runs rollingClearing (pollLast) or success().",
+            "wrong_behavior": "ConcurrentModificationException and a 500 response, or an inconsistent entry (for example FINISHED with no outputFile).",
+            "evidence": "getProfilingList returns profilingMap.getOrDefault(...) with no copy; ProfilingInfoList keeps the reference; ProfilingInfo fields are mutated in place without synchronization.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Native library load failure escapes and leaves a permanent RUNNING entry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 101,
+            "trigger": "Profiling is enabled on a platform without a usable bundled library (Windows, unsupported architecture, musl, noexec tmp). AsyncProfiler.getInstance() throws UnsatisfiedLinkError or IllegalStateException.",
+            "wrong_behavior": "The entry was already added as RUNNING and is never failed. The request returns 500, the list shows RUNNING forever, and the UI refuses new requests because profilingList[0] is RUNNING.",
+            "evidence": "addFirst at line 100 precedes AsyncProfiler.getInstance() at line 101, which is outside the try; the try at line 102 catches only Exception. component.ts createProfilingInstance blocks on a RUNNING head. The library's throw behaviour is from knowledge of async-profiler 2.9; the jar was not inspected.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Failed starts are never trimmed to history-size",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 111,
+            "trigger": "Repeated POSTs where start fails, for example perf_events unavailable for CPU mode in a container, or a profiler already attached.",
+            "wrong_behavior": "Each attempt stays in the deque with no bound beyond rest.profiling.history-size until some later run succeeds in starting and then stops.",
+            "evidence": "Both failure paths return early at lines 111-118; rollingClearing is called only from stopProfiling.",
+            "confidence": 0.9
+          },
+          {
+            "title": "ProfilingInfo JSON cannot be read back by Flink's own REST mapper",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java",
+            "line": 111,
+            "trigger": "RestClient, or any strict-mapper round trip, deserializes a ProfilingInfo response, including a RUNNING one.",
+            "wrong_behavior": "Serialization emits an extra 'profilingMode' property (from getProfilingMode) alongside 'mode', and the creator rejects it as unknown. A RUNNING instance also has finishedTime=null, which the primitive long creator parameter rejects. The response also exposes an undocumented duplicate field.",
+            "evidence": "ProfilingInfo.java: the field 'mode' is annotated but the getter is named getProfilingMode(). create(duration, mode) never sets finishedTime, and the @JsonCreator takes long finishedTime. RestMapperUtils.java:33-36 enables FAIL_ON_NULL_FOR_PRIMITIVES and leaves FAIL_ON_UNKNOWN_PROPERTIES at its default. RestClient.java:123 uses this mapper.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Profiling file endpoint serves any file in the system temp directory by default",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingFileHandler.java",
+            "line": 61,
+            "trigger": "Profiling enabled with the default rest.profiling.dir, then GET /jobmanager/profiler/<name of any file in /tmp>.",
+            "wrong_behavior": "The file is returned even though it is not a profiler output, which can expose other temp files readable by the JobManager process.",
+            "evidence": "getFile returns new File(profilingResultDir, filename) with no check that the name is a known outputFile; the default directory is java.io.tmpdir (RestOptions).",
+            "confidence": 0.6
+          },
+          {
+            "title": "Client errors are returned as 500",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingHandler.java",
+            "line": 69,
+            "trigger": "A duration of 0 or above the maximum, or a request while a profile is already running.",
+            "wrong_behavior": "The plain IllegalArgumentException or IllegalStateException becomes HTTP 500 instead of a 400 or 409 RestHandlerException.",
+            "evidence": "completedExceptionally(new IllegalArgumentException(...)) at line 69; AbstractHandler.handleException treats only RestHandlerException as carrying its own status. The non-RestHandlerException branch in AbstractRestHandler was not re-read.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Profiling mode code is lowercased with the default locale",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java",
+            "line": 184,
+            "trigger": "JVM default locale tr_TR or az, with mode ITIMER.",
+            "wrong_behavior": "The command becomes 'start,event=ıtımer' with dotless i, so the profiler does not recognise the event.",
+            "evidence": "this.name().toLowerCase() has no Locale.ROOT.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Stop success check 'OK' might never match, because stop writes to a file",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 146,
+            "reason": "The async-profiler 2.x Java API returns \"OK\" when the command names an output file. This rests on knowledge of the library, not on code in the repository."
+          },
+          {
+            "title": "Path traversal through the filename parameter",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingFileHandler.java",
+            "line": 59,
+            "reason": "new File(param).getName() strips directory components; '..' only names the parent directory, whose contents cannot be transferred."
+          },
+          {
+            "title": "Null outputFile crashes eviction",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 164,
+            "reason": "isNullOrWhitespaceOnly(null) is true, so the loop continues before Paths.get."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 11701,
+        "cache_read_input_tokens": 278810,
+        "cache_creation_input_tokens": 55120,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 11701,
+            "cacheReadInputTokens": 278810,
+            "cacheCreationInputTokens": 55120,
+            "webSearchRequests": 0,
+            "costUSD": 0.36539099999999997,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5585,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 55120,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.36539099999999997,
+        "estimated_cost_usd": null,
+        "duration_s": 75.732
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: line 117 schedules stopProfiling and the ProfilingFuture constructor at line 207 schedules the same handler again. stopProfiling has no status guard. The exact result of the second stop depends on async-profiler, whose source is not in the checkout, but both possible outcomes are wrong."
+          },
+          {
+            "ids": [
+              "contracts-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the field is annotated 'mode' while the public getter is getProfilingMode, and JacksonMapperFactory sets no visibility override. The extra property is therefore emitted, and the strict mapper cannot bind it."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. It combines two root causes, which are reported as separate findings: the extra profilingMode property and the null finishedTime."
+          },
+          {
+            "ids": [
+              "contracts-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: create(duration, mode) leaves finishedTime null, the @JsonCreator takes a primitive long, and RestMapperUtils enables FAIL_ON_NULL_FOR_PRIMITIVES."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: AbstractHandler.handleException sends anything other than RestHandlerException or EndpointNotStartedException to the 'Unhandled exception' branch, which returns 500 with a stack trace."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: getFile only strips directories and never checks that the name is a profiler result. The default directory is the shared java.io.tmpdir, unlike the log handler, which is limited to the log directory."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: only the two getInstance calls reference the service, and close() has no caller. A second endpoint in the same JVM reuses the old directory while its file handler reads the new one."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: getProfilingList returns the live ArrayDeque, and HandlerUtils.sendResponse serializes it on a REST thread while other threads modify it. The concurrent-POST part of contracts-C7 is covered by the check-then-act finding."
+          },
+          {
+            "ids": [
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: requestProfiling has no lock, profilingFuture is assigned only after the native start, and stopProfiling picks getFirst() instead of the entry that was started."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the RUNNING entry is added at line 100, and getInstance() at line 101 is outside the try, which catches only Exception. The UI blocks on a RUNNING head entry."
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "runtime-C5",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: both start-failure branches return without calling rollingClearing, whose only call is at line 138. The documented history-size limit is not enforced."
+          },
+          {
+            "ids": [
+              "runtime-C7"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: there is no catchError inside the mergeMap, and the error callback completes destroy$, so polling ends for good. Other polling pages, such as task-manager-list, catch inside the mergeMap."
+          },
+          {
+            "ids": [
+              "statements-C9"
+            ],
+            "decision": "drop",
+            "reason": "It affects only ITIMER under a Turkish or Azeri default locale. The UI always sends CPU. The start fails immediately with a visible FAILED message, and the workaround is easy."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "MAJOR",
+            "title": "stopProfiling is scheduled twice for every profiling request",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 117,
+            "failure": "Every successful start schedules stopProfiling here, and the ProfilingFuture created two lines below schedules the same handler again with the same delay. Both runs execute `stop,file=...` and update the same ProfilingInfo, with no check that it is already finished. If async-profiler rejects the second stop, the successful result is overwritten with FAILED. If it dumps again, finishedTime and outputFile are replaced, and when the timestamp in the file name has moved to the next second, the first HTML file is orphaned and never removed by rollingClearing.",
+            "fix": "Remove the direct `scheduledExecutor.schedule(...)` call and let ProfilingFuture do the only scheduling."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Concurrent profiling requests can attach the result to the wrong entry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 94,
+            "failure": "Two POSTs handled on different REST threads can both pass the `profilingFuture` check, because the field is assigned only after the native start and nothing is synchronized. The second start fails, but its entry can be at the head of the deque. stopProfiling then uses `getFirst()` and marks that failed entry FINISHED with the other run's output, while the real entry stays RUNNING forever. The plain HashMap and ArrayDeque are also modified concurrently.",
+            "fix": "Make the check, start and assignment in requestProfiling atomic with a lock, and pass the started ProfilingInfo to stopProfiling instead of using getFirst()."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Failure to load async-profiler leaves a permanent RUNNING entry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 101,
+            "failure": "The RUNNING entry is added to the history before `AsyncProfiler.getInstance()`, which is outside the try block. On a platform where the native library cannot be loaded (for example Windows, an unsupported architecture or a noexec tmp directory), the call throws, and an UnsatisfiedLinkError would not be caught by `catch (Exception)` anyway. The request returns 500 and the entry stays RUNNING forever. The UI then rejects every new attempt with 'Please wait for last profiling finished.' instead of showing the cause.",
+            "fix": "Move `AsyncProfiler.getInstance()` into the try block and catch Throwable, so that the entry is marked failed with the load error."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Profiler file endpoint serves any file in the system temp directory",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingFileHandler.java",
+            "line": 61,
+            "failure": "With profiling enabled and the default `rest.profiling.dir` (java.io.tmpdir), GET /jobmanager/profiler/<name> returns any file directly in that directory that the JobManager user can read. getFile strips directory components but never checks that the name is a profiling result. Any REST client that knows or guesses a name can download unrelated temp files, such as a Kerberos credential cache `krb5cc_<uid>`.",
+            "fix": "Serve only names that match an outputFile in the ProfilingService history, or store results in a dedicated subdirectory and serve only from there."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ProfilingInfo serializes an extra 'profilingMode' property that breaks deserialization",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java",
+            "line": 96,
+            "failure": "The field is exposed as `mode`, but Jackson auto-detects the public getter getProfilingMode() as a second property, so responses contain both `mode` and `profilingMode`. The @JsonCreator has no such property, and the strict mapper used by RestClient does not tolerate unknown or ignored properties. Reading any ProfilingInfo or non-empty ProfilingInfoList response with Flink's own REST client therefore fails.",
+            "fix": "Annotate getProfilingMode() with @JsonIgnore, or rename it to getMode()."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "RUNNING ProfilingInfo cannot be deserialized because finishedTime is null",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/messages/ProfilingInfo.java",
+            "line": 134,
+            "failure": "`create(duration, mode)` never sets finishedTime, so a running instance is serialized with `\"finishedTime\": null`. The @JsonCreator binds it to a primitive `long`, and RestMapperUtils enables FAIL_ON_NULL_FOR_PRIMITIVES. Flink's RestClient therefore fails on the response of every successful POST and on any list with a running entry.",
+            "fix": "Use `Long finishedTime` in the @JsonCreator method and in the private constructor."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Profiling list endpoint serializes the live ArrayDeque while other threads modify it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 181,
+            "failure": "getProfilingList returns the internal ArrayDeque, and ProfilingInfoList keeps that reference until the REST thread serializes it. A concurrent POST (addFirst) or the profiling thread (pollLast in rollingClearing) can change it during iteration. The GET then fails with a ConcurrentModificationException and a 500, or returns an inconsistent list. ProfilingInfo entries are also updated in place without synchronization, so a response can show FINISHED without an output file.",
+            "fix": "Guard the deque and entry updates with a common lock, and return a copy of the list with copied entries taken under that lock."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Invalid duration and 'already profiling' are returned as 500 Internal Server Error",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/rest/handler/cluster/JobManagerProfilingHandler.java",
+            "line": 69,
+            "failure": "A POST with a duration outside (0, rest.profiling.duration-max] completes with a plain IllegalArgumentException, and a POST during a running profile completes with an IllegalStateException from ProfilingService. AbstractHandler.handleException maps only RestHandlerException to its own status. These expected client errors are therefore logged as 'Unhandled exception' and answered with 500 and a server stack trace. The UI input has no maximum, so users can trigger this directly.",
+            "fix": "Complete with a RestHandlerException, using BAD_REQUEST for the duration check and CONFLICT for a profile that is already running."
+          },
+          {
+            "severity": "MINOR",
+            "title": "ProfilingService singleton is never closed, so a later endpoint uses stale configuration",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 165,
+            "failure": "No code calls close(), and neither profiling handler overrides closeHandlerAsync(). When a WebMonitorEndpoint shuts down in a JVM that keeps running, such as consecutive MiniClusters, the static instance, its thread, its history and any active profile survive. The next endpoint gets the old instance with the old result directory and history size, while its JobManagerProfilingFileHandler reads the new directory. Downloads then fail if `rest.profiling.dir` has changed.",
+            "fix": "Close the ProfilingService when the endpoint shuts down, for example by overriding closeHandlerAsync() in JobManagerProfilingHandler."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Failed starts are never trimmed to rest.profiling.history-size",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/util/profiler/ProfilingService.java",
+            "line": 109,
+            "failure": "Each request adds an entry to the deque, but both start-failure branches return without calling rollingClearing, which is called only from stopProfiling. If starting always fails, for example because perf events are not permitted in a container, every retry adds an entry. The history and the list response then grow past the configured `rest.profiling.history-size` without limit.",
+            "fix": "Call rollingClearing for the resource's deque right after addFirst, or in both failure branches."
+          },
+          {
+            "severity": "MINOR",
+            "title": "One failed list request permanently stops refreshing the profiler page",
+            "file": "flink-runtime-web/web-dashboard/src/app/pages/job-manager/profiler/job-manager-profiler.component.ts",
+            "line": 109,
+            "failure": "loadProfilingList() has no catchError inside the mergeMap, so a single transient HTTP error terminates the whole refresh$ subscription, and the error callback also completes destroy$. The list is then never reloaded while the page stays open. If the newest entry was RUNNING, it stays RUNNING in the UI and createProfilingInstance() refuses new requests until the user leaves the page and returns.",
+            "fix": "Handle the error on the inner observable, for example `loadProfilingList().pipe(catchError(() => EMPTY))` with isLoading reset, and stop polling only when the response shows that the profiler endpoint is not available."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 10274,
+        "cache_read_input_tokens": 157477,
+        "cache_creation_input_tokens": 74771,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 10274,
+            "cacheReadInputTokens": 157477,
+            "cacheCreationInputTokens": 74771,
+            "webSearchRequests": 0,
+            "costUSD": 0.8351674,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3287,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 74771,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8351674,
+        "estimated_cost_usd": null,
+        "duration_s": 82.794
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:01:15.185333+00:00"
+}

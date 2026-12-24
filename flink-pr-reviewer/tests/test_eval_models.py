@@ -41,15 +41,26 @@ def test_eval_sets_and_truth_are_consistent() -> None:
 def test_all_variants_and_skills_exist_and_hash() -> None:
     root = project_root()
     names = list_variants(root=root)
-    assert len(names) == 9
+    assert len(names) >= 9
     hashes = set()
     for name in names:
         v = load_variant(name, root=root)
         assert v.name == name
-        assert v.resolved_skill_path(root).is_file()
+        skill = v.resolved_skill_path(root)
+        if v.pipeline == "multi-agent":
+            assert (skill / "shared.md").is_file()
+            assert (skill / "judge.md").is_file()
+            available = {p.stem for p in (skill / "specialists").glob("*.md")}
+            assert available
+            assert set(v.specialists) <= available
+        else:
+            assert skill.is_file()
         assert v.model in {"claude-opus-5-6", "claude-sonnet-5-6", "gemini-helium-high"}
         hashes.add(v.content_hash(root))
-    assert len(hashes) == 9
+    assert len(hashes) == len(names)
+    # Recorded in eval/runs/20261224-bugs_100-sonnet. A change here orphans old results.
+    baseline = load_variant("custom-flink-sonnet-5-6", root=root)
+    assert baseline.content_hash(root) == "6337f4182c5f"
 
 
 def test_variant_hash_changes_when_skill_changes(tmp_path: Path) -> None:

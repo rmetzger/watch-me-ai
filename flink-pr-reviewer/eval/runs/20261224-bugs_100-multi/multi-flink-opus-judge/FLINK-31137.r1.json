@@ -1,0 +1,749 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-31137",
+  "subsystem": "hive",
+  "split": "dev",
+  "introducing_sha": "a6a7063cfafd8cd5c1b04169839b92373bf96fde",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Hive variables are stored in a static default map shared by all sessions in the JVM\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveInternalOptions.java:33`\n\n- **Failure:** Nothing ever sets HIVE_VARIABLES in a TableConfig, so `tableConfig.get(HIVE_VARIABLES)` always returns the single `new HashMap<>()` held by the static ConfigOption, and `set hivevar:` puts into that instance. With two TableEnvironments or SQL gateway sessions in one JVM, session A's `set hivevar:a=1` is visible in session B, is substituted into B's `set hiveconf:x=${hivevar:a}`, and can be overwritten by B. The variables also outlive the session. Concurrent `set hivevar:` and `set` calls mutate and iterate an unsynchronized HashMap, which can throw ConcurrentModificationException.\n- **Fix:** Keep the variables per session. Use an immutable empty default, and on `set hivevar:` write an updated copy of the map into the session's own TableConfig, reading it from there on each use. Make sure the value survives the gateway and SQL client creating a new TableEnvironment.\n\n## 2. [MAJOR] ADD JAR no longer works in the Hive dialect\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java:242`\n\n- **Failure:** With the Hive dialect and a HiveCatalog, `ADD JAR '/path/udf.jar'` in the SQL client now throws \"The Hive command ADD is not supported.\". `HiveCommand.find` matches ADD, and the new code throws for every command except SET and RESET. Before this commit the statement failed Hive AST parsing, fell back to `super.parse` in processCmd, and produced an AddJarOperation that CliClient executes.\n- **Fix:** Delegate ADD to `super.parse(statement)`, or return Optional.empty() for commands Flink can parse, so that the existing fallback still applies. Throw only if that parse fails.\n\n## 3. [MAJOR] SQL client init files reject Hive-prefixed SET statements\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java:292`\n\n- **Failure:** An init file (`sql-client -i init.sql`) that switches to the Hive dialect with a HiveCatalog and then runs `set hivevar:a=1;` or `set hiveconf:k=v;` now fails with \"Unsupported operation in sql init file\". processSetCmd returns a HiveSetOperation, which is not a SetOperation and is not in the list that CliClient.validate allows in INITIALIZATION mode (CliClient.java:385-398). Before this commit these statements became a SetOperation and were accepted, and an init file is the natural place to set such variables.\n- **Fix:** Allow the Hive set operation in CliClient.validate for INITIALIZATION mode, for example through a marker type in flink-table-api-java that HiveSetOperation implements, since the client cannot depend on the connector class.\n\n## 4. [MAJOR] Variables set with `set hivevar:` are never substituted into SQL statements\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java:197`\n\n- **Failure:** After `set hivevar:dt=2022-07-01`, the query `select * from t where dt='${hivevar:dt}'` compares against the literal text `${hivevar:dt}` and silently returns no rows. Used as an identifier, the reference causes a parse error. HiveParser loads `hiveVariables` but never reads it, and parse() passes the raw statement to processCmd. VariableSubstitution is applied only to the values of later SET commands, whereas Hive substitutes variables in every statement.\n- **Fix:** In parse(), before processCmd, run the statement through `new VariableSubstitution(() -> hiveVariables).substitute(hiveConf, statement)`. If this is planned as a follow-up, reject or warn on unresolved `${hivevar:...}` references until then.\n\n## 5. [MAJOR] `set metaconf:` is applied to a temporary Hive client and then lost\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveSetProcessor.java:71`\n\n- **Failure:** `set metaconf:key=value` returns OK but sets the value on the thread-local `Hive.get(hiveConf)` client, while HiveCatalog talks to the metastore through its own client created in HiveCatalog.open(). With a remote metastore the catalog's connection therefore never sees the setting. The next non-SET Hive statement ends in HiveParserSessionState.close(), which calls Hive.closeCurrent(), so the client that held the value is closed as well. The test reads the value back immediately on the same thread and does not notice this.\n- **Fix:** Apply and read metaconf values through the HiveCatalog's own metastore client (setMetaConf/getMetaConf on the wrapped IMetaStoreClient) instead of `Hive.get(hiveConf)`.\n\n## 6. [MINOR] `set;` and SET with leading whitespace bypass the Hive SET handling\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java:232`\n\n- **Failure:** The raw statement is split on whitespace before it is trimmed or its ';' is removed. The SQL client passes the ';' through, so `set;` gives the token \"set;\", which matches no HiveCommand. It falls back to Flink's SetOperation and lists only Flink options instead of the Hive, hivevar, env and system variables. A statement with a leading space or newline gives \"\" as first token, so in the SQL gateway `\\nset hivevar:a=1` silently sets a Flink option named `hivevar:a` instead of the Hive variable.\n- **Fix:** At the start of tryProcessHiveNonSqlStatement, trim the statement, remove a trailing ';' and trim again. Use that string for the split and for processSetCmd.\n\n## 7. [MINOR] Space before the trailing ';' becomes part of the SET argument\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java:254`\n\n- **Failure:** For `set -v ;` or `set hivevar:a ;`, processSetCmd trims first and then removes the ';', which leaves \"-v \" or \"hivevar:a \". The check `equals(\"-v\")` fails, so `set -v ;` looks up a variable named \"-v \" and prints that it is undefined. `set hivevar:a ;` reports an existing variable as undefined.\n- **Fix:** Trim again after removing the ';': `nwcmd = nwcmd.substring(0, nwcmd.length() - 1).trim();`.\n\n## 8. [MINOR] `set key =` stores the key with a trailing space\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java:268`\n\n- **Failure:** For `set hivevar:a =` or `set hiveconf:foo =`, the `x=` branch takes everything before '=' without trimming, unlike the `x=y` branch. The empty value is stored under \"a \" or \"foo \". The command returns OK, but the intended variable keeps its old value and a second entry with a trailing space is created.\n- **Fix:** Trim the key in this branch too: `part[0] = nwcmd.substring(0, nwcmd.length() - 1).trim();`.",
+  "review_usage": {
+    "input_tokens": 58,
+    "output_tokens": 51155,
+    "cache_read_input_tokens": 1550866,
+    "cache_creation_input_tokens": 264464,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 48,
+        "outputTokens": 41616,
+        "cacheReadInputTokens": 1289775,
+        "cacheCreationInputTokens": 201403,
+        "webSearchRequests": 0,
+        "costUSD": 1.3508455000000001,
+        "thinkingTokens": 16367,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 201403
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 10181,
+        "cacheReadInputTokens": 261091,
+        "cacheCreationInputTokens": 63061,
+        "webSearchRequests": 0,
+        "costUSD": 0.7603662,
+        "thinkingTokens": 3631,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 63061
+      }
+    },
+    "reported_cost_usd": 2.1112117,
+    "estimated_cost_usd": null,
+    "duration_s": 371.192
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.98,
+    "matched_excerpt": "",
+    "reasoning": "The real bug is that DescribeTable and ShowCreateTable results in HiveOperationExecutor.java use ResultKind.SUCCESS when they should use SUCCESS_WITH_CONTENT. None of the eight findings mentions HiveOperationExecutor, DESCRIBE, SHOW CREATE TABLE or ResultKind. They all concern Hive SET and variable handling, ADD JAR, SQL client init files and metaconf. The noise count is a judgement from the text alone: the findings describe concrete failure scenarios, and only the trailing-space edge case in `set key =` looks marginal.",
+    "total_findings": 8,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 545,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3846,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 545,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3846,
+          "webSearchRequests": 0,
+          "costUSD": 0.0211161,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 160,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3846,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0211161,
+      "estimated_cost_usd": null,
+      "duration_s": 4.085
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "bcf040b72e0a",
+  "scoring_hash": "9fa19b83c19c",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveInternalOptions.HIVE_VARIABLES",
+            "checked": "Traced default value through TableConfig.get (TableConfig.java:177) and Configuration.get (Configuration.java:704); the default map is one static instance, and nothing ever sets the option."
+          },
+          {
+            "location": "HiveSetOperation (constructors, accessors, asSummaryString)",
+            "checked": "Searched every consumer of SetOperation (CliClient validate and dispatch, gateway OperationExecutor); none knows HiveSetOperation."
+          },
+          {
+            "location": "HiveDialectFactory.createExtendedOperationExecutor",
+            "checked": "PlannerBase caches and invalidates parser and executor on dialect change (PlannerBase.scala:152-182); Context supplies both arguments."
+          },
+          {
+            "location": "HiveOperationExecutor constructor",
+            "checked": "Followed the option read into a per-planner field that aliases the shared default map."
+          },
+          {
+            "location": "HiveOperationExecutor.executeOperation / executeHiveSetOperation",
+            "checked": "TableEnvironmentImpl.executeInternal calls it first; SQL client and gateway fallback paths reach it; catalog guard matches the parser's fallback."
+          },
+          {
+            "location": "HiveOperationExecutor.buildResultForShowVariable",
+            "checked": "One STRING column with matching rows; CliClient.executeOperation prints it as a tableau."
+          },
+          {
+            "location": "HiveParser fields and constructor",
+            "checked": "hiveVariables and tableConfig are assigned but never used by the parser, so no substitution is applied to queries."
+          },
+          {
+            "location": "HiveParser.parse",
+            "checked": "The new dispatch runs before the Hive AST parser and the Flink fallback, so it changes routing for statements that used to reach them."
+          },
+          {
+            "location": "HiveParser.tryProcessHiveNonSqlStatement",
+            "checked": "Checked each HiveCommand against statements previously handled: ADD JAR and RELOAD FUNCTION are affected; RESET delegates to super.parse; a leading blank or 'set;' skips the dispatch."
+          },
+          {
+            "location": "HiveParser.processSetCmd",
+            "checked": "Compared with SetOperationParseStrategy and the SQL client and init-file paths; checked semicolon and empty-value handling."
+          },
+          {
+            "location": "HiveSetProcessor.setVariable / setConf",
+            "checked": "Writes go to the catalog HiveConf (which the parser copies on each parse), JVM system properties, or the shared variables map."
+          },
+          {
+            "location": "HiveSetProcessor.startWithHiveSpecialVariablePrefix",
+            "checked": "Lists the same five prefixes that setVariable handles."
+          },
+          {
+            "location": "HiveSetProcessor.getVariable / isHidden / dumpOption",
+            "checked": "Reads the same sources setVariable writes to."
+          },
+          {
+            "location": "HiveSetProcessor.dumpOptions / mapToSortedMap / propertiesToSortedMap",
+            "checked": "Flink entries come from the application configuration only, as in the gateway's SET; HiveShimLoader lists only 2.3.x and 3.1.x."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "ADD JAR no longer works in the Hive dialect",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 242,
+            "trigger": "Hive dialect with a HiveCatalog as current catalog; run `ADD JAR '/path/udf.jar'` in the SQL client or through executeSql or the gateway.",
+            "wrong_behavior": "HiveCommand.find returns ADD, which is neither SET nor RESET, so parse throws UnsupportedOperationException(\"The Hive command ADD is not supported.\"). Before this commit the Hive AST parse failed and fell back to super.parse, which returned an AddJarOperation.",
+            "evidence": "HiveParser.java:232-244 throws for any other command, and runs at line 210 before the HiveASTParseException fallback in processCmd. SqlToOperationConverter.java:319-320 and 1182-1183 produce AddJarOperation; CliClient.java:459-461 handles it.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Hive variables live in a JVM-wide static map shared by all sessions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveInternalOptions.java",
+            "line": 33,
+            "trigger": "Two TableEnvironments or SQL gateway sessions in one JVM; session A runs `set hivevar:a=1`, then session B runs `set` or `set hiveconf:x=${hivevar:a}`. Also, concurrent `set hivevar:` calls.",
+            "wrong_behavior": "Session B sees and substitutes A's variables (and A's values can be overwritten by B). The plain HashMap is mutated without synchronization. RESET never clears it, so variables persist for the life of the process.",
+            "evidence": "`.defaultValue(new HashMap<>())` creates one instance. TableConfig.java:177 falls through to rootConfiguration.get(option), and Configuration.java:704 returns option.defaultValue() without copying. HiveOperationExecutor.java:61 keeps that reference and HiveSetProcessor.java:65 does put() on it. Nothing calls tableConfig.set for this option, so persistence across planner rebuilds relies on this sharing.",
+            "confidence": 0.95
+          },
+          {
+            "title": "SET commands in a SQL client init file are now rejected in the Hive dialect",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 236,
+            "trigger": "sql-client `-i init.sql` that switches to the Hive dialect, uses a HiveCatalog, then runs `set hivevar:a=1;` or `set hiveconf:k=v;`.",
+            "wrong_behavior": "CliClient.validate throws \"Unsupported operation in sql init file\" and initialization fails. Before, these statements fell back to Flink's parser and became a SetOperation, which is allowed. The new feature also cannot be used from init files.",
+            "evidence": "processSetCmd returns HiveSetOperation (HiveParser.java:258-294). CliClient.java:385-397 whitelists SetOperation and ResetOperation but not HiveSetOperation. SetOperationParseStrategy.java:38 accepts keys like `hivevar:a`, so the old route produced SetOperation.",
+            "confidence": 0.88
+          },
+          {
+            "title": "RELOAD FUNCTION is now rejected as an unsupported Hive command",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 233,
+            "trigger": "Hive dialect with a HiveCatalog; run `RELOAD FUNCTION`.",
+            "wrong_behavior": "HiveCommand.find matches the first token RELOAD and parse throws UnsupportedOperationException, so the existing TOK_RELOADFUNCTION DDL path is never reached.",
+            "evidence": "HiveParser.java:162-163 lists TOK_RELOADFUNCTION in DDL_NODES and HiveASTParser.g:1853-1856 parses `RELOAD FUNCTION`. The new dispatch at HiveParser.java:210 runs first. Open step: no Hive jar was available to confirm that HiveCommand.find has no special case for `reload function` (from memory, it only special-cases `role`, `from` and `set autocommit`).",
+            "confidence": 0.6
+          },
+          {
+            "title": "`set hivevar:` values are never substituted into SQL statements",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 197,
+            "trigger": "`set hivevar:t=src;` followed by `select * from ${hivevar:t}`.",
+            "wrong_behavior": "The raw `${hivevar:t}` text reaches the Hive parser and fails, although Hive substitutes variables before parsing. Variables only take effect inside later SET values.",
+            "evidence": "HiveParser assigns hiveVariables and tableConfig (lines 196-197) but never reads them; grep for VariableSubstitution finds uses only in HiveSetProcessor. parse passes `statement` unchanged to processCmd. This is a gap in the new feature rather than a regression.",
+            "confidence": 0.5
+          },
+          {
+            "title": "`set key =` with an empty value keeps the trailing space in the key",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 268,
+            "trigger": "`set hivevar:a =` or `set user.name =`.",
+            "wrong_behavior": "The stored key is \"a \" or \"user.name \", so the intended variable is not cleared and a second entry with a trailing space is created.",
+            "evidence": "HiveParser.java:267-269 takes nwcmd.substring(0, length-1) without trim(), while the x=y branch at lines 271-272 trims both parts.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Stale parser or executor after switching dialect",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/delegation/PlannerBase.scala",
+            "line": 152,
+            "reason": "getDialectFactory sets both parser and extendedOperationExecutor to null when the dialect differs (lines 153-161), so both are rebuilt."
+          },
+          {
+            "title": "HiveSetOperation results lost in SQL client or gateway because neither handles the type",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 474,
+            "reason": "In interactive mode it falls to executeOperation, which calls TableEnvironmentImpl.executeInternal (the extended executor runs first) and prints the result (CliClient.java:657-669). The gateway's else branch (OperationExecutor.java:95-98) does the same. The init-file path is reported separately."
+          },
+          {
+            "title": "`SET ROLE`, `DELETE FROM` and `SET AUTOCOMMIT` would be captured as Hive commands",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 233,
+            "reason": "HiveCommand.find, as recalled from Hive 2.3, returns null for a second token of `role` or `from`, and for `set autocommit`. This rests on library knowledge, as no jar was available locally."
+          },
+          {
+            "title": "Hive classes used by HiveSetProcessor missing in older supported Hive versions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveSetProcessor.java",
+            "line": 35,
+            "reason": "HiveShimLoader.java:33-46 lists only 2.3.x and 3.1.x, so there are no 1.x or 2.1/2.2 targets."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 17038,
+        "cache_read_input_tokens": 462486,
+        "cache_creation_input_tokens": 77574,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 17038,
+            "cacheReadInputTokens": 462486,
+            "cacheCreationInputTokens": 77574,
+            "webSearchRequests": 0,
+            "costUSD": 0.5269566,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7642,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77574,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5269566,
+        "estimated_cost_usd": null,
+        "duration_s": 106.802
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveInternalOptions.HIVE_VARIABLES",
+            "checked": "Default is a single static mutable HashMap, returned by reference by ConfigOption.defaultValue(); it is mutated by the new code (concern 1)."
+          },
+          {
+            "location": "HiveSetOperation (constructors, accessors, asSummaryString)",
+            "checked": "Immutable final fields, no lifecycle or threading state. Its type is not a SetOperation, which matters for SQL client mode gating (concern 3)."
+          },
+          {
+            "location": "HiveDialectFactory.createExtendedOperationExecutor",
+            "checked": "PlannerBase caches the executor and drops it on dialect change (PlannerBase.scala:152-182), so no stale executor."
+          },
+          {
+            "location": "HiveOperationExecutor constructor",
+            "checked": "Captures the map reference from TableConfig.get once; it is the shared default when the option is unset (concern 1). The catalog is re-resolved on each call."
+          },
+          {
+            "location": "HiveOperationExecutor.executeOperation / executeHiveSetOperation / buildResultForShowVariable",
+            "checked": "Mutates the catalog's long-lived HiveConf, which later parses copy. Results are in-memory lists with nothing to close. Reset does not undo the changes (concern 4)."
+          },
+          {
+            "location": "HiveParser constructor",
+            "checked": "Same shared map reference as the executor. It survives parser re-creation only because it is the static default."
+          },
+          {
+            "location": "HiveParser.parse / tryProcessHiveNonSqlStatement",
+            "checked": "SET returns before startSessionState, so no session state is left open. RESET delegates to the Flink parser only."
+          },
+          {
+            "location": "HiveParser.processSetCmd",
+            "checked": "No state mutated at parse time. Plain k=v still yields SetOperation; other forms yield HiveSetOperation (concern 3)."
+          },
+          {
+            "location": "HiveSetProcessor.setVariable / setConf",
+            "checked": "hivevar put into an unsynchronized HashMap; system: is JVM-global as in Hive; metaconf uses the thread-local Hive client (concern 2)."
+          },
+          {
+            "location": "HiveSetProcessor.startWithHiveSpecialVariablePrefix",
+            "checked": "Pure function with no shared state."
+          },
+          {
+            "location": "HiveSetProcessor.getVariable / isHidden / dumpOption",
+            "checked": "Reads the shared map and HiveConf. The metaconf read depends on whichever thread-local client is current (concern 2)."
+          },
+          {
+            "location": "HiveSetProcessor.dumpOptions / mapToSortedMap / propertiesToSortedMap",
+            "checked": "Iterates the shared hiveVariables map without synchronization (concern 1). Other structures are local copies."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "hivevar variables live in one JVM-wide static HashMap shared by all sessions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveInternalOptions.java",
+            "line": 33,
+            "trigger": "HIVE_VARIABLES is never set in any TableConfig. Session A (one TableEnvironment) runs `set hivevar:token=abc`; session B in the same JVM, such as the SQL gateway, runs `set` or `set hivevar:token`. Or two sessions run `set hivevar:...` and `set -v` concurrently.",
+            "wrong_behavior": "B sees and can overwrite A's variables, and ${hivevar:token} in B's `set hiveconf:...` resolves to A's value. Variables also outlive the TableEnvironment. Concurrent put and iteration on the plain HashMap can throw ConcurrentModificationException or corrupt the map.",
+            "evidence": "HiveInternalOptions.java:33 uses defaultValue(new HashMap<>()). ConfigOption.defaultValue() returns that same field (ConfigOption.java:209-210). TableConfig.get falls back to rootConfiguration.get(option) (TableConfig.java:176-177), and Configuration.get returns option::defaultValue (Configuration.java:703-704). HiveOperationExecutor's constructor and HiveParser.java:197 keep the reference, HiveSetProcessor.java:61 calls put on it, and dumpOptions iterates keySet(). Nothing ever stores a per-session copy.",
+            "confidence": 0.95
+          },
+          {
+            "title": "`set metaconf:` is applied to a throwaway thread-local Hive client and is lost",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveSetProcessor.java",
+            "line": 71,
+            "trigger": "With a remote metastore, run `set metaconf:hive.metastore.try.direct.sql=false`, then any non-SET Hive-dialect statement, then `set metaconf:hive.metastore.try.direct.sql`. Or issue the get from a different thread.",
+            "wrong_behavior": "The SET returns OK, but the HiveCatalog's metastore connection never receives the setting. The client that did is closed after the next parsed statement, so the value reverts.",
+            "evidence": "Hive.get(hiveConf) returns the thread-local Ql client, not HiveCatalog's own client (HiveCatalog.java:300 creates its client via HiveMetastoreClientFactory). Every non-SET parse ends in clearSessionState (HiveParser.java:485-494), and HiveParserSessionState.close calls Hive.closeCurrent() (HiveParser.java:549). The test reads the value back immediately on the same thread, so it does not see this.",
+            "confidence": 0.7
+          },
+          {
+            "title": "SQL client init files now reject Hive-dialect SET with prefixed variables",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 294,
+            "trigger": "A SQL client init file (-i) that switches table.sql-dialect to hive and then runs `set hivevar:a=1;` or `set hiveconf:x=y;`.",
+            "wrong_behavior": "Initialization fails with \"Unsupported operation in sql init file\". Before this commit the statement parsed as SetOperation, which is allowed.",
+            "evidence": "processSetCmd returns HiveSetOperation (HiveParser.java:294), which implements only Operation. CliClient.validate allows SetOperation, ResetOperation, Create, Drop, Use, Alter, module and jar operations in INITIALIZATION mode and throws for anything else (CliClient.java:385-398).",
+            "confidence": 0.85
+          },
+          {
+            "title": "RESET under Hive dialect does not clear hivevar or hiveconf values set by the new SET",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 240,
+            "trigger": "`set hiveconf:hive.exec.default.partition.name=x` or `set hivevar:a=1`, followed by `reset`.",
+            "wrong_behavior": "The values stay in the catalog's HiveConf and in the static variable map, and keep affecting later statements. There is no way to restore the original values short of recreating the catalog or JVM.",
+            "evidence": "RESET is delegated to super.parse (HiveParser.java:240-241), producing a Flink ResetOperation that only touches Flink session config. HiveOperationExecutor handles only HiveSetOperation, and setConf writes into HiveCatalog.getHiveConf() directly.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Executor or parser could be stale after a dialect switch",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveDialectFactory.java",
+            "line": 59,
+            "reason": "PlannerBase.getDialectFactory sets both parser and extendedOperationExecutor to null when the dialect changes (PlannerBase.scala:152-163), and both getters rebuild them."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 10606,
+        "cache_read_input_tokens": 354312,
+        "cache_creation_input_tokens": 64669,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 10606,
+            "cacheReadInputTokens": 354312,
+            "cacheCreationInputTokens": 64669,
+            "webSearchRequests": 0,
+            "costUSD": 0.40019520000000003,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3540,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 64669,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.40019520000000003,
+        "estimated_cost_usd": null,
+        "duration_s": 67.88
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveInternalOptions.HIVE_VARIABLES",
+            "checked": "Traced the default value through TableConfig.get and every user of the key. The default is one shared mutable HashMap."
+          },
+          {
+            "location": "HiveSetOperation constructors, accessors, asSummaryString",
+            "checked": "Null key and value map to Optional correctly. The verbose flag is passed through. No defect found."
+          },
+          {
+            "location": "HiveDialectFactory.createExtendedOperationExecutor",
+            "checked": "Context provides catalogManager and plannerContext. PlannerBase caches the executor until the dialect changes."
+          },
+          {
+            "location": "HiveOperationExecutor constructor",
+            "checked": "hiveVariables comes from tableConfig.get and is never written back."
+          },
+          {
+            "location": "HiveOperationExecutor.executeHiveSetOperation and buildResultForShowVariable",
+            "checked": "Branches for dump, verbose, get and set. Non-Hive catalog check. CliClient and LocalExecutor handling of the new operation."
+          },
+          {
+            "location": "HiveParser constructor",
+            "checked": "Same shared-map issue as the executor."
+          },
+          {
+            "location": "HiveParser.parse (early command dispatch)",
+            "checked": "Order relative to the catalog check, and which statements are now intercepted."
+          },
+          {
+            "location": "HiveParser.tryProcessHiveNonSqlStatement",
+            "checked": "Tokenisation with leading whitespace, trailing ';', blank input, and every HiveCommand value including ADD and RELOAD."
+          },
+          {
+            "location": "HiveParser.processSetCmd",
+            "checked": "Empty, -v, k, k=, k=v, spaces, semicolons, prefixes and silent."
+          },
+          {
+            "location": "HiveSetProcessor.setVariable, setConf, startWithHiveSpecialVariablePrefix",
+            "checked": "Prefix order, substitution, validation and which object each branch mutates."
+          },
+          {
+            "location": "HiveSetProcessor.getVariable, isHidden, dumpOption",
+            "checked": "Each prefix, hidden keys and undefined values."
+          },
+          {
+            "location": "HiveSetProcessor.dumpOptions, mapToSortedMap, propertiesToSortedMap",
+            "checked": "Hidden-key filtering, sorting and the source of the Flink config (application configuration only)."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Hive variables are stored in the ConfigOption's static default map, shared by all sessions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveOperationExecutor.java",
+            "line": 61,
+            "trigger": "Two TableEnvironments or SQL gateway sessions in one JVM. Session A runs `set hivevar:a=1`; session B runs `set`, or `set hiveconf:z=${hivevar:a}`.",
+            "wrong_behavior": "Session B sees and substitutes A's variable, and can overwrite it, which changes A's later substitutions. The variables are never stored in any TableConfig, so they live for the life of the JVM. Concurrent sessions also mutate and iterate an unsynchronized HashMap, risking ConcurrentModificationException in dumpOptions.",
+            "evidence": "HiveInternalOptions.java:30-33 uses `.defaultValue(new HashMap<>())`. TableConfig.java:176-178 returns `rootConfiguration.get(option)` when unset, and Configuration.get falls back to `option::defaultValue`, the same instance each time. A grep finds no code that ever sets HIVE_VARIABLES. HiveParser.java:197 and HiveOperationExecutor.java:61 take that instance, and HiveSetProcessor.setVariable calls put on it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Hive command detection rejects ADD JAR (and RELOAD FUNCTION), which were previously handled",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 243,
+            "trigger": "Hive dialect with a HiveCatalog, e.g. in the SQL client: `ADD JAR '/path/udf.jar'`. Also `RELOAD FUNCTION`.",
+            "wrong_behavior": "The parser throws UnsupportedOperationException(\"The Hive command ADD is not supported.\"). Before this commit, ADD JAR failed Hive AST parsing, fell back to super.parse and produced AddJarOperation.",
+            "evidence": "HiveParser.java:231-246 throws for every HiveCommand other than SET and RESET. Hive's HiveCommand includes ADD and RELOAD. flink-sql-parser-hive parserImpls.ftl:1636-1649 parses SqlAddJar, and SqlToOperationConverter.java:319-320 converts it. CliClient.java:459-461 handles AddJarOperation. DDL_NODES at HiveParser.java:163 lists TOK_RELOADFUNCTION, which is now unreachable. HiveCommand itself is from the Hive jar, and I relied on knowledge of it rather than reading it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "SQL client init file now rejects Hive-prefixed SET statements",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 386,
+            "trigger": "sql-client `-i init.sql` that switches to the Hive dialect with a Hive catalog and then runs `SET hivevar:x=1;` or `SET hiveconf:k=v;`.",
+            "wrong_behavior": "Initialization fails with \"Unsupported operation in sql init file\". HiveSetOperation is not a SetOperation and is not on the allow list. Previously these parsed to SetOperation and were accepted.",
+            "evidence": "CliClient.java:385-398 whitelists SetOperation but has no entry that HiveSetOperation matches. HiveParser.processSetCmd returns HiveSetOperation for prefixed keys (HiveParser.java:292).",
+            "confidence": 0.85
+          },
+          {
+            "title": "Whitespace before a trailing ';' is kept in the key or in -v",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 253,
+            "trigger": "`set -v ;` or `set hivevar:a ;`",
+            "wrong_behavior": "After the ';' is removed nwcmd is \"-v \" or \"hivevar:a \", with no second trim. `set -v ;` becomes a lookup of the variable \"-v \" and prints it as undefined. `set hivevar:a ;` reports an existing variable as undefined.",
+            "evidence": "HiveParser.java:249-295 trims before stripping ';' and never afterwards. `equals(\"-v\")` fails, and the key goes unchanged to HiveSetProcessor.getVariable.",
+            "confidence": 0.9
+          },
+          {
+            "title": "`set key =` keeps the space in the key",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 271,
+            "trigger": "`set hivevar:a =` or `set hiveconf:foo =`",
+            "wrong_behavior": "The stored key is \"a \" or \"foo \", so the intended variable is not cleared and a second, space-suffixed entry is created.",
+            "evidence": "HiveParser.java:270-272 assigns `part[0] = nwcmd.substring(0, nwcmd.length() - 1)` without trim, unlike the x=y branch at line 274.",
+            "confidence": 0.9
+          },
+          {
+            "title": "`set;` (no space) is not recognised as the Hive SET command",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 232,
+            "trigger": "`set;` in the SQL client, which passes the ';' through (as the comment at line 250 says).",
+            "wrong_behavior": "The token \"set;\" matches no HiveCommand, so the statement falls back to Flink and yields a Flink SetOperation. It lists only Flink config, while `set` or `set ;` lists Hive, hivevar, env and system variables.",
+            "evidence": "HiveParser.java:232-233 splits on whitespace only and calls HiveCommand.find before any ';' stripping. The stripping at line 252 is never reached for this input.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Leading whitespace or comment bypasses Hive SET handling",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 232,
+            "trigger": "executeSql(\"  set hivevar:a=1\") or a statement that starts with a newline.",
+            "wrong_behavior": "split yields \"\" as the first token, so no command is found. The statement falls back to Flink, which sets a Flink config key named \"hivevar:a\", and no Hive variable is defined.",
+            "evidence": "HiveParser.java:232-233 does not trim before splitting. SetOperationParseStrategy.java:44 does trim and accepts the fallback.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 13972,
+        "cache_read_input_tokens": 472977,
+        "cache_creation_input_tokens": 59160,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 13972,
+            "cacheReadInputTokens": 472977,
+            "cacheCreationInputTokens": 59160,
+            "webSearchRequests": 0,
+            "costUSD": 0.42369369999999995,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5185,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 59160,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.42369369999999995,
+        "estimated_cost_usd": null,
+        "duration_s": 90.351
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The option default is one static HashMap, TableConfig.get and Configuration.get return that instance, HiveSetProcessor.setVariable puts into it, and nothing ever sets HIVE_VARIABLES in a TableConfig."
+          },
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "The new check throws for every HiveCommand except SET and RESET, and it runs before processCmd, whose HiveASTParseException fallback to super.parse used to produce AddJarOperation. ADD is a HiveCommand. The RELOAD FUNCTION part is not included, see contracts-C4."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "CliClient.validate allows SetOperation but not HiveSetOperation in INITIALIZATION mode, and prefixed SET statements now return HiveSetOperation."
+          },
+          {
+            "ids": [
+              "contracts-C4"
+            ],
+            "decision": "drop",
+            "reason": "TOK_RELOADFUNCTION appears only in the grammar and in DDL_NODES. HiveParserDDLSemanticAnalyzer has no case for it, so the statement did not work before this commit either."
+          },
+          {
+            "ids": [
+              "contracts-C5"
+            ],
+            "decision": "report",
+            "reason": "HiveParser.parse passes the statement unchanged to processCmd, and the hiveVariables field added to HiveParser is never read. In a string literal the unresolved reference silently gives wrong results."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "The 'x=' branch takes the substring without trim, while the 'x=y' branch trims. The wrong key is stored silently."
+          },
+          {
+            "ids": [
+              "runtime-C2"
+            ],
+            "decision": "report",
+            "reason": "HiveSetProcessor uses the thread-local Hive.get client. HiveCatalog.open creates its own client, and HiveParserSessionState.close calls Hive.closeCurrent() after each non-SET statement."
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "decision": "drop",
+            "reason": "RESET is explicitly delegated at HiveParser.java:240 to Flink's ResetOperation, whose scope is the Flink session config, and the existing test asserts that. This is a deliberate scope choice, and values can be overwritten with another SET."
+          },
+          {
+            "ids": [
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "The trim happens before the ';' is removed and is not repeated, so '-v ' and 'hivevar:a ' are used as variable names."
+          },
+          {
+            "ids": [
+              "statements-C6",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "Both come from splitting the raw statement before trimming it and removing the ';'. SQL client input keeps the ';', and the gateway executor does not trim, so both inputs reach the Flink SET fallback."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dialect switch rebuilds both parser and executor, as both specialists traced in PlannerBase.getDialectFactory."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "CliClient.callOperation and the gateway OperationExecutor both end in an else branch that runs executeInternal, which calls the extended executor first."
+          },
+          {
+            "ids": [
+              "contracts-D3"
+            ],
+            "decision": "drop",
+            "reason": "HiveCommand.find returns null when the second token is 'role' or 'from', so these statements still reach the Hive parser."
+          },
+          {
+            "ids": [
+              "contracts-D4"
+            ],
+            "decision": "drop",
+            "reason": "Only Hive 2.3.x and 3.1.x are supported, and no incompatibility was found."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Hive variables are stored in a static default map shared by all sessions in the JVM",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveInternalOptions.java",
+            "line": 33,
+            "failure": "Nothing ever sets HIVE_VARIABLES in a TableConfig, so `tableConfig.get(HIVE_VARIABLES)` always returns the single `new HashMap<>()` held by the static ConfigOption, and `set hivevar:` puts into that instance. With two TableEnvironments or SQL gateway sessions in one JVM, session A's `set hivevar:a=1` is visible in session B, is substituted into B's `set hiveconf:x=${hivevar:a}`, and can be overwritten by B. The variables also outlive the session. Concurrent `set hivevar:` and `set` calls mutate and iterate an unsynchronized HashMap, which can throw ConcurrentModificationException.",
+            "fix": "Keep the variables per session. Use an immutable empty default, and on `set hivevar:` write an updated copy of the map into the session's own TableConfig, reading it from there on each use. Make sure the value survives the gateway and SQL client creating a new TableEnvironment."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ADD JAR no longer works in the Hive dialect",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 242,
+            "failure": "With the Hive dialect and a HiveCatalog, `ADD JAR '/path/udf.jar'` in the SQL client now throws \"The Hive command ADD is not supported.\". `HiveCommand.find` matches ADD, and the new code throws for every command except SET and RESET. Before this commit the statement failed Hive AST parsing, fell back to `super.parse` in processCmd, and produced an AddJarOperation that CliClient executes.",
+            "fix": "Delegate ADD to `super.parse(statement)`, or return Optional.empty() for commands Flink can parse, so that the existing fallback still applies. Throw only if that parse fails."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "SQL client init files reject Hive-prefixed SET statements",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 292,
+            "failure": "An init file (`sql-client -i init.sql`) that switches to the Hive dialect with a HiveCatalog and then runs `set hivevar:a=1;` or `set hiveconf:k=v;` now fails with \"Unsupported operation in sql init file\". processSetCmd returns a HiveSetOperation, which is not a SetOperation and is not in the list that CliClient.validate allows in INITIALIZATION mode (CliClient.java:385-398). Before this commit these statements became a SetOperation and were accepted, and an init file is the natural place to set such variables.",
+            "fix": "Allow the Hive set operation in CliClient.validate for INITIALIZATION mode, for example through a marker type in flink-table-api-java that HiveSetOperation implements, since the client cannot depend on the connector class."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Variables set with `set hivevar:` are never substituted into SQL statements",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 197,
+            "failure": "After `set hivevar:dt=2022-07-01`, the query `select * from t where dt='${hivevar:dt}'` compares against the literal text `${hivevar:dt}` and silently returns no rows. Used as an identifier, the reference causes a parse error. HiveParser loads `hiveVariables` but never reads it, and parse() passes the raw statement to processCmd. VariableSubstitution is applied only to the values of later SET commands, whereas Hive substitutes variables in every statement.",
+            "fix": "In parse(), before processCmd, run the statement through `new VariableSubstitution(() -> hiveVariables).substitute(hiveConf, statement)`. If this is planned as a follow-up, reject or warn on unresolved `${hivevar:...}` references until then."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "`set metaconf:` is applied to a temporary Hive client and then lost",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveSetProcessor.java",
+            "line": 71,
+            "failure": "`set metaconf:key=value` returns OK but sets the value on the thread-local `Hive.get(hiveConf)` client, while HiveCatalog talks to the metastore through its own client created in HiveCatalog.open(). With a remote metastore the catalog's connection therefore never sees the setting. The next non-SET Hive statement ends in HiveParserSessionState.close(), which calls Hive.closeCurrent(), so the client that held the value is closed as well. The test reads the value back immediately on the same thread and does not notice this.",
+            "fix": "Apply and read metaconf values through the HiveCatalog's own metastore client (setMetaConf/getMetaConf on the wrapped IMetaStoreClient) instead of `Hive.get(hiveConf)`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "`set;` and SET with leading whitespace bypass the Hive SET handling",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 232,
+            "failure": "The raw statement is split on whitespace before it is trimmed or its ';' is removed. The SQL client passes the ';' through, so `set;` gives the token \"set;\", which matches no HiveCommand. It falls back to Flink's SetOperation and lists only Flink options instead of the Hive, hivevar, env and system variables. A statement with a leading space or newline gives \"\" as first token, so in the SQL gateway `\\nset hivevar:a=1` silently sets a Flink option named `hivevar:a` instead of the Hive variable.",
+            "fix": "At the start of tryProcessHiveNonSqlStatement, trim the statement, remove a trailing ';' and trim again. Use that string for the split and for processSetCmd."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Space before the trailing ';' becomes part of the SET argument",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 254,
+            "failure": "For `set -v ;` or `set hivevar:a ;`, processSetCmd trims first and then removes the ';', which leaves \"-v \" or \"hivevar:a \". The check `equals(\"-v\")` fails, so `set -v ;` looks up a variable named \"-v \" and prints that it is undefined. `set hivevar:a ;` reports an existing variable as undefined.",
+            "fix": "Trim again after removing the ';': `nwcmd = nwcmd.substring(0, nwcmd.length() - 1).trim();`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "`set key =` stores the key with a trailing space",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParser.java",
+            "line": 268,
+            "failure": "For `set hivevar:a =` or `set hiveconf:foo =`, the `x=` branch takes everything before '=' without trimming, unlike the `x=y` branch. The empty value is stored under \"a \" or \"foo \". The command returns OK, but the intended variable keeps its old value and a second entry with a trailing space is created.",
+            "fix": "Trim the key in this branch too: `part[0] = nwcmd.substring(0, nwcmd.length() - 1).trim();`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9539,
+        "cache_read_input_tokens": 261091,
+        "cache_creation_input_tokens": 63061,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10181,
+            "cacheReadInputTokens": 261091,
+            "cacheCreationInputTokens": 63061,
+            "webSearchRequests": 0,
+            "costUSD": 0.7603662,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3631,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 63061,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7603662,
+        "estimated_cost_usd": null,
+        "duration_s": 264.39
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:16:50.421641+00:00"
+}

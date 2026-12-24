@@ -1,0 +1,848 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36125",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "01560a154fba41af4a9354da2588f78ea98089b7",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] File returned for reuse is closed (and possibly deleted) while it stays in the pool\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java:97`\n\n- **Failure:** On a normal return with no file pooled for the key, `putIfAbsent` returns null, so `current != physicalFile` is true and the file just pooled is closed. `PhysicalFile.close()` sets the output stream to null and also deletes the file if no logical file references it. The next `getOrCreatePhysicalFileForCheckpoint` for that key hands out this closed file, so the writer gets a null stream and files are never merged. `testCreateAndReuseFiles` misses this because it compares files only by path.\n- **Fix:** Close only when another file already occupies the slot: `if (current != null && current != physicalFile)`. Also assert in the test that the reused file is still open.\n\n## 2. [MAJOR] File is put into the reuse pool before it is synced\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java:87`\n\n- **Failure:** Thread A publishes the file under the lock, but calls `os.sync()` and possibly `close()` after releasing it. EXCLUSIVE files share one key across subtasks, so thread B can take the file in between and write while A syncs, or currently closes, the same stream. B's write can then fail. If `sync()` throws, the broken file also stays in the pool for reuse, and a file that lost the `putIfAbsent` is never closed.\n- **Fix:** Sync the stream before calling `putIfAbsent`, and close the file instead of pooling it if the sync fails.\n\n## 3. [MAJOR] initFileSystem marks itself initialized before the exclusive directory exists\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java:119`\n\n- **Failure:** `fileSystemInitiated` is set before `createManagedDirectory`, which throws on a filesystem error, and before `managedExclusiveStateDir` is assigned. After one transient failure, every later call for the same paths returns successfully while `managedExclusiveStateDir` stays null. All EXCLUSIVE file creation then fails with an IOException for the manager's lifetime. The method is also unsynchronized although it is called once per subtask on a shared manager, so a concurrent second caller can return before the directory is set.\n- **Fix:** Set `fileSystemInitiated = true` as the last statement, after `managedExclusiveStateDir` is assigned, and make the method `synchronized`.\n\n## 4. [MAJOR] Logical file offset and length are int, but merged files can exceed 2 GiB\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/LogicalFile.java:73`\n\n- **Failure:** Many state segments are merged into one physical file, and `WithinCheckpointFileMergingSnapshotManager` states that there is no file size limit. Once a segment starts beyond 2 GiB, or is itself larger than that, `startOffset` or `length` cannot hold the value. Stream positions and `PhysicalFile.size` are long, so a caller has to narrow them and would record a wrapped offset that points restore at the wrong bytes.\n- **Fix:** Use `long` for `startOffset` and `length` in `LogicalFile` (fields, constructor, getters) and in `FileMergingSnapshotManagerBase#createLogicalFile`.\n\n## 5. [MINOR] Pooled files are never released, and close() does nothing\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java:336`\n\n- **Failure:** `writablePhysicalFilePool` is keyed by checkpoint id, and an entry is removed only by another get for the same checkpoint. The last file returned for each checkpoint and key therefore stays in the map forever, and `close()` does not drain it. Once the pool condition is fixed so that pooled files stay open, each entry also holds an open output stream. Those files are never closed, so they are not deleted even when their reference count reaches 0.\n- **Fix:** Override `close()` in `WithinCheckpointFileMergingSnapshotManager` to close and clear all pooled files. Also release a checkpoint's entries when it ends, or add an explicit TODO for that to the checkpoint notification follow-up.",
+  "review_usage": {
+    "input_tokens": 18,
+    "output_tokens": 26114,
+    "cache_read_input_tokens": 332846,
+    "cache_creation_input_tokens": 151138,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 20560,
+        "cacheReadInputTokens": 258522,
+        "cacheCreationInputTokens": 111682,
+        "webSearchRequests": 0,
+        "costUSD": 0.6782082,
+        "thinkingTokens": 7835,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 111682
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 4,
+        "outputTokens": 5554,
+        "cacheReadInputTokens": 74324,
+        "cacheCreationInputTokens": 39456,
+        "webSearchRequests": 0,
+        "costUSD": 0.4416087999999999,
+        "thinkingTokens": 2268,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 39456
+      }
+    },
+    "reported_cost_usd": 1.1198169999999998,
+    "estimated_cost_usd": null,
+    "duration_s": 95.524
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.98,
+    "matched_excerpt": "",
+    "reasoning": "The real bug is a race in LogicalFile's discard logic. A plain `boolean discarded` is checked and then set without atomicity, so concurrent calls can discard the same logical file twice. The fix uses `AtomicBoolean.compareAndSet`.\n\nNone of the five findings mentions the discard path, the `discarded` flag, or a duplicate discard or reference-count decrement. The only LogicalFile finding (#4) is about `int` offset and length overflow, which is unrelated. The other concurrency findings concern PhysicalFile pooling, syncing and filesystem initialization, not logical file discard.\n\nOn noise, #5 is counted as likely noise: it is a minor cleanup concern that partly depends on follow-up work the review itself acknowledges. The other findings describe concrete failure mechanisms, though they cannot be verified from the text alone.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 698,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2768,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 698,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2768,
+          "webSearchRequests": 0,
+          "costUSD": 0.0183341,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 238,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2768,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0183341,
+      "estimated_cost_usd": null,
+      "duration_s": 5.297
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "38253062f903",
+  "scoring_hash": "f4748435f6c5",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FileMergingSnapshotManager (interface: initFileSystem, registerSubtaskForSharedStates, getManagedDir)",
+            "checked": "Javadoc contracts (idempotent repeated init, deterministic paths) compared with the Base implementation. A grep for filemerging/FileMerging outside the package found no wiring in the shown output."
+          },
+          {
+            "location": "SubtaskKey constructors, getManagedDirName, equals, hashCode, toString",
+            "checked": "TaskInfo getters and argument order are right; equals and hashCode cover the same three fields; the directory name is sanitized and deterministic."
+          },
+          {
+            "location": "FileMergingSnapshotManagerBase constructor and fields",
+            "checked": "Field visibility and thread-safety: the init flag and directory fields are plain, non-volatile."
+          },
+          {
+            "location": "Base.initFileSystem",
+            "checked": "Idempotency contract, ordering of flag versus directory creation, and failure path (concern)."
+          },
+          {
+            "location": "Base.registerSubtaskForSharedStates",
+            "checked": "The containsKey/put race only repeats an idempotent mkdirs; the directory is under sharedStateDir as in the documented layout."
+          },
+          {
+            "location": "Base.createLogicalFile",
+            "checked": "Argument order matches the LogicalFile constructor; int offset and length types (concern)."
+          },
+          {
+            "location": "Base.createPhysicalFile / updateFileCreationMetrics / generatePhysicalFilePath",
+            "checked": "Compared with FsCheckpointStateOutputStream.createStream: same 10-attempt entropy-aware NO_OVERWRITE loop; null directory is handled."
+          },
+          {
+            "location": "Base.deletePhysicalFile",
+            "checked": "Runs on ioExecutor; the builder defaults it to Runnable::run; non-recursive delete of a single file."
+          },
+          {
+            "location": "Base abstract get/return methods and getManagedDir",
+            "checked": "Javadoc contract of return (close only if no longer reused) compared with the implementation (concern)."
+          },
+          {
+            "location": "Base.shouldSyncAfterClosingLogicalFile",
+            "checked": "Always returns true; no other contract depends on it."
+          },
+          {
+            "location": "Base.createManagedDirectory",
+            "checked": "Compared with FsCheckpointStorageAccess.initializeBaseLocationsForCheckpoint mkdirs handling (concern)."
+          },
+          {
+            "location": "Base.close",
+            "checked": "Closeable implementation releases nothing (concern)."
+          },
+          {
+            "location": "FileMergingSnapshotManagerBuilder constructor, setIOExecutor, build",
+            "checked": "Null executor falls back to synchronous execution as documented; constructor argument order is right."
+          },
+          {
+            "location": "LogicalFileId (constructor, getFilePath, generateRandomId)",
+            "checked": "UUID-backed StringBasedID; no conflicting consumer."
+          },
+          {
+            "location": "LogicalFile constructor, accessors, advanceLastCheckpointId, discardWithCheckpointId, equals, hashCode",
+            "checked": "Ref count is incremented once and decremented once when called sequentially; equals and hashCode are consistent; int sizes (concern)."
+          },
+          {
+            "location": "PhysicalFileDeleter, PhysicalFile constructor, getOutputStream, incRefCount, decRefCount",
+            "checked": "Deleter signature matches the method reference; a null stream means closed."
+          },
+          {
+            "location": "PhysicalFile.deleteIfNecessary, close, innerClose, isOpen, isDeleted",
+            "checked": "Deletion requires closed and zero refs. A failed stream close leaves the stream set, and a later deleteIfNecessary handles it."
+          },
+          {
+            "location": "PhysicalFile incSize, getSize, getRefCount, getFilePath, getScope, toString",
+            "checked": "Plain accessors."
+          },
+          {
+            "location": "PhysicalFile.equals",
+            "checked": "No matching hashCode (concern)."
+          },
+          {
+            "location": "WithinCheckpointFileMergingSnapshotManager constructor and getOrCreatePhysicalFileForCheckpoint",
+            "checked": "Pool key uses the dummy subtask for exclusive scope; createPhysicalFile receives the real key and scope."
+          },
+          {
+            "location": "WithinCheckpointFileMergingSnapshotManager.returnPhysicalFileForNextReuse",
+            "checked": "putIfAbsent return value semantics and publish-before-sync ordering (concern)."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Returning a file to an empty pool slot closes it (and can delete it) while it stays pooled",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 97,
+            "trigger": "returnPhysicalFileForNextReuse(key, cp, f) when the pool has no entry for (cp, key, scope). This is the normal first return.",
+            "wrong_behavior": "putIfAbsent returns null on successful insert, so `current != physicalFile` is true and the file is closed. With zero logical-file refs it is also deleted. The pool keeps it, and the next getOrCreate returns a closed file with a null output stream, possibly already deleted. No file is ever reused for writing. The condition should be `current != null && current != physicalFile`.",
+            "evidence": "WithinCheckpointFileMergingSnapshotManager.java:86-98; PhysicalFile.close/innerClose sets closed=true and outputStream=null, then calls deleteIfNecessary. The test only compares file5 to file1 by path, so it does not notice.",
+            "confidence": 0.98
+          },
+          {
+            "title": "initFileSystem marks itself initialized before setup completes and is unsynchronized",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 128,
+            "trigger": "(a) createManagedDirectory throws, for example on a transient FS error, and a later subtask or retry calls initFileSystem with the same paths. (b) Two subtask threads of the shared manager call initFileSystem concurrently.",
+            "wrong_behavior": "(a) The later call returns early successfully, but managedExclusiveStateDir stays null for the manager's lifetime, so every EXCLUSIVE createPhysicalFile throws 'directory may have not been created'. (b) The second caller can return before managedExclusiveStateDir is assigned, or both can pass the flag check. The interface says it may be called several times (once per subtask) and must be idempotent.",
+            "evidence": "FileMergingSnapshotManagerBase.java:113-138: fileSystemInitiated=true at line 128, directory creation and assignment at 135-137; no synchronized or volatile.",
+            "confidence": 0.75
+          },
+          {
+            "title": "close() releases nothing, so pooled open streams and files leak",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 336,
+            "trigger": "A file is left in writablePhysicalFilePool (for example after the return bug is fixed, every checkpoint's pooled file), then the checkpoint ends or the manager is closed.",
+            "wrong_behavior": "The FSDataOutputStream is never closed and unreferenced files are never deleted. Neither the base nor WithinCheckpointFileMergingSnapshotManager drains the pool, and no per-checkpoint cleanup exists yet (FLINK-32075 TODO only mentions logical-file deletion).",
+            "evidence": "FileMergingSnapshotManagerBase.java:335-336 is empty; WithinCheckpointFileMergingSnapshotManager does not override close. No production caller wires the manager in yet.",
+            "confidence": 0.45
+          },
+          {
+            "title": "A file is published to the reuse pool before it is synced",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 86,
+            "trigger": "Thread A returns file f. Before A calls os.sync(), thread B (EXCLUSIVE scope is shared across subtasks) removes f via getOrCreatePhysicalFileForCheckpoint and starts writing, or returns and closes it.",
+            "wrong_behavior": "A syncs, and under the current condition closes, a stream B is concurrently using. This gives write failures or truncated state.",
+            "evidence": "putIfAbsent is inside the lock at lines 85-87; sync and close at lines 90-99 are outside it.",
+            "confidence": 0.7
+          },
+          {
+            "title": "createManagedDirectory ignores a false return from mkdirs",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 320,
+            "trigger": "A FileSystem whose mkdirs returns false instead of throwing (permissions or remote FS failure).",
+            "wrong_behavior": "It logs 'Created a directory' and records the managed dir as usable, and the failure surfaces later or not at all. The sibling FsCheckpointStorageAccess.initializeBaseLocationsForCheckpoint throws IOException on false.",
+            "evidence": "FileMergingSnapshotManagerBase.java:319-321 versus FsCheckpointStorageAccess.initializeBaseLocationsForCheckpoint.",
+            "confidence": 0.45
+          },
+          {
+            "title": "PhysicalFile overrides equals without hashCode",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/PhysicalFile.java",
+            "line": 190,
+            "trigger": "Two PhysicalFile instances with the same filePath used in a HashSet or HashMap.",
+            "wrong_behavior": "They are equal but have different identity hash codes, so lookup, removal and dedup fail. No current production code hashes them.",
+            "evidence": "PhysicalFile.java defines equals (filePath) and no hashCode.",
+            "confidence": 0.5
+          },
+          {
+            "title": "LogicalFile offsets and lengths are int although files have no size limit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/LogicalFile.java",
+            "line": 75,
+            "trigger": "A state segment or merged physical file exceeding 2 GiB (WITHIN mode states it has no file size limit).",
+            "wrong_behavior": "The offset or length cannot be represented; a caller casting from the long stream position would get negative or wrapped values. PhysicalFile.size is long and existing state handles use long sizes.",
+            "evidence": "LogicalFile.java startOffset and length are int; createLogicalFile takes int; PhysicalFile.size is AtomicLong.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 7458,
+        "cache_read_input_tokens": 122299,
+        "cache_creation_input_tokens": 40493,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 7458,
+            "cacheReadInputTokens": 122299,
+            "cacheCreationInputTokens": 40493,
+            "webSearchRequests": 0,
+            "costUSD": 0.2487939,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2754,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 40493,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2487939,
+        "estimated_cost_usd": null,
+        "duration_s": 48.824
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FileMergingSnapshotManager (interface, SubtaskKey ctor/getManagedDirName/equals/hashCode/toString)",
+            "checked": "SubtaskKey is immutable (final fields), safe as a concurrent map key and stable across attempts."
+          },
+          {
+            "location": "FileMergingSnapshotManagerBase fields/ctor",
+            "checked": "Thread visibility of the fileSystemInitiated, fs, dir and managedExclusiveStateDir fields; none is volatile or locked."
+          },
+          {
+            "location": "Base.initFileSystem",
+            "checked": "Concurrent subtask calls and a failure half way through; see concerns."
+          },
+          {
+            "location": "Base.registerSubtaskForSharedStates",
+            "checked": "Check-then-act on ConcurrentHashMap only repeats an idempotent mkdirs; a failure leaves no map entry, so a retry works."
+          },
+          {
+            "location": "Base.createLogicalFile",
+            "checked": "Ref count increment is atomic."
+          },
+          {
+            "location": "Base.createPhysicalFile / updateFileCreationMetrics / generatePhysicalFilePath",
+            "checked": "Retry loop with a fresh UUID each attempt; the stream is handed to PhysicalFile on success."
+          },
+          {
+            "location": "Base.deletePhysicalFile / physicalFileDeleter",
+            "checked": "Runs on ioExecutor, inline by default; failures are logged only. No further state depends on it."
+          },
+          {
+            "location": "Base abstract get/return, getManagedDir, shouldSyncAfterClosingLogicalFile",
+            "checked": "getManagedDir returns null before registration, and createPhysicalFile turns that into an IOException."
+          },
+          {
+            "location": "Base.createManagedDirectory",
+            "checked": "Restart reuses an existing directory; failure throws, which interacts with the init flag (see concerns)."
+          },
+          {
+            "location": "Base.close",
+            "checked": "Empty body; pooled open streams are not released (see concerns)."
+          },
+          {
+            "location": "FileMergingSnapshotManagerBuilder",
+            "checked": "A null executor falls back to inline execution; no resources owned."
+          },
+          {
+            "location": "LogicalFile (LogicalFileId, ctor, accessors, equals/hashCode)",
+            "checked": "Ctor increments the ref count once; the accessors are trivial."
+          },
+          {
+            "location": "LogicalFile.advanceLastCheckpointId / discardWithCheckpointId",
+            "checked": "Unsynchronized mutable state; see concerns."
+          },
+          {
+            "location": "PhysicalFile ctor, incRefCount, decRefCount, size accessors",
+            "checked": "Counters are atomic; decRefCount's check-then-decrement is only reachable through LogicalFile discard."
+          },
+          {
+            "location": "PhysicalFile.deleteIfNecessary / close / innerClose / isOpen / isDeleted",
+            "checked": "Lock coverage and behavior when close fails; see concerns."
+          },
+          {
+            "location": "PhysicalFile equals/getters/toString",
+            "checked": "No time-dependent behavior."
+          },
+          {
+            "location": "WithinCheckpoint ctor / getOrCreatePhysicalFileForCheckpoint",
+            "checked": "Pool map is guarded by its monitor; file creation I/O happens under it; pool keys include checkpoint, subtask and scope."
+          },
+          {
+            "location": "WithinCheckpoint.returnPhysicalFileForNextReuse",
+            "checked": "putIfAbsent return value, publish-before-sync ordering and failure of sync; see concerns."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A successfully pooled file is immediately closed (and deleted if unreferenced)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 97,
+            "trigger": "returnPhysicalFileForNextReuse with no file pooled for the key, which is the normal first return.",
+            "wrong_behavior": "putIfAbsent returns null, so `current != physicalFile` is true and the file just put into the pool is closed. If it has no logical files it is also deleted. The next getOrCreate for that key returns a closed file with a null output stream, so writes fail and no reuse happens. When a different file is already pooled, the condition is also true, so every return closes the file except a double return of the same object.",
+            "evidence": "WithinCheckpointFileMergingSnapshotManager.java:85 (putIfAbsent), :97-98 (close); PhysicalFile.close/innerClose set closed=true and outputStream=null, then deleteIfNecessary deletes at refcount 0. testCreateAndReuseFiles only compares paths (file5 equals file1), so it does not notice.",
+            "confidence": 0.99
+          },
+          {
+            "title": "initFileSystem marks itself initialized before initialization completes and is unsynchronized",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 134,
+            "trigger": "(a) createManagedDirectory throws on a transient filesystem error on the first call. (b) Two subtasks of the task, sharing the manager, call initFileSystem concurrently.",
+            "wrong_behavior": "(a) fileSystemInitiated stays true, so every later call returns early. The exclusive directory is never created and managedExclusiveStateDir stays null, so all EXCLUSIVE file creation fails with IOException for the manager's lifetime. (b) The second caller returns while managedExclusiveStateDir is still null and can fail the same way, or both run the initialization with no visibility guarantees.",
+            "evidence": "FileMergingSnapshotManagerBase.java:118-143: the flag is set at :134, the directory is created at :142 and the field assigned at :143; no synchronized or volatile. The interface javadoc says it may be called several times and there is one manager per task, shared by its subtasks.",
+            "confidence": 0.8
+          },
+          {
+            "title": "File is published to the pool before the returning thread has finished syncing and closing it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 85,
+            "trigger": "Thread A returns a file (for EXCLUSIVE scope the pool is shared across subtasks). Before A reaches os.sync()/close(), thread B calls getOrCreate and takes it.",
+            "wrong_behavior": "A syncs and, with the current condition, closes the stream while B is writing to it, so B's write fails or its data is lost. Even with the null check fixed, A's sync runs concurrently with B's writes on a non-thread-safe stream. If sync throws, the broken file stays in the pool for reuse; a file that lost the putIfAbsent is never closed.",
+            "evidence": "WithinCheckpointFileMergingSnapshotManager.java:84-99: the pool insert is under the lock, while sync and close happen after the lock is released.",
+            "confidence": 0.8
+          },
+          {
+            "title": "close() releases nothing, so pooled physical files keep their streams open forever",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 336,
+            "trigger": "Files are left in writablePhysicalFilePool when a checkpoint ends (completes or aborts), or the manager is closed. This applies once the pool keeps files open, i.e. with the putIfAbsent condition fixed.",
+            "wrong_behavior": "Nothing removes entries for old checkpoint ids, and close() is empty. Output streams and file handles accumulate per checkpoint and are never closed, and unreferenced files are never deleted.",
+            "evidence": "FileMergingSnapshotManagerBase.java:335-336; WithinCheckpointFileMergingSnapshotManager has no override and only removes entries in getOrCreate for the same checkpoint id. The TODOs mention logical-file deletion (FLINK-32075), not closing pooled files.",
+            "confidence": 0.55
+          },
+          {
+            "title": "LogicalFile.discardWithCheckpointId is a non-atomic check-then-act",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/LogicalFile.java",
+            "line": 122,
+            "trigger": "Two threads discard the same logical file concurrently, e.g. subsume and abort notifications handled by different threads, or a discard racing with advanceLastCheckpointId.",
+            "wrong_behavior": "Both see discarded==false and both call decRefCount. The physical file's count drops twice, so a closed file can be deleted while another logical file still references it, losing checkpoint state.",
+            "evidence": "LogicalFile.java:121-126; discarded and lastUsedCheckpointID are plain fields with no lock. No production caller exists yet (FLINK-32075).",
+            "confidence": 0.35
+          },
+          {
+            "title": "PhysicalFile.innerClose mutates closed/outputStream outside the monitor used by deleteIfNecessary",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/PhysicalFile.java",
+            "line": 163,
+            "trigger": "close() on one thread while another discards the last logical file (decRefCount -> deleteIfNecessary).",
+            "wrong_behavior": "closed=true is set before the stream is closed, so the discarding thread can close the same stream concurrently and delete the file mid-close. outputStream=null can also land between its null check and outputStream.close(), giving an NPE that leaves `deleted` false and the file on storage.",
+            "evidence": "PhysicalFile.java close/innerClose have no synchronization; deleteIfNecessary synchronizes on this and reads the non-volatile outputStream twice.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Physical file creation (remote I/O, up to 10 retries) runs under the shared pool lock",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 65,
+            "trigger": "Several subtasks request files at once while the DFS or object store is slow.",
+            "wrong_behavior": "All subtasks' get and return calls serialize behind one file creation, including pool hits for other keys. One hung create stalls every subtask's checkpoint.",
+            "evidence": "WithinCheckpointFileMergingSnapshotManager.java:64-69 calls createPhysicalFile inside synchronized(writablePhysicalFilePool); createPhysicalFile loops 10 times over fs.create.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Concurrent registerSubtaskForSharedStates double-creates a directory",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 148,
+            "reason": "The map is a ConcurrentHashMap and both threads put an equal Path. mkdirs is idempotent for an existing directory (LocalFileSystem.mkdirsInternal returns true), so the repeat has no effect."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 6440,
+        "cache_read_input_tokens": 68222,
+        "cache_creation_input_tokens": 32814,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 6440,
+            "cacheReadInputTokens": 68222,
+            "cacheCreationInputTokens": 32814,
+            "webSearchRequests": 0,
+            "costUSD": 0.2024862,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2351,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 32814,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2024862,
+        "estimated_cost_usd": null,
+        "duration_s": 43.1
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "FileMergingSnapshotManager: interface methods",
+            "checked": "Contracts (idempotent initFileSystem, IAE on changed paths, getManagedDir) compared with the implementation."
+          },
+          {
+            "location": "SubtaskKey constructors",
+            "checked": "Index and parallelism are taken from the right TaskInfo getters; hash fields are consistent."
+          },
+          {
+            "location": "SubtaskKey.getManagedDirName",
+            "checked": "Traced the format and regex; the digits depend on the default locale."
+          },
+          {
+            "location": "SubtaskKey.equals/hashCode/toString",
+            "checked": "All identity fields are compared and the cached hash is consistent."
+          },
+          {
+            "location": "FileMergingSnapshotManagerBase constructor and fields",
+            "checked": "Visibility and thread-safety of the fields; the shared-dir map is concurrent."
+          },
+          {
+            "location": "initFileSystem",
+            "checked": "First call, repeat call, concurrent call and a failing mkdir."
+          },
+          {
+            "location": "registerSubtaskForSharedStates",
+            "checked": "Check-then-put is idempotent under races because the put value is identical."
+          },
+          {
+            "location": "createLogicalFile",
+            "checked": "Types of offset and length; the refcount is incremented by the constructor."
+          },
+          {
+            "location": "createPhysicalFile",
+            "checked": "Null dir, the retry loop, NO_OVERWRITE and the entropy-processed path."
+          },
+          {
+            "location": "updateFileCreationMetrics / generatePhysicalFilePath",
+            "checked": "Log only; UUID file name under the given dir."
+          },
+          {
+            "location": "deletePhysicalFile",
+            "checked": "Non-recursive delete on the executor; IOException is logged."
+          },
+          {
+            "location": "abstract method declarations",
+            "checked": "Reuse contract compared with the subclass."
+          },
+          {
+            "location": "getManagedDir",
+            "checked": "SHARED returns null if unregistered; EXCLUSIVE returns the shared TM dir."
+          },
+          {
+            "location": "shouldSyncAfterClosingLogicalFile",
+            "checked": "Always returns true."
+          },
+          {
+            "location": "createManagedDirectory",
+            "checked": "Existing dir, existing file, missing path; FileNotFoundException handling."
+          },
+          {
+            "location": "FileMergingSnapshotManagerBase.close",
+            "checked": "No-op while the pool holds open streams."
+          },
+          {
+            "location": "Builder constructor/setIOExecutor/build",
+            "checked": "A null executor falls back to Runnable::run."
+          },
+          {
+            "location": "LogicalFileId",
+            "checked": "StringBasedID equality and hash; random UUID."
+          },
+          {
+            "location": "LogicalFile constructor and getters",
+            "checked": "Fields are assigned correctly and the refcount is incremented."
+          },
+          {
+            "location": "advanceLastCheckpointId",
+            "checked": "Monotonic update."
+          },
+          {
+            "location": "discardWithCheckpointId",
+            "checked": "Boundary >=, repeat calls, and the order of decrement and flag."
+          },
+          {
+            "location": "LogicalFile.hashCode/equals",
+            "checked": "Both are based on fileId and consistent."
+          },
+          {
+            "location": "PhysicalFile constructor, getOutputStream, incRefCount",
+            "checked": "A null stream means closed."
+          },
+          {
+            "location": "decRefCount",
+            "checked": "Precondition, decrement, then delete check."
+          },
+          {
+            "location": "deleteIfNecessary",
+            "checked": "Open, deleted and refcount conditions; a failing stream close."
+          },
+          {
+            "location": "PhysicalFile.close/innerClose/isOpen",
+            "checked": "Idempotence, a failing close, and synchronization against deleteIfNecessary."
+          },
+          {
+            "location": "incSize/getSize/getRefCount/isDeleted/getFilePath/getScope",
+            "checked": "Plain accessors."
+          },
+          {
+            "location": "PhysicalFile.equals/toString",
+            "checked": "equals has no matching hashCode."
+          },
+          {
+            "location": "WithinCheckpoint constructor and getOrCreatePhysicalFileForCheckpoint",
+            "checked": "Key construction and the remove-or-create logic under the lock."
+          },
+          {
+            "location": "returnPhysicalFileForNextReuse",
+            "checked": "putIfAbsent return value, ordering of sync and close relative to publication."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A file returned to an empty pool slot is immediately closed (and deleted if it has no references)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 97,
+            "trigger": "Any normal return: get a file, call returnPhysicalFileForNextReuse when no file is pooled for the key.",
+            "wrong_behavior": "putIfAbsent returns null on successful insertion, so `current != physicalFile` is true and physicalFile.close() runs while the file stays in the pool. The next getOrCreate hands out a closed file whose getOutputStream() is null. With refcount 0, close() also deletes it from storage. Reuse never works; a writer gets an NPE or writes to a deleted file. The condition should be `current != null && current != physicalFile`.",
+            "evidence": "WithinCheckpointFileMergingSnapshotManager.java:86-99; PhysicalFile.close() calls innerClose (sets outputStream = null) then deleteIfNecessary. The test asserts file5 equals file1 by path only, so it does not notice.",
+            "confidence": 0.99
+          },
+          {
+            "title": "initFileSystem publishes 'initialized' before the exclusive dir is set and is not synchronized",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 141,
+            "trigger": "(a) createManagedDirectory throws on the first call (transient IOException, or the path is a file), and another subtask or a retry calls initFileSystem again. (b) Two subtask threads call initFileSystem concurrently; the manager is shared by all subtasks of a task.",
+            "wrong_behavior": "fileSystemInitiated is already true, so the later call returns successfully while managedExclusiveStateDir is null. Every EXCLUSIVE createPhysicalFile then fails with 'directory may have not been created', permanently in case (a). Concurrent first calls can also both initialize, or see stale non-volatile fields.",
+            "evidence": "FileMergingSnapshotManagerBase.java:117-149: the flag is set at line 141 and managedExclusiveStateDir is assigned last, after mkdirs, with no synchronization. Callers do not exist yet, so the threading in (b) follows from the interface contract.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Returned file is published to the pool before it is synced (and closed)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 87,
+            "trigger": "Thread A returns a file; thread B (same key; EXCLUSIVE files share the DUMMY key across subtasks) calls getOrCreate after putIfAbsent but while A is still in os.sync().",
+            "wrong_behavior": "B takes the file and writes while A syncs the same unsynchronized stream. With the current condition, A then closes it under B. If sync throws, the unsynced file also stays pooled for reuse.",
+            "evidence": "Lines 86-99: putIfAbsent inside the lock at 87, with sync and close outside it.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Pooled physical files are never closed; manager close() is a no-op",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 336,
+            "trigger": "Once the reuse condition is fixed: files returned for a checkpoint remain in writablePhysicalFilePool after the checkpoint ends or the manager closes.",
+            "wrong_behavior": "Open output streams and map entries accumulate per checkpoint. The files are never closed, so they are never deleted even at refcount 0. There are no callers yet, and FLINK-32075 may be intended to cover part of this.",
+            "evidence": "close() is `{}` at line 336; only getOrCreate removes pool entries.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Logical file offset and length are int although physical files have no size limit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/LogicalFile.java",
+            "line": 79,
+            "trigger": "A segment starting beyond 2 GiB in a reused physical file, or a single state segment larger than 2 GiB.",
+            "wrong_behavior": "Offset or length cannot be represented; a caller casting from the long stream position would truncate or go negative, giving wrong restore ranges.",
+            "evidence": "LogicalFile.java:76-91 and createLogicalFile use int, while PhysicalFile.size is AtomicLong. The WithinCheckpoint constructor comments that there is no file size limit.",
+            "confidence": 0.5
+          },
+          {
+            "title": "PhysicalFile overrides equals without hashCode",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/PhysicalFile.java",
+            "line": 193,
+            "trigger": "Two PhysicalFile instances with the same path used in a HashSet or HashMap.",
+            "wrong_behavior": "They are equal but hash differently, so lookups and deduplication fail. No such use exists in this commit.",
+            "evidence": "PhysicalFile.java:193-203 defines equals and the class has no hashCode.",
+            "confidence": 0.35
+          },
+          {
+            "title": "Managed directory names depend on the default locale",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManager.java",
+            "line": 148,
+            "trigger": "A JVM default locale with non-ASCII digits, such as ar-EG.",
+            "wrong_behavior": "String.format %d emits localized digits, which the regex replaces with '_', so different subtasks of one operator can map to the same shared directory.",
+            "evidence": "FileMergingSnapshotManager.java:148-149 calls String.format without Locale.ROOT, followed by replaceAll(\"[^a-zA-Z0-9\\\\-]\", \"_\").",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 6662,
+        "cache_read_input_tokens": 68001,
+        "cache_creation_input_tokens": 38375,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 6662,
+            "cacheReadInputTokens": 68001,
+            "cacheCreationInputTokens": 38375,
+            "webSearchRequests": 0,
+            "costUSD": 0.2269281,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2730,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 38375,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2269281,
+        "estimated_cost_usd": null,
+        "duration_s": 42.762
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: putIfAbsent returns null on a successful insert, so the condition at line 97 is true and the pooled file is closed, and deleted at refcount 0."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the flag is set at line 119, before createManagedDirectory (which can throw) and the assignment at line 127. The early return never repairs it. The interface promises repeated idempotent calls, one per subtask."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the insert at line 87 is under the lock, while sync and close run after its release. EXCLUSIVE files share one key across subtasks. This root cause remains after the null-check fix."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: entries are removed only by a get for the same checkpoint id, and close() is empty. Map entries already accumulate per checkpoint, and open streams will too once pooling works. The TODOs only cover deletion of logical files."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: offset and length are int, while the stream position and PhysicalFile.size are long and the manager states there is no file size limit. Merged files above 2 GiB are realistic."
+          },
+          {
+            "ids": [
+              "contracts-C5"
+            ],
+            "decision": "drop",
+            "reason": "The ignored return value is real, but the failure is not silent: the following create in createPhysicalFile fails with an IOException that carries the cause. LocalFileSystem.create also handles the parent directory itself."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "No code hashes PhysicalFile; the pool uses it only as a map value. This is hypothetical future misuse."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "drop",
+            "reason": "No code in the repository discards logical files concurrently. Discarding through checkpoint notifications is deferred to FLINK-32075, so no reachable interleaving could be shown."
+          },
+          {
+            "ids": [
+              "runtime-C6"
+            ],
+            "decision": "drop",
+            "reason": "The missing monitor is real, but the claimed leftover file is not: after an NPE in the discarding thread, close() itself calls deleteIfNecessary at line 158 and deletes the file. No concurrent discarding caller exists yet."
+          },
+          {
+            "ids": [
+              "runtime-C7"
+            ],
+            "decision": "drop",
+            "reason": "This is a performance concern only, with no wrong result. The TODO at the same place defers the pool redesign to FLINK-32076."
+          },
+          {
+            "ids": [
+              "statements-C7"
+            ],
+            "decision": "drop",
+            "reason": "Even if two subtasks map to the same directory in such a locale, physical files have random UUID names and nothing deletes or lists by directory, so there is no wrong behavior."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal confirmed: the map is concurrent, both threads put equal paths, and LocalFileSystem.mkdirs returns true for an existing directory."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "File returned for reuse is closed (and possibly deleted) while it stays in the pool",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 97,
+            "failure": "On a normal return with no file pooled for the key, `putIfAbsent` returns null, so `current != physicalFile` is true and the file just pooled is closed. `PhysicalFile.close()` sets the output stream to null and also deletes the file if no logical file references it. The next `getOrCreatePhysicalFileForCheckpoint` for that key hands out this closed file, so the writer gets a null stream and files are never merged. `testCreateAndReuseFiles` misses this because it compares files only by path.",
+            "fix": "Close only when another file already occupies the slot: `if (current != null && current != physicalFile)`. Also assert in the test that the reused file is still open."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "File is put into the reuse pool before it is synced",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/WithinCheckpointFileMergingSnapshotManager.java",
+            "line": 87,
+            "failure": "Thread A publishes the file under the lock, but calls `os.sync()` and possibly `close()` after releasing it. EXCLUSIVE files share one key across subtasks, so thread B can take the file in between and write while A syncs, or currently closes, the same stream. B's write can then fail. If `sync()` throws, the broken file also stays in the pool for reuse, and a file that lost the `putIfAbsent` is never closed.",
+            "fix": "Sync the stream before calling `putIfAbsent`, and close the file instead of pooling it if the sync fails."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "initFileSystem marks itself initialized before the exclusive directory exists",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 119,
+            "failure": "`fileSystemInitiated` is set before `createManagedDirectory`, which throws on a filesystem error, and before `managedExclusiveStateDir` is assigned. After one transient failure, every later call for the same paths returns successfully while `managedExclusiveStateDir` stays null. All EXCLUSIVE file creation then fails with an IOException for the manager's lifetime. The method is also unsynchronized although it is called once per subtask on a shared manager, so a concurrent second caller can return before the directory is set.",
+            "fix": "Set `fileSystemInitiated = true` as the last statement, after `managedExclusiveStateDir` is assigned, and make the method `synchronized`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Logical file offset and length are int, but merged files can exceed 2 GiB",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/LogicalFile.java",
+            "line": 73,
+            "failure": "Many state segments are merged into one physical file, and `WithinCheckpointFileMergingSnapshotManager` states that there is no file size limit. Once a segment starts beyond 2 GiB, or is itself larger than that, `startOffset` or `length` cannot hold the value. Stream positions and `PhysicalFile.size` are long, so a caller has to narrow them and would record a wrapped offset that points restore at the wrong bytes.",
+            "fix": "Use `long` for `startOffset` and `length` in `LogicalFile` (fields, constructor, getters) and in `FileMergingSnapshotManagerBase#createLogicalFile`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Pooled files are never released, and close() does nothing",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/filemerging/FileMergingSnapshotManagerBase.java",
+            "line": 336,
+            "failure": "`writablePhysicalFilePool` is keyed by checkpoint id, and an entry is removed only by another get for the same checkpoint. The last file returned for each checkpoint and key therefore stays in the map forever, and `close()` does not drain it. Once the pool condition is fixed so that pooled files stay open, each entry also holds an open output stream. Those files are never closed, so they are not deleted even when their reference count reaches 0.",
+            "fix": "Override `close()` in `WithinCheckpointFileMergingSnapshotManager` to close and clear all pooled files. Also release a checkpoint's entries when it ends, or add an explicit TODO for that to the checkpoint notification follow-up."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 5554,
+        "cache_read_input_tokens": 74324,
+        "cache_creation_input_tokens": 39456,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 5554,
+            "cacheReadInputTokens": 74324,
+            "cacheCreationInputTokens": 39456,
+            "webSearchRequests": 0,
+            "costUSD": 0.4416087999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2268,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 39456,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4416087999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 46.7
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:12:20.464506+00:00"
+}

@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-32708",
+  "subsystem": "network",
+  "split": "holdout",
+  "introducing_sha": "9c3c8afbd9325b5df8291bd831da2d9f8785b30a",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I've finished tracing the consumer, writer and input gate paths, and here is the review. I did this by reading the code; I ran no tests. I dropped one suspected lost-wakeup race in the scanner, because the later `notifyAvailable` makes the consumer watch the segment again.\n\n## BLOCKING\n\n**1. The consumer can read a segment that is still being written, silently losing data**\n`RemoteTierConsumerAgent.getNextBuffer` (the `readBuffer` call)\n\n- **Mechanism:** The agent calls `partitionFileReader.readBuffer` without checking the segment-finish marker, and the reader only checks that the file exists. `SegmentPartitionFileWriter` creates `seg-N` on the first flush and keeps appending until the segment is finished.\n- **Failure:** If a consumer running alongside the producer catches up to the writer, `channel.read` returns -1. The reader reports this as `END_OF_SEGMENT`, and `TieredStorageConsumerClient` moves on to segment N+1. The rest of segment N is never read. Catching a partly written header or payload instead causes a parse error or an `IOException`.\n- **Why the scanner doesn't prevent it:** It checks the marker before notifying, but `getNextBuffer` reads regardless of any notification.\n- **Fix:** Only open segment N once the finish marker shows an ID of at least N, for example through a method on the scanner. Otherwise watch the segment and return `Optional.empty()`.\n\n**2. Closing an input gate can kill the whole TaskManager**\n`RemoteStorageScanner.run` / `close`\n\n- **Mechanism:** `close()` calls `shutdownNow()`. If `run()` is in progress, it then reaches `start()`, and `schedule` throws `RejectedExecutionException`. Your `testStartAndClose` asserts exactly this exception. `catch (Throwable)` passes it to `FatalExitExceptionHandler`, which exits the JVM.\n- **Also affected:** An I/O call interrupted by `shutdownNow()` takes the same path through the `RuntimeException` wrappers.\n- **When:** A normal task finish or cancellation that overlaps a scan. The window includes remote filesystem calls, so it can be wide.\n- **Fix:** Keep a `volatile` closed flag, skip rescheduling once it is set, and ignore exceptions raised during shutdown.\n\n## MAJOR\n\n**3. Any remote storage error in the scanner is fatal to the JVM**\n`RemoteStorageScanner.run`, `scanMaxSegmentId`, `checkSegmentExist`\n\n- **Mechanism:** A temporary `IOException` from `exists` or `listStatus` (throttling, a network blip) becomes a `RuntimeException` and then a process exit. This takes down every task on the TaskManager, not just the affected one.\n- **Related:** `checkState(fileStatuses.length == 1)` does the same if the listing shows two marker files. That can happen where rename is not atomic, as on many object stores.\n- **Fix:** Log and retry on the next interval. For persistent failures, fail the consuming task rather than the process.\n\n**4. The file reader is never released**\n`RemoteTierConsumerAgent.close`\n\n- **Mechanism:** `close()` only stops the scanner and never calls `partitionFileReader.release()`. A task cancelled or failed partway through a segment leaves that remote input stream open in a long-lived TaskManager.\n- **Fix:** Call `release()` in `close()`. `SingleInputGate.close` can run while the task thread is still reading, and the reader uses a plain `HashMap`, so the two need to be synchronized.\n\n## MINOR\n\n**5. A new watch can wait up to 10 s before its first scan**\n`RemoteStorageScanner.run` / `watchSegment`\n\n- **Mechanism:** Idle or unsuccessful scans double the interval up to 10 s. `watchSegment` does not reset it or wake the scanner, so a consumer that has caught up can stall that long.\n- **Fix:** Consider a lower cap, or reset the interval when a new segment is watched.\n\n**6. The new test doesn't wait for its writes**\n`TieredStorageConsumerClientTest.testGetNextBufferFromRemoteTier`\n\n- **Mechanism:** `partitionFileWriter.write(...)` is asynchronous and its future is ignored, so reads can run before the files are complete. This makes the test flaky, partly for the reason in finding 1.\n- **Fix:** `partitionFileWriter.write(...).join()`, then release the writer. Also add a test where segment N exists without its finish marker.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 9869,
+    "cache_read_input_tokens": 315909,
+    "cache_creation_input_tokens": 65477,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 9869,
+        "cacheReadInputTokens": 315909,
+        "cacheCreationInputTokens": 65477,
+        "webSearchRequests": 0,
+        "costUSD": 0.3922129,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5487,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 65477,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3922129,
+    "estimated_cost_usd": null,
+    "duration_s": 66.558
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "If `run()` is in progress, it then reaches `start()`, and `schedule` throws `RejectedExecutionException`... `catch (Throwable)` passes it to `FatalExitExceptionHandler`, which exits the JVM.",
+    "reasoning": "Finding 2 describes the close/reschedule race exactly: shutdownNow followed by schedule throws RejectedExecutionException, which reaches the fatal exit handler. Finding 3 covers the rest of the ground truth: a transient IOException becomes a RuntimeException and exits the process with no retry, and the checkState on a single finish file can fail when the listing shows two markers.\n\nOf the six findings, none is clearly noise. Finding 1 (reading a segment still being written) and finding 4 (reader not released) are plausible concrete defects. Finding 5 (backoff delay of up to 10 s) is a minor latency and design remark, which I count as the one likely-noise item. Finding 6 (test not waiting for asynchronous writes) is a legitimate test flakiness issue.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 515,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2759,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 515,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2759,
+          "webSearchRequests": 0,
+          "costUSD": 0.0164681,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2759,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0164681,
+      "estimated_cost_usd": null,
+      "duration_s": 3.83
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "b7f1949e1ee8",
+  "scoring_hash": "4380228ef8a1",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:06:32.332630+00:00"
+}

@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-37976",
+  "subsystem": "table-runtime",
+  "split": "holdout",
+  "introducing_sha": "2d158168e397045a2034946b890f260c2933974a",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `2d158168`: [FLINK-37876] async execution controller for key-ordered mode\n\nI found two blocking bugs and one major one, all in the snapshot and recovery paths. Nothing in the diff wires the controller into an operator, so these should not affect running jobs yet. They will once an operator uses `pendingElements()` and `recovery()`.\n\n### BLOCKING\n\n**1. Recovered records are not counted in their epoch, so results can be lost and watermarks emitted early**\n`TableAsyncExecutionController.java`, `recovery()` / `submitRecord()`\n\n- **Mechanism:** when `getProperEpoch(watermark)` finds an epoch, `submitRecord` receives a non-null epoch and skips `epochManager.onRecord()`. That call is the only place `incrementCount()` happens, but `completeRecord` still decrements.\n- **Lost result:** on a fresh controller, call `recovery(r, Watermark(Long.MIN_VALUE), 0)`, which matches the initial epoch. Then call `submitWatermark(5)` before `r` completes.\n  - The epoch is closed with a count of 0, so it finishes immediately, emits watermark 5 and is popped.\n  - When `r` completes, its result goes into the popped epoch's queue, which is never drained again. The result is silently dropped and `r` stays in `finishedBuffer`.\n- **Negative count:** if `r` completes before the watermark, the count becomes -1. A later live record only brings it back to 0, so the next watermark overtakes that record and its result is lost the same way.\n- **Fix:** call `epoch.incrementCount()` when an existing epoch is supplied. Add a recovery test, since none of the new tests call `recovery()`.\n\n**2. `pendingElements()` modifies the live buffers and returns same-key records out of order**\n`RecordsBuffer.java`, `pendingElements()`\n\n- **Live state is modified:** `mergedMap.merge(key, value, ...)` on an absent key stores the `finishedBuffer` deque itself, not a copy. The later `push(value)` and `addAll(newValue)` then write active and blocked records into `finishedBuffer`.\n- **When it happens:** a key has a finished record waiting on an earlier epoch and also has an active record, C.\n  - A snapshot inserts C into the finished deque.\n  - When C completes, `finish()` adds it again, but `output()` removes only one copy.\n  - The other copy stays there. Later snapshots include an already emitted record, which is duplicated after restore, and the buffer grows.\n- **Wrong order:** `push` adds at the head, so the result is `[active, finished..., blocked]`. The finished records are older than the active one, so replay processes the newer record first. This breaks the key-ordering guarantee.\n- **Fix:** build a new deque for each key and use `addAll` or `addLast` in the order finished, active, blocked. Never put a source deque into the result. `testPendingRecords` has no finished entries, so it misses both problems. Add a case that has them and takes two snapshots.\n\n### MAJOR\n\n**3. Recovery cannot rebuild epoch order from the per-key snapshot**\n`TableAsyncExecutionController.java`, `recovery()` / `pendingElements()`; `EpochManager.java`, `getProperEpoch()`\n\n- **Mechanism:** `pendingElements()` returns records grouped by key in a `HashMap`, and `recovery()` appends a new epoch for any watermark it hasn't seen.\n- **Failure:** if a caller replays a record from the watermark-10 epoch before one from the watermark-5 epoch, the queue becomes `[..., 10, 5]`. Watermark 10 is then emitted ahead of the older record, which can make its output late downstream.\n- **Related gap:** a watermark whose epoch holds no records, such as a trailing one not yet emitted, does not appear in the snapshot at all.\n- **Fix:** snapshot by epoch, in epoch order, including the watermarks. Alternatively, have `recovery()` accept the whole snapshot and sort it by epoch watermark while keeping the order within each key.\n\nI checked these by reading the code only. Shell commands were denied in this session, so I did not run the tests or reproduce the failures.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 6937,
+    "cache_read_input_tokens": 171180,
+    "cache_creation_input_tokens": 41814,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 6937,
+        "cacheReadInputTokens": 171180,
+        "cacheCreationInputTokens": 41814,
+        "webSearchRequests": 0,
+        "costUSD": 0.25376,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3912,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 41814,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.25376,
+    "estimated_cost_usd": null,
+    "duration_s": 50.735
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "when `getProperEpoch(watermark)` finds an epoch, `submitRecord` receives a non-null epoch and skips `epochManager.onRecord()`. That call is the only place `incrementCount()` happens, but `completeRecord` still decrements.",
+    "reasoning": "Finding 1 names the exact root cause: on the recovery path, a supplied existing epoch skips onRecord()/incrementCount(), while completeRecord still decrements. It also describes the consequences (early watermark emission, negative count) and proposes the correct fix, epoch.incrementCount().\n\nThe review raises three distinct findings. Finding 2 (pendingElements mutating live deques and misordering records) is a concrete, mechanistically argued defect. Finding 3 (recovery epoch ordering from a HashMap snapshot, and missing empty-epoch watermarks) is a plausible design concern that depends on how a future caller replays records, so it is counted as speculative noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 486,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2636,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 486,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2636,
+          "webSearchRequests": 0,
+          "costUSD": 0.015686099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2636,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.015686099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 3.68
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "92fbba4a5631",
+  "scoring_hash": "dddbd682fe25",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:50:56.921883+00:00"
+}

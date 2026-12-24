@@ -1,0 +1,781 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-26231",
+  "subsystem": "state",
+  "split": "holdout",
+  "introducing_sha": "a519ed1b11e7bf085d3eee6c6f39cab5967269d0",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Re-registering the same materialized state deletes files that are still in use\n`flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java:121`\n\n- **Failure:** Two checkpoints taken between materializations carry the same materialized handle, and each registration wraps it in a new `StreamStateHandleWrapper` that has no `equals`. `SharedStateRegistryImpl.registerReference` therefore sees a different state under the same key and calls `discardState()` on the new wrapper (entry confirmed) or the old one (not confirmed). Both point to the same files, so a `KeyGroupsStateHandle` loses its data file and an incremental handle loses its meta and private files, and completed checkpoints can no longer be restored. The same happens when several retained checkpoints are re-registered after JM failover, or when subtasks share a handle after rescaling.\n- **Fix:** Make registrations with the same `stateHandleId` count as equal, for example by implementing `equals`/`hashCode` on `StreamStateHandleWrapper` based on `keyedStateHandle.getStateHandleId()`. Do not delegate to the wrapped handle's `equals`: `KeyGroupsStateHandle` compares key-group offsets, so rescaled intersections of one file would still differ and be discarded.\n\n## 2. [MAJOR] Public constructor swaps materializationID and persistedSizeOfThisCheckpoint\n`flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java:76`\n\n- **Failure:** The public constructor passes `persistedSizeOfThisCheckpoint, materializationID` to a private constructor that expects them in the opposite order. Every handle from a changelog snapshot, `castHandles` or `getIntersection` then returns the byte size from `getMaterializationID()` and the materialization ID from `getCheckpointedSize()`. Checkpoint size statistics are wrong and the swapped values are written to the metadata. On restore, `ChangelogKeyedStateBackend.completeRestore` derives the next materialization ID from a byte count, or from 0 for handles wrapped by `castHandles`.\n- **Fix:** Pass `materializationID, persistedSizeOfThisCheckpoint` in that order in the `this(...)` call.\n\n## 3. [MAJOR] Savepoint key-group handles do not keep their state handle ID, so one file gets several registry keys\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java:323`\n\n- **Failure:** When a changelog job is restored from a canonical savepoint, `castHandles` uses the `KeyGroupsSavepointStateHandle` as materialized state. Its ID is not serialized, and both deserialization and `KeyGroupsSavepointStateHandle.getIntersection` create a new random ID. After scaling up, or after a JM failover with several retained checkpoints, the same file is registered under different keys. Once one key is unused, for example because one subtask has materialized and another has not, the registry deletes the file the other still needs for recovery.\n- **Fix:** Keep the ID in `KeyGroupsSavepointStateHandle.getIntersection`, as the parent class does. Also give the handle a stable ID across deserialization, either by persisting it under a new type tag or by deriving it from the delegate stream handle.\n\n## 4. [MAJOR] The shared registry deletes user-owned savepoint files used as the materialized base\n`flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java:119`\n\n- **Failure:** When a changelog job is restored from a savepoint in the default `NO_CLAIM` mode, `ChangelogStateBackend.castHandles` wraps the savepoint handle as materialized state and later checkpoints include it. `registerSharedStates` registers every materialized handle for deletion without checking who owns the files. After the job materializes and the older checkpoints are subsumed, `unregisterUnusedState` calls `discardState()` on the wrapper and deletes the savepoint's state file. The user's savepoint can then no longer be restored, although Flink never claimed it.\n- **Fix:** Do not let the registry delete materialized handles that come from an unclaimed restore. For example, mark such handles as not owned when `castHandles` wraps them, and make the registered wrapper's `discardState()` a no-op for them.",
+  "review_usage": {
+    "input_tokens": 42,
+    "output_tokens": 47568,
+    "cache_read_input_tokens": 1319597,
+    "cache_creation_input_tokens": 303582,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 36,
+        "outputTokens": 40713,
+        "cacheReadInputTokens": 1165858,
+        "cacheCreationInputTokens": 228369,
+        "webSearchRequests": 0,
+        "costUSD": 1.4372638,
+        "thinkingTokens": 19966,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 228369
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 6855,
+        "cacheReadInputTokens": 153739,
+        "cacheCreationInputTokens": 75213,
+        "webSearchRequests": 0,
+        "costUSD": 0.7695758000000001,
+        "thinkingTokens": 2468,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 75213
+      }
+    },
+    "reported_cost_usd": 2.2068396000000003,
+    "estimated_cost_usd": null,
+    "duration_s": 162.50900000000001
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "The public constructor passes `persistedSizeOfThisCheckpoint, materializationID` to a private constructor that expects them in the opposite order.",
+    "reasoning": "Finding #2 identifies the exact root cause: the public constructor swaps materializationID and persistedSizeOfThisCheckpoint when delegating to the private constructor. It also gives the matching consequences (getMaterializationID and getCheckpointedSize return each other's values, wrong values in metadata, wrong materialization ID after restore) and the correct fix.\n\nThe other three findings concern registry re-registration, savepoint handle ID stability, and deletion of unclaimed savepoint files. They are unrelated to the ground-truth bug but describe concrete data-loss scenarios. They cannot be verified from the text alone. Each gives a specific mechanism, so none is pedantic or stylistic. Finding #1 is the most doubtful: its claim that the registry discards a new wrapper over the same files depends on registry semantics that may or may not hold at this commit. Finding #3 and #4 are plausible but narrower, edge-case scenarios. I count one of these (#1, a blocking claim that would imply basic changelog checkpoints break) as likely speculative.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 574,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2774,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 574,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2774,
+          "webSearchRequests": 0,
+          "costUSD": 0.017118099999999997,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2774,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.017118099999999997,
+      "estimated_cost_usd": null,
+      "duration_s": 4.472
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "83e9d0dc48b6",
+  "scoring_hash": "8129e373c073",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "MetadataV2V3SerializerBase type constants and serializeKeyedStateHandle",
+            "checked": "New tags 11/12 and the ID appended to every branch match the readers. Tags 8/9/10 changed layout in place (concern). Savepoint key-group handle omits its ID (concern). The stream-handle path at ~670 still writes legacy KEY_GROUPS_HANDLE but is not the keyed path."
+          },
+          {
+            "location": "MetadataV2V3SerializerBase.writeStateHandleId / deserializeKeyedStateHandle",
+            "checked": "Field order matches write order for all branches; restore() argument order is correct for the changelog handle; legacy tags 3 and 5 get a random ID."
+          },
+          {
+            "location": "deserializeIncrementalStateHandle",
+            "checked": "V2 reads checkpointedSize first and the ID last, matching the writer; legacy format gets UNKNOWN size and a random ID."
+          },
+          {
+            "location": "MetadataV3Serializer.serializeKeyedStateHandleUtil callers of the now-static methods",
+            "checked": "Calls through INSTANCE still resolve to the static methods; no subclass overrides them."
+          },
+          {
+            "location": "DirectoryKeyedStateHandle constructor/getStateHandleId",
+            "checked": "Local-only handle, never written to metadata; a random ID is enough. IncrementalLocalKeyedStateHandle inherits it."
+          },
+          {
+            "location": "IncrementalRemoteKeyedStateHandle constructors/restore",
+            "checked": "Argument order verified; UNKNOWN size still falls back to getStateSize()."
+          },
+          {
+            "location": "IncrementalRemoteKeyedStateHandle.getStateHandleId/getIntersection",
+            "checked": "getIntersection returns this, so the ID is kept across rescaling."
+          },
+          {
+            "location": "IncrementalRemoteKeyedStateHandle.copy/equals/hashCode/toString",
+            "checked": "copy keeps all fields; equals and hashCode now include the ID consistently."
+          },
+          {
+            "location": "KeyGroupsStateHandle constructors/restore/getIntersection/getStateHandleId",
+            "checked": "Intersection keeps the ID while changing offsets; equals ignores the ID and compares offsets (concern). The KeyGroupsSavepointStateHandle override mints a new ID (concern)."
+          },
+          {
+            "location": "KeyedStateHandle.getStateHandleId",
+            "checked": "All implementers found by grep provide it; the persistence contract is not met by the savepoint subclass."
+          },
+          {
+            "location": "StateHandleID.randomStateHandleId",
+            "checked": "UUID string; fine."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl constructors and restore",
+            "checked": "Public constructor swaps materializationID and persisted size (concern); restore passes them in the right order."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.registerSharedStates",
+            "checked": "Compared with SharedStateRegistryImpl.registerReference: the wrapper has no equals, so duplicate handling discards live state (concern)."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.discardState",
+            "checked": "Now a no-op, so cleanup relies on the registry. Canonical savepoints appear to go through the delegate, not this handle."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.getIntersection/getStateHandleId",
+            "checked": "getIntersection goes through the swapping public constructor and mints a new outer ID; the outer ID is not used as a registry key."
+          },
+          {
+            "location": "StreamStateHandleWrapper",
+            "checked": "Forwards discardState and getStateSize; stream methods throw and the registry does not call them. No equals or hashCode (concern)."
+          },
+          {
+            "location": "ChangelogStateHandleStreamImpl constructors/restore/getStateHandleId",
+            "checked": "Argument order correct; nonMaterialized handles are not keyed by this ID."
+          },
+          {
+            "location": "InMemoryChangelogStateHandle constructors/restore/getStateHandleId",
+            "checked": "The removed long-based constructor has no remaining main-code user; the deserializer converts with SequenceNumber.of; intersection keeps the ID."
+          },
+          {
+            "location": "ChangelogKeyedStateBackend snapshot result construction",
+            "checked": "Inlined local only; it goes through the swapping public constructor. completeRestore reads getMaterializationID."
+          },
+          {
+            "location": "ChangelogStateBackend createKeyedStateBackend / castHandles",
+            "checked": "Extraction of a local only; castHandles wraps savepoint or non-changelog handles as materialized state using the swapping constructor."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Registry treats every re-registration of a materialized handle as a different state and discards it while still in use",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 121,
+            "trigger": "Checkpoint 1 completes with materialized handle M. Checkpoint 2 arrives before the next materialization and reports the same M (same stateHandleId). The same happens when several retained checkpoints are re-registered after a JM restart.",
+            "wrong_behavior": "registerReference gets a new StreamStateHandleWrapper each time, and Objects.equals falls back to identity. If the entry is confirmed, the new wrapper is scheduled for discard; if not, the old one is. Either way discardState() runs on the underlying materialized state that live checkpoints reference. A KeyGroupsStateHandle file is deleted; an incremental handle loses its meta and private files. Restore then fails and state is lost.",
+            "evidence": "ChangelogStateBackendHandle.java:118-122 creates a new wrapper per call; the wrapper (lines 212-240) has no equals/hashCode. SharedStateRegistryImpl.registerReference: `if (!Objects.equals(state, entry.stateHandle))` then `scheduledStateDeletion = state` or `entry.stateHandle`. CheckpointCoordinator.java:1241 marks entries confirmed. SharedStateRegistryTest only checks the first copy, not the second, which is the one discarded.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Public ChangelogStateBackendHandleImpl constructor swaps materializationID and persisted size",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 72,
+            "trigger": "Any handle built by the public constructor: every changelog snapshot (ChangelogKeyedStateBackend:417), getIntersection on rescale, and castHandles (ChangelogStateBackend:274).",
+            "wrong_behavior": "getMaterializationID() returns the byte size and getCheckpointedSize() returns the materialization ID. Checkpoint stats report a wrong size. The swapped values are persisted, and completeRestore then sets materializedId = size + 1. getIntersection passes the two values through the swap again.",
+            "evidence": "Lines 72-78 call this(materialized, nonMaterialized, keyGroupRange, persistedSizeOfThisCheckpoint, materializationID, id), but the private constructor at 81-87 declares (..., materializationID, persistedSizeOfThisCheckpoint, id). ChangelogKeyedStateBackend.java:606-609 reads getMaterializationID.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Same ID on different key-group intersections makes the registry delete a shared KeyGroups file",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/KeyGroupsStateHandle.java",
+            "line": 105,
+            "trigger": "Changelog job with full (KeyGroupsStateHandle) materialized state is scaled up. Two subtasks each get an intersection of the same handle, with the same stateHandleId and delegate file, and report them in a checkpoint.",
+            "wrong_behavior": "Both register under one key with unequal handles (offsets differ), so the registry discards one as a duplicate. discardState() deletes the delegate stream that the other subtask still needs. This remains even if the wrapper gets an equals that delegates to the wrapped handle.",
+            "evidence": "KeyGroupsStateHandle.getIntersection keeps stateHandleId; equals compares groupRangeOffsets; discardState calls stateHandle.discardState(). The key is stateHandleId (ChangelogStateBackendHandle.java:120).",
+            "confidence": 0.85
+          },
+          {
+            "title": "KeyGroupsSavepointStateHandle ID is neither persisted nor kept by getIntersection",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java",
+            "line": 323,
+            "trigger": "Changelog job restored from a canonical savepoint: castHandles puts the savepoint handle into `materialized`. Then either (a) it is rescaled, or (b) the JM fails over with more than one retained checkpoint before the first materialization.",
+            "wrong_behavior": "One savepoint file is tracked under several random registry keys: a new one per rescaled intersection, or per metadata deserialization. When one key becomes unused (one subtask materializes, or an older checkpoint is subsumed), the file is deleted while other checkpoints or subtasks still reference it.",
+            "evidence": "Serializer lines 322-324 skip the ID for savepoint handles; line 430 rebuilds with the random-ID constructor. KeyGroupsSavepointStateHandle.getIntersection returns `new KeyGroupsSavepointStateHandle(offsets, getDelegateStateHandle())`, unlike the parent. ChangelogStateBackend.java:272-279 wraps non-changelog handles as materialized.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Materialized savepoint files are now handed to the shared registry and deleted once unused",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 119,
+            "trigger": "Restore a changelog job from a savepoint in NO_CLAIM (the default), then let it materialize and subsume the earlier checkpoints.",
+            "wrong_behavior": "The registry calls discardState on the wrapped savepoint handle, deleting data in the user's savepoint. The old code also discarded materialized handles on checkpoint subsumption, so this weakness predates the commit and is carried into the new path.",
+            "evidence": "ChangelogStateBackend.java:272-279 wraps the savepoint handle as materialized; registerSharedStates registers every materialized handle without regard to ownership; SavepointConfigOptions defaults to NO_CLAIM.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Changelog handle wire format changed without a new type tag or version",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java",
+            "line": 467,
+            "trigger": "Read metadata written by the parent commit (or an earlier release that wrote tags 8, 9 or 10) containing changelog handles.",
+            "wrong_behavior": "The reader calls readUTF() for a state handle ID that was never written. It consumes the following bytes, so restore fails with an EOF or invalid-type error. Key-group and incremental handles got new V2 tags for this reason; changelog handles did not.",
+            "evidence": "writeStateHandleId was added under the unchanged CHANGELOG_HANDLE, CHANGELOG_BYTE_INCREMENT_HANDLE and CHANGELOG_FILE_INCREMENT_HANDLE tags; lines 467, 486 and 508 read unconditionally. Open step: I could not check whether a released version (e.g. 1.14) writes these tags.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Removing the long-based InMemoryChangelogStateHandle constructor or reordering its parameters breaks callers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/inmemory/InMemoryChangelogStateHandle.java",
+            "line": 47,
+            "reason": "The only main-code callers are InMemoryStateChangelogWriter:83, which passes SequenceNumbers, getIntersection, and the deserializer, which now uses restore with SequenceNumber.of."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 16469,
+        "cache_read_input_tokens": 483645,
+        "cache_creation_input_tokens": 78332,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 16469,
+            "cacheReadInputTokens": 483645,
+            "cacheCreationInputTokens": 78332,
+            "webSearchRequests": 0,
+            "costUSD": 0.5264105,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8322,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 78332,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5264105,
+        "estimated_cost_usd": null,
+        "duration_s": 106.037
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Re-registering the same materialized handle makes SharedStateRegistry delete files that are still in use",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 119,
+            "trigger": "Changelog backend: checkpoint N and N+1 carry the same materialization (normal between two materializations). The JM receives a fresh deserialized copy each time. The same happens after failover (registerSharedStatesAfterRestored over several retained checkpoints) and when several subtasks hold the same handle after upscaling.",
+            "wrong_behavior": "Every call wraps the handle in a new StreamStateHandleWrapper, which has no equals/hashCode, so the registry treats it as a different state under the same key. If the entry is confirmed, it discards the new wrapper. Otherwise it discards the old one. Both call discardState on the materialized handle. For KeyGroupsStateHandle this deletes the data file. For IncrementalRemoteKeyedStateHandle it deletes the meta and private files. For the new copy, registerReference runs before registerAll, so its sharedStateRegistry is still null and the shared SSTs are deleted too (this depends on timing with the async disposal executor). Completed checkpoints then point to deleted files and recovery fails.",
+            "evidence": "ChangelogStateBackendHandle.java:119-124 creates a new wrapper, then calls registerAll. StreamStateHandleWrapper (:212-240) has no equals, and discardState delegates. SharedStateRegistryImpl.java:95-113 schedules discard of `state` or `entry.stateHandle` when !Objects.equals, and :131 executes it. IncrementalRemoteKeyedStateHandle.java:236-264 deletes shared state when the registry field is null. CheckpointCoordinator.java:1241 marks entries confirmed. SharedStateRegistryTest only asserts the first copy is not discarded, not the second.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Public constructor swaps materializationID and persistedSizeOfThisCheckpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 76,
+            "trigger": "Any handle built with the public constructor: ChangelogKeyedStateBackend.buildSnapshotResult, ChangelogStateBackend.castHandles, getIntersection.",
+            "wrong_behavior": "getMaterializationID() returns the incremental byte size and getCheckpointedSize() returns the materialization ID. The wrong values are serialized into metadata. On restore, completeRestore sets materializedId = max(bytes)+1. That value is used as the nested backend's snapshot checkpoint ID and, via notifyCheckpointComplete, compared against lastConfirmedMaterializationId. So materialization IDs jump or become non-monotonic across restarts (a later attempt can reuse or go below earlier IDs), and checkpoint size statistics are wrong. getIntersection swaps again, so the result depends on how many times the handle was rebuilt.",
+            "evidence": "ChangelogStateBackendHandle.java:72-78 passes (persistedSizeOfThisCheckpoint, materializationID) into the private constructor, declared at :81-87 as (materializationID, persistedSizeOfThisCheckpoint). ChangelogKeyedStateBackend.java:337-341 and :520-535 use these values.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Metadata layouts changed under existing type tags, so checkpoints from the parent build cannot be read",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java",
+            "line": 551,
+            "trigger": "Restore a checkpoint written by the parent commit containing tag 11 (every incremental RocksDB checkpoint, changelog or not) or tags 8/9/10 (changelog).",
+            "wrong_behavior": "The reader now expects a trailing writeUTF state handle ID that the old writer never wrote. It reads the following bytes as the ID, so deserialization is corrupted or fails. The metadata version was not bumped. Whether any released version wrote these tags was not verified; they look like 1.15-development only.",
+            "evidence": "Parent used tag 11 (INCREMENTAL_STATE_HANDLE) without an ID; it is now renamed INCREMENTAL_KEY_GROUPS_HANDLE_V2 and isV2Format reads dis.readUTF(). The CHANGELOG_HANDLE, BYTE_INCREMENT and FILE_INCREMENT branches also call readUTF unconditionally.",
+            "confidence": 0.55
+          },
+          {
+            "title": "No-op discardState leaks changelog checkpoint files that never get registered",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 129,
+            "trigger": "A snapshot is discarded before the JM registers it: a late or unknown checkpoint ack, a task-side cancel of the async checkpoint after materialization, or repeatedly failing checkpoints.",
+            "wrong_behavior": "Materialized files referenced only by this handle are never deleted. The parent code deleted them through this method. The new code comment acknowledges this as follow-up work (FLINK-23139 / FLINK-24852).",
+            "evidence": "ChangelogStateBackendHandle.java:128-134 is empty. The registry only learns about state in registerSharedStates, at CheckpointCoordinator.java:1114.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Registry takes ownership of restored savepoint or checkpoint files used as the materialized base",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 119,
+            "trigger": "Restore the changelog backend from a savepoint or a user-owned retained checkpoint. castHandles wraps the restored handle as the materialized part. Later a materialization replaces it and the older checkpoints are subsumed.",
+            "wrong_behavior": "unregisterUnusedState calls discardState on the wrapper and deletes files the user still owns, so the savepoint can no longer be restored. The parent code had a similar weakness, deleting materialized state when the changelog checkpoint was discarded. Restore-mode ownership handling was not verified.",
+            "evidence": "ChangelogStateBackend.java:268-279 wraps non-changelog handles. ChangelogStateBackendHandle.java:115-123 registers them for registry-managed deletion. SharedStateRegistryImpl.java:146-159 discards unused entries.",
+            "confidence": 0.4
+          }
+        ],
+        "coverage": [
+          {
+            "location": "MetadataV2V3SerializerBase.serializeKeyedStateHandle",
+            "checked": "Write order against the reader for every branch; savepoint handles skip the ID."
+          },
+          {
+            "location": "MetadataV2V3SerializerBase.writeStateHandleId / deserializeKeyedStateHandle",
+            "checked": "IDs are persisted and restored; old-layout compatibility (concern 3); legacy tags get random IDs."
+          },
+          {
+            "location": "MetadataV2V3SerializerBase.deserializeIncrementalStateHandle",
+            "checked": "V1 and V2 branching; tag 11 layout changed (concern 3)."
+          },
+          {
+            "location": "DirectoryKeyedStateHandle",
+            "checked": "Local-only; ID never reaches the registry."
+          },
+          {
+            "location": "IncrementalRemoteKeyedStateHandle constructors, restore, copy, getStateHandleId, equals/hashCode/toString",
+            "checked": "ID is kept through restore and getIntersection returns this; the sharedStateRegistry field affects discard (concern 1)."
+          },
+          {
+            "location": "KeyGroupsStateHandle constructors, restore, getIntersection, getStateHandleId",
+            "checked": "ID is kept through intersection."
+          },
+          {
+            "location": "KeyedStateHandle / StateHandleID",
+            "checked": "ID contract and random generation; no time-dependent issue of their own."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl constructors and restore",
+            "checked": "Argument order: the public constructor swaps two longs (concern 2); restore is correct."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.registerSharedStates",
+            "checked": "Repeated registration, restore and rescaling (concern 1)."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.discardState",
+            "checked": "Orphan paths (concern 4); store shutdown still unregisters shared state."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.getIntersection / getStateHandleId",
+            "checked": "Goes through the swapping constructor; materialized entries keep their IDs."
+          },
+          {
+            "location": "StreamStateHandleWrapper",
+            "checked": "No equality (concern 1); stream methods throw and the registry never calls them."
+          },
+          {
+            "location": "ChangelogStateHandleStreamImpl",
+            "checked": "ID is persisted; registry keys for its files do not depend on the ID."
+          },
+          {
+            "location": "InMemoryChangelogStateHandle",
+            "checked": "The restore factory and changed constructor signature keep from/to."
+          },
+          {
+            "location": "ChangelogKeyedStateBackend.buildSnapshotResult",
+            "checked": "Inlined local only; same list passed."
+          },
+          {
+            "location": "ChangelogStateBackend restore",
+            "checked": "Extracted local only; castHandles wrapping considered (concern 5)."
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Shared files leak at job shutdown now that discardState is a no-op",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/StandaloneCompletedCheckpointStore.java",
+            "line": 147,
+            "reason": "On globally terminal shutdown the store calls unregisterUnusedState(lowestRetained), which still discards registered wrappers after the registry is closed (unregisterUnusedState does not check `open`). Only the Standalone store was read."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 12681,
+        "cache_read_input_tokens": 291638,
+        "cache_creation_input_tokens": 74681,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 12681,
+            "cacheReadInputTokens": 291638,
+            "cacheCreationInputTokens": 74681,
+            "webSearchRequests": 0,
+            "costUSD": 0.45471780000000006,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6612,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 74681,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.45471780000000006,
+        "estimated_cost_usd": null,
+        "duration_s": 83.541
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Re-registering an unchanged materialized handle deletes its live files",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 119,
+            "trigger": "Two checkpoints (acks, or two retained checkpoints reloaded on recovery) include the same materialization. This is the normal case between periodic materializations.",
+            "wrong_behavior": "A new StreamStateHandleWrapper is registered each time under the same stateHandleId key. The wrapper has no equals/hashCode, so the registry treats it as a different duplicate. If the entry is confirmed, it discards the new wrapper; otherwise it discards the old one and keeps the new. Either way, discardState() runs on a handle that points to files still in use. An incremental handle loses meta and private files, and also shared SSTs when the new copy is not yet registered (registerReference runs before registerAll). A KeyGroupsStateHandle deletes its only file. Checkpoints become unrestorable.",
+            "evidence": "ChangelogStateBackendHandle.java:115-123 creates a new wrapper per call; :212-240 has no equals; SharedStateRegistryImpl.java:95-113 uses !Objects.equals and schedules deletion of state or entry.stateHandle; IncrementalRemoteKeyedStateHandle.java:246-264 deletes meta, private and (when unregistered) shared files. SharedStateRegistryTest only asserts that the first copy is not discarded, not the second.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Public constructor swaps materializationID and checkpointed size",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 72,
+            "trigger": "Any handle built with the 5-arg constructor: the snapshot in ChangelogKeyedStateBackend, getIntersection on rescale or assignment, and castHandles.",
+            "wrong_behavior": "The private constructor takes (..., materializationID, persistedSize, id), but the call passes (..., persistedSize, materializationID, id). getMaterializationID() returns the byte size and getCheckpointedSize() returns the materialization ID. Checkpoint size stats are wrong and both values are serialized swapped. completeRestore sets materializedId from a byte count. getIntersection on a correctly deserialized handle swaps them as well.",
+            "evidence": "ChangelogStateBackendHandle.java:72-78 versus the signature at :81-87; :162-167 uses the public constructor; ChangelogKeyedStateBackend.java:606-609 consumes getMaterializationID().",
+            "confidence": 0.99
+          },
+          {
+            "title": "Savepoint files used as the materialized base are deleted by the shared registry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 121,
+            "trigger": "Restore a changelog job from a savepoint. castHandles wraps the KeyGroupsSavepointStateHandle as the materialized part, and later checkpoints include it until it is materialized or subsumed.",
+            "wrong_behavior": "The savepoint's handle is wrapped and registered for deletion. When no retained checkpoint references it, or through the duplicate path, KeyGroupsStateHandle.discardState deletes the user-owned savepoint file. The old ChangelogStateBackendHandle.discardState also discarded materialized handles on subsumption, so part of this hazard predates the commit.",
+            "evidence": "ChangelogStateBackend.java:268-279 wraps any non-changelog handle; ChangelogStateBackendHandle.java:115-123 registers every materialized handle with no savepoint check; :221-223 forwards discard.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Savepoint key-group handles get a new state handle ID on each deserialization and intersection",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java",
+            "line": 323,
+            "trigger": "A checkpoint whose materialized base is a KeyGroupsSavepointStateHandle is persisted and reloaded after JM failover, or the handle is rescaled through getIntersection.",
+            "wrong_behavior": "The ID is not written and KeyGroupsSavepointStateHandle builds a random one (also in its getIntersection override). The same file is then registered under different keys. Subsuming one entry deletes the file while a newer checkpoint under another key still references it. This contradicts the invariant documented on KeyedStateHandle.getStateHandleId.",
+            "evidence": "MetadataV2V3SerializerBase.java:323-325 and :429-430; KeyGroupsSavepointStateHandle.java:33,47; ChangelogStateBackendHandle.java:119-122.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Changelog handle wire format changed without new type bytes",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java",
+            "line": 468,
+            "trigger": "Restore metadata containing CHANGELOG_HANDLE (8), CHANGELOG_BYTE_INCREMENT_HANDLE (9) or CHANGELOG_FILE_INCREMENT_HANDLE (10) written by the parent code.",
+            "wrong_behavior": "The reader now always calls dis.readUTF() for a stateHandleId the old writer never wrote. It reads the following bytes as the ID and the restore fails with EOF or corrupt data. The open step is whether any released or supported version produced these types; the changelog backend was experimental.",
+            "evidence": "MetadataV2V3SerializerBase.java:468, :487 and :509 read unconditionally, while the type constants 8-10 are unchanged and only the key-group types got V2 bytes.",
+            "confidence": 0.45
+          }
+        ],
+        "coverage": [
+          {
+            "location": "MetadataV2V3SerializerBase.serializeKeyedStateHandle (key groups)",
+            "checked": "V2 byte and ID written for non-savepoint handles; savepoint ID omitted (concern)."
+          },
+          {
+            "location": "serializeKeyedStateHandle (incremental, changelog, in-memory, stream)",
+            "checked": "Write order matches read order; changelog types keep their old bytes (concern)."
+          },
+          {
+            "location": "writeStateHandleId",
+            "checked": "Writes the UUID string with writeUTF, well within the length limit."
+          },
+          {
+            "location": "deserializeKeyedStateHandle",
+            "checked": "Legacy and V2 type branches, null materialized entries, ID read order and restore argument order."
+          },
+          {
+            "location": "deserializeIncrementalStateHandle",
+            "checked": "The ID is read after both state maps, matching the writer."
+          },
+          {
+            "location": "DirectoryKeyedStateHandle constructor and getStateHandleId",
+            "checked": "Local-only handle with a random ID and a no-op registration."
+          },
+          {
+            "location": "IncrementalRemoteKeyedStateHandle constructors, restore, getStateHandleId, copy",
+            "checked": "Argument order and ID propagation; getIntersection returns this, so the ID is kept."
+          },
+          {
+            "location": "IncrementalRemoteKeyedStateHandle equals, hashCode, toString",
+            "checked": "ID included consistently and survives a serialization round trip."
+          },
+          {
+            "location": "KeyGroupsStateHandle constructors, restore, getIntersection, getStateHandleId",
+            "checked": "ID propagated on intersection; the savepoint subclass overrides it (concern)."
+          },
+          {
+            "location": "KeyedStateHandle.getStateHandleId and StateHandleID.randomStateHandleId",
+            "checked": "Interface contract and random UUID generation."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl constructors and restore",
+            "checked": "Public constructor swaps two longs (concern); restore passes them correctly."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.registerSharedStates",
+            "checked": "Traced first and repeated registration through the registry (concern)."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.discardState",
+            "checked": "Cleanup now goes through the registry, including unregisterUnusedState on terminal shutdown."
+          },
+          {
+            "location": "ChangelogStateBackendHandleImpl.getIntersection and getStateHandleId",
+            "checked": "Goes through the swapping constructor and assigns a new ID; the outer ID is not used as a registry key."
+          },
+          {
+            "location": "StreamStateHandleWrapper",
+            "checked": "No equals/hashCode (concern); the throwing stream methods are not called by the registry."
+          },
+          {
+            "location": "ChangelogStateHandleStreamImpl constructors, restore, getStateHandleId",
+            "checked": "Argument order correct; the delta ID is not used as a registry key."
+          },
+          {
+            "location": "InMemoryChangelogStateHandle constructors, restore, getStateHandleId",
+            "checked": "The removed long overload is replaced by SequenceNumber.of at the deserializer."
+          },
+          {
+            "location": "ChangelogKeyedStateBackend snapshot result",
+            "checked": "Inlining the local variable does not change behavior."
+          },
+          {
+            "location": "ChangelogStateBackend.restore",
+            "checked": "Hoisting castHandles into a local does not change behavior."
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Materialized state leaks on job termination now that discardState is a no-op",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 129,
+            "reason": "On a globally terminal state both checkpoint stores call getSharedStateRegistry().unregisterUnusedState(lowestRetained), which discards registered wrappers (DefaultCompletedCheckpointStore.java:207, StandaloneCompletedCheckpointStore.java:147). The separate never-acked orphan case is stated in the code as a known follow-up."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 11563,
+        "cache_read_input_tokens": 390575,
+        "cache_creation_input_tokens": 75356,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 11563,
+            "cacheReadInputTokens": 390575,
+            "cacheCreationInputTokens": 75356,
+            "webSearchRequests": 0,
+            "costUSD": 0.45613549999999997,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5032,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 75356,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.45613549999999997,
+        "estimated_cost_usd": null,
+        "duration_s": 77.126
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1",
+              "contracts-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. registerSharedStates creates a new StreamStateHandleWrapper on each call and the wrapper has no equals. SharedStateRegistryImpl.registerReference therefore takes the !Objects.equals branch and schedules discardState on the new or the old wrapper, and the wrapper forwards the discard to the live handle. ChangelogKeyedStateBackend.buildSnapshotResult resends the same materialized handles in every checkpoint until the next materialization. The rescaling case (C3) goes through the same comparison and is solved by the same ID-based equality, so it is merged."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The public constructor passes (persistedSizeOfThisCheckpoint, materializationID) to a private constructor declared as (materializationID, persistedSizeOfThisCheckpoint). buildSnapshotResult, castHandles and getIntersection all use the public constructor, and completeRestore reads getMaterializationID."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. KeyGroupsSavepointStateHandle.getIntersection and the deserializer both build the handle with the random-ID constructor, and the serializer skips the ID. castHandles and completeRestore put savepoint handles into the materialized part, so one file ends up under several registry keys. This breaks the invariant that the commit's own comment relies on."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C5",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. castHandles wraps savepoint handles as materialized state, and the rewritten registerSharedStates registers them all for deletion without an ownership check. CompletedCheckpoint.registerSharedStatesAfterRestored skips unclaimed checkpoints, but later checkpoints register the same files through the new code. The old code had a similar weakness, but this commit wrote the new ownership path."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C3",
+              "statements-C5"
+            ],
+            "decision": "drop",
+            "reason": "The incompatibility is only shown against metadata written by the parent development build. The module version is 1.15-SNAPSHOT, and no specialist or check showed a released version that wrote these exact layouts."
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "decision": "drop",
+            "reason": "This is a deliberate, documented trade-off. The comment in discardState names the orphan files and refers to FLINK-23139 and FLINK-24852. ChangelogStateHandleStreamImpl.discardState already follows the same pattern."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. The deserializer now uses restore with SequenceNumber.of, and the remaining constructor takes SequenceNumbers. A missed caller would be a compile error, not a silent failure."
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. DefaultCompletedCheckpointStore.java:207 and StandaloneCompletedCheckpointStore.java:147 call unregisterUnusedState, which discards registered wrappers and does not check the open flag."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Re-registering the same materialized state deletes files that are still in use",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 121,
+            "failure": "Two checkpoints taken between materializations carry the same materialized handle, and each registration wraps it in a new `StreamStateHandleWrapper` that has no `equals`. `SharedStateRegistryImpl.registerReference` therefore sees a different state under the same key and calls `discardState()` on the new wrapper (entry confirmed) or the old one (not confirmed). Both point to the same files, so a `KeyGroupsStateHandle` loses its data file and an incremental handle loses its meta and private files, and completed checkpoints can no longer be restored. The same happens when several retained checkpoints are re-registered after JM failover, or when subtasks share a handle after rescaling.",
+            "fix": "Make registrations with the same `stateHandleId` count as equal, for example by implementing `equals`/`hashCode` on `StreamStateHandleWrapper` based on `keyedStateHandle.getStateHandleId()`. Do not delegate to the wrapped handle's `equals`: `KeyGroupsStateHandle` compares key-group offsets, so rescaled intersections of one file would still differ and be discarded."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Public constructor swaps materializationID and persistedSizeOfThisCheckpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 76,
+            "failure": "The public constructor passes `persistedSizeOfThisCheckpoint, materializationID` to a private constructor that expects them in the opposite order. Every handle from a changelog snapshot, `castHandles` or `getIntersection` then returns the byte size from `getMaterializationID()` and the materialization ID from `getCheckpointedSize()`. Checkpoint size statistics are wrong and the swapped values are written to the metadata. On restore, `ChangelogKeyedStateBackend.completeRestore` derives the next materialization ID from a byte count, or from 0 for handles wrapped by `castHandles`.",
+            "fix": "Pass `materializationID, persistedSizeOfThisCheckpoint` in that order in the `this(...)` call."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Savepoint key-group handles do not keep their state handle ID, so one file gets several registry keys",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/metadata/MetadataV2V3SerializerBase.java",
+            "line": 323,
+            "failure": "When a changelog job is restored from a canonical savepoint, `castHandles` uses the `KeyGroupsSavepointStateHandle` as materialized state. Its ID is not serialized, and both deserialization and `KeyGroupsSavepointStateHandle.getIntersection` create a new random ID. After scaling up, or after a JM failover with several retained checkpoints, the same file is registered under different keys. Once one key is unused, for example because one subtask has materialized and another has not, the registry deletes the file the other still needs for recovery.",
+            "fix": "Keep the ID in `KeyGroupsSavepointStateHandle.getIntersection`, as the parent class does. Also give the handle a stable ID across deserialization, either by persisting it under a new type tag or by deriving it from the delegate stream handle."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "The shared registry deletes user-owned savepoint files used as the materialized base",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/state/changelog/ChangelogStateBackendHandle.java",
+            "line": 119,
+            "failure": "When a changelog job is restored from a savepoint in the default `NO_CLAIM` mode, `ChangelogStateBackend.castHandles` wraps the savepoint handle as materialized state and later checkpoints include it. `registerSharedStates` registers every materialized handle for deletion without checking who owns the files. After the job materializes and the older checkpoints are subsumed, `unregisterUnusedState` calls `discardState()` on the wrapper and deletes the savepoint's state file. The user's savepoint can then no longer be restored, although Flink never claimed it.",
+            "fix": "Do not let the registry delete materialized handles that come from an unclaimed restore. For example, mark such handles as not owned when `castHandles` wraps them, and make the registered wrapper's `discardState()` a no-op for them."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 6855,
+        "cache_read_input_tokens": 153739,
+        "cache_creation_input_tokens": 75213,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 6855,
+            "cacheReadInputTokens": 153739,
+            "cacheCreationInputTokens": 75213,
+            "webSearchRequests": 0,
+            "costUSD": 0.7695758000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2468,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 75213,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7695758000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 56.472
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Re-registering the same materialized state deletes files that are still in use",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ChangelogStateBackendHandle.java:119-122 registers a fresh StreamStateHandleWrapper on every call, and that class defines no equals/hashCode. SharedStateRegistryImpl.registerReference compares with Objects.equals(state, entry.stateHandle). On a mismatch it schedules discardState() on the new wrapper if the entry is confirmed, otherwise on the old one. The wrapper delegates to keyedStateHandle.discardState(), which deletes the KeyGroupsStateHandle data file or the incremental handle's meta and private files (IncrementalRemoteKeyedStateHandle.java:234-265). ChangelogKeyedStateBackend.buildSnapshotResult (line 418) puts the same materialized handles, with the same IDs, into every checkpoint until the next materialization, so the second checkpoint triggers this in normal operation. The new test only asserts on materializedState1, not on the discarded second copy, so it misses the problem."
+      },
+      {
+        "title": "Public constructor swaps materializationID and persistedSizeOfThisCheckpoint",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ChangelogStateBackendHandle.java:72-78 passes (persistedSizeOfThisCheckpoint, materializationID) to the private constructor at lines 81-87, which declares (materializationID, persistedSizeOfThisCheckpoint). Both are long, so it compiles. The parent commit assigned the fields correctly, so this is a regression. The public constructor is used by buildSnapshotResult (ChangelogKeyedStateBackend.java:417), castHandles (ChangelogStateBackend.java:274) and getIntersection. getCheckpointedSize() therefore reports the wrong value, and completeRestore (ChangelogKeyedStateBackend.java:606-609) seeds materializedId from a byte count or 0."
+      },
+      {
+        "title": "Savepoint key-group handles do not keep their state handle ID, so one file gets several registry keys",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "KeyGroupsSavepointStateHandle.getIntersection overrides the parent and calls the public constructor, which generates a new random ID. KeyGroupsStateHandle.getIntersection (line 105) keeps the ID. On rescale, StateAssignmentOperation.java:608 calls getIntersection per subtask, and castHandles (ChangelogStateBackend.java:274) wraps the result as materialized state. Subtasks sharing one savepoint file therefore register it under different keys. When one subtask materializes and its key becomes unused, unregisterUnusedState discards the delegate file while another subtask's checkpoint still references it. This is reachable with a rescaled restore from a canonical savepoint in CLAIM or LEGACY mode. It contradicts the commit's own comment at ChangelogStateBackendHandle.java:116-118 that the key does not change on rescaling. The ID is also not serialized (MetadataV2V3SerializerBase.java:322-325)."
+      },
+      {
+        "title": "The shared registry deletes user-owned savepoint files used as the materialized base",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The claimed NO_CLAIM trigger is blocked. In that mode the coordinator forces CheckpointType.FULL_CHECKPOINT (CheckpointCoordinator.java:700-701), and StreamTask.checkForcedFullSnapshotSupport (StreamTask.java:1286-1298) throws IllegalStateException if the backend does not support it. ChangelogStateBackend does not override supportsNoClaimRestoreMode, whose default in StateBackend.java:188 is false. MiniCluster.java:962-974 also documents that changelog does not support forced full snapshots. No later checkpoint can therefore include the unclaimed savepoint handle. The underlying ownership gap also predates this commit: the parent's ChangelogStateBackendHandleImpl.discardState() discarded all materialized handles directly when a checkpoint was subsumed."
+      }
+    ],
+    "usage": {
+      "input_tokens": 12,
+      "output_tokens": 7955,
+      "cache_read_input_tokens": 385992,
+      "cache_creation_input_tokens": 85133,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 12,
+          "outputTokens": 7955,
+          "cacheReadInputTokens": 385992,
+          "cacheCreationInputTokens": 85133,
+          "webSearchRequests": 0,
+          "costUSD": 0.9174104000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1711,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 85133,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.9174104000000001,
+      "estimated_cost_usd": null,
+      "duration_s": 59.046
+    }
+  },
+  "timestamp": "2026-12-24T15:28:07.963486+00:00"
+}

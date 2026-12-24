@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18760",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "73a3111bec2c36ddf2d36097cb397f96c7d7fbc1",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found three issues. The redundancy feature is off by default (`0`), and all three need `slotmanager.redundant-taskmanager-num > 0`. This is from reading the code; I did not run any tests.\n\n### 1. BLOCKING: The redundancy check ignores pending TaskManagers, so it requests new workers on every tick\n\n**Location:** `flink-runtime/src/main/java/org/apache/flink/runtime/resourcemanager/slotmanager/SlotManagerImpl.java`, `checkTaskManagerTimeoutsAndRedundancy()` (the `slotsDiff` computation)\n\n```java\nint slotsDiff = redundantTaskManagerNum * numSlotsPerWorker - freeSlots.size();\n```\n\n**Failure mechanism:**\n- `freeSlots` only holds slots of TaskManagers that have already registered. `allocateResource()` records requested workers in `pendingSlots`, and this formula never reads that map.\n- The check repeats every `taskManagerTimeout`, which defaults to 30s. Starting a YARN container or K8s pod can take longer than that, or never finish if the cluster lacks capacity.\n- **Example:** `redundant-taskmanager-num=2`, one registered TaskManager, and all its slots are allocated.\n  - At t=0 the check requests 2 workers.\n  - At t=30s they are still starting, so `freeSlots` is still 0 and it requests 2 more. This repeats on each tick.\n- **No effective limit:** the only cap is `slotmanager.number-of-slots.max`, which is effectively unlimited by default. `KubernetesResourceManager.startNewWorker()` always creates another pod, and `YarnResourceManager.startNewWorker()` adds another container request.\n- **The surplus persists:** the extra `pendingSlots` also feed `getRequiredResources()`. The YARN and K8s \"request if required\" paths therefore re-request surplus workers that fail.\n- **When capacity returns:** all the accumulated requests can be granted at once. The surplus is only released after the workers register and idle out.\n\nThe new tests miss this because they run the check once and never run it again while an allocation is pending.\n\n**Suggested fix:** Count pending slots not already assigned to a slot request as future free slots, but only when deciding whether to allocate. Release decisions should still use registered free slots, so that live TaskManagers are not released in favour of ones that may never arrive.\n\n```java\nint unassignedPending = getNumberPendingTaskManagerSlots() - getNumberAssignedPendingTaskManagerSlots();\nint missingSlots = redundantTaskManagerNum * numSlotsPerWorker - freeSlots.size() - unassignedPending;\n```\n\nAdd a test that runs the check twice without registering the requested worker and expects no second allocation.\n\n### 2. MINOR: One non-releasable idle TaskManager can block the release of others\n\n**Location:** `SlotManagerImpl.java`, `releaseTaskExecutors()` and its call in `checkTaskManagerTimeoutsAndRedundancy()`\n\n**Failure mechanism:**\n- The code picks the first `releaseNum` entries of `timedOutTaskManagers` before it knows whether they can be released.\n- With `waitResultConsumedBeforeRelease` enabled, `releaseTaskExecutorIfPossible()` asks each one through `canBeReleased()`. If the answer is `false`, nothing happens and no other candidate is tried.\n- **Example:** with redundancy 1, TaskManagers A and B are both fully idle, so `releaseNum` is 1.\n  - A still holds unconsumed result partitions, and B is releasable.\n  - If A comes first in the map's iteration order, each tick asks only A, and B stays allocated for as long as A holds its partitions.\n- Before this commit, every timed-out TaskManager was asked on each tick. With redundancy 0 that still holds for uniformly sized workers.\n\n**Suggested fix:** Query `canBeReleased()` on all timed-out TaskManagers, then release up to the limit from those that answer `true`. Recompute the surplus and idle state in the main thread before each release.\n\n### 3. MINOR: Standalone mode does not ignore the new option\n\n**Location:** `flink-runtime/src/main/java/org/apache/flink/runtime/resourcemanager/StandaloneResourceManagerFactory.java:99`, `getConfigurationWithoutMaxSlotNumberIfSet()`\n\n**Failure mechanism:**\n- The option is documented as available only to active deployments. However, the standalone factory strips only `MAX_SLOT_NUM`, so `REDUNDANT_TASK_MANAGER_NUM` still reaches the `SlotManagerImpl`.\n- `StandaloneResourceManager.startNewWorker()` always returns `false`. Whenever free slots are below the redundancy target, each check fails to allocate.\n- The result is a recurring warning, every 30s by default: `Expect to allocate N taskManagers. Actually allocate 0 taskManagers.` A fully used standalone cluster would log this indefinitely.\n\n**Suggested fix:** Remove `REDUNDANT_TASK_MANAGER_NUM` from the copied configuration as well, log once that it is ignored in standalone mode, and rename the helper to match.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 6849,
+    "cache_read_input_tokens": 157491,
+    "cache_creation_input_tokens": 51846,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 6849,
+        "cacheReadInputTokens": 157491,
+        "cacheCreationInputTokens": 51846,
+        "webSearchRequests": 0,
+        "costUSD": 0.5832782000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1758,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 51846,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5832782000000001,
+    "estimated_cost_usd": null,
+    "duration_s": 55.829
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.82,
+    "matched_excerpt": "The redundancy check ignores pending TaskManagers, so it requests new workers on every tick",
+    "reasoning": "Finding 1 targets the exact faulty computation (slotsDiff in checkTaskManagerTimeoutsAndRedundancy) and reports a related symptom, excess allocation. Its root cause is different: it says pendingSlots are not counted. It never says that redundancy is enforced without checking whether any job is running, so an idle session cluster keeps timed-out TaskManagers within the redundant count and may allocate new ones. The suggested fix, subtracting unassigned pending slots, would not release TaskManagers on an idle cluster. Findings 2 and 3 concern other issues (release candidate selection and standalone configuration). All three findings are concrete and argued from the code, so none is counted as noise, though they were not verified here.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 738,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2950,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 738,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2950,
+          "webSearchRequests": 0,
+          "costUSD": 0.0194621,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 289,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2950,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0194621,
+      "estimated_cost_usd": null,
+      "duration_s": 5.338
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "e6cc48cea031",
+  "scoring_hash": "7ec2f30216de",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:24:37.506421+00:00"
+}

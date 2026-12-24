@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-40799",
+  "subsystem": "table-planner",
+  "split": "holdout",
+  "introducing_sha": "e5f53f272dcdac4249e2433091fbacf0e1df2daf",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two serious regressions and one smaller one, all in `calculateCommonCondition`. I traced them through the planner's own `RexUtil` (`flink-table-planner/src/main/java/org/apache/calcite/rex/RexUtil.java`). I couldn't run any code because Bash was denied, so none of these is reproduced by a test.\n\nAll line numbers without a file name refer to `FlinkMarkChangelogNormalizeProgram.java`.\n\n## BLOCKING\n\n### 1. `ClassCastException` when the common factor is a boolean column\n**Where:** `FlinkMarkChangelogNormalizeProgram.java:183`\n\n**What happens:** `final RexCall factors = (RexCall) RexUtil.pullFactors(rexBuilder, or);` assumes the result is always a call.\n\nTake a boolean column `b` and two branches over the same upsert source:\n\n```sql\nSELECT f1 FROM T WHERE b\nUNION ALL\nSELECT f2 FROM T WHERE b AND f3 > 0\n```\n\n1. `commonFactors` finds `b`.\n2. Removing `b` leaves `TRUE` for the first branch, so the remaining disjunction collapses to `TRUE`.\n3. `composeConjunction(b, TRUE)` drops the `TRUE` and returns the bare `RexInputRef`.\n4. The cast throws, and query planning fails.\n\nTwo branches that both say just `WHERE b` fail the same way.\n\n**Fix:** don't cast. See the fix under finding 2, which removes this line.\n\n## MAJOR\n\n### 2. A single common predicate is no longer detected\n**Where:** `FlinkMarkChangelogNormalizeProgram.java:187-197`\n\n**What happens:** `composeConjunction` returns a lone operand unwrapped, so its kind isn't `AND` and the method returns an empty list.\n\n| Branch filters | Expected common filter | Result now |\n|---|---|---|\n| `f1 < 0` / `f1 < 0` | `f1 < 0` | none |\n| `f1 > 0` / `f1 > 0 AND f1 < 20` | `f1 > 0` | none |\n\nThe nodes are still marked `sourceReused` with an empty `commonFilter`. `PushCalcPastChangelogNormalizeRule.matches` (line 90) then rejects them, so neither the filter nor the projection is pushed past `ChangelogNormalize`. It keeps state for rows that used to be filtered out before it.\n\nThe first row is scenario 1 in this class's Javadoc. The old set intersection handled both rows. The existing \"full push down\" tests use two predicates (`> AND <`), so they don't reach this path.\n\n**Fix:** intersect the top-level conjunctions of the already-factored conditions, without building an `OR`:\n\n```java\nfinal Set<RexNode> common = new LinkedHashSet<>(\n        RelOptUtil.conjunctions(contexts.get(0).getConditions()));\nfor (int i = 1; i < contexts.size() && !common.isEmpty(); i++) {\n    common.retainAll(RelOptUtil.conjunctions(contexts.get(i).getConditions()));\n}\nreturn common.stream()\n        .flatMap(n -> RelOptUtil.conjunctions(RexUtil.toCnf(rexBuilder, n)).stream())\n        .collect(Collectors.toList());\n```\n\nThis also fixes findings 1 and 3. It keeps the existing null check, and still avoids converting each whole condition to CNF.\n\n### 3. `break` on an `OR` operand drops valid common factors\n**Where:** `FlinkMarkChangelogNormalizeProgram.java:190-192`\n\n**What happens:** the loop assumes any `OR` operand is the leftover disjunction at the end. A common factor can itself be an `OR`.\n\nIf both branches filter on `(f0 > 0 OR f2 IS NULL) AND f1 > 0`, both operands are common. The `OR` comes first, so the loop breaks immediately and loses both, including the primary key predicate `f1 > 0`. Whether pushdown happens depends on the order the predicates are written in.\n\n**Fix:** the intersection above. Changing `break` to `continue` would still drop common `OR` factors.\n\n## MINOR\n\n### 4. The downstream rule still runs unbounded CNF on the whole condition\n**Where:** `PushCalcPastChangelogNormalizeRule.java:140` and `:147`\n\n`getCommonConditions` and `getNonCommonConditions` call `FlinkRexUtil.extractConjunctiveConditions`, which applies `RexUtil.toCnf` with no node limit to the full `Calc` condition. A large `OR`-of-`AND`s filter that no longer blows up in the marking program can still do so here. This applies both when the source isn't reused and when a common filter exists.\n\nThis code predates the commit, but it may mean the fix for FLINK-38693 is incomplete. Consider the bounded `FlinkRexUtil.toCnf`, or the same factoring approach.\n\n## Tests\nThe commit adds none. I'd add plan tests to `PushCalcPastChangelogNormalizeRuleTest` for:\n- the same single predicate in every branch\n- a single shared predicate with extra predicates in one branch\n- a boolean column filter\n- a shared `OR` predicate listed first\n- a large `OR`-of-`AND`s condition, to cover what the commit set out to fix",
+  "review_usage": {
+    "input_tokens": 16,
+    "output_tokens": 10415,
+    "cache_read_input_tokens": 352995,
+    "cache_creation_input_tokens": 50161,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 16,
+        "outputTokens": 10415,
+        "cacheReadInputTokens": 352995,
+        "cacheCreationInputTokens": 50161,
+        "webSearchRequests": 0,
+        "costUSD": 0.3401255,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5715,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 50161,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3401255,
+    "estimated_cost_usd": null,
+    "duration_s": 74.11
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`final RexCall factors = (RexCall) RexUtil.pullFactors(rexBuilder, or);` assumes the result is always a call.",
+    "reasoning": "Finding 1 identifies the exact root cause: the result of RexUtil.pullFactors over the OR of filter conditions is unconditionally cast to RexCall. It also gives the same failure mode, a ClassCastException at planning time when the factored result is a bare boolean column reference. The UNION ALL example differs from the self-join in the ground truth, but the mechanism is the same.\n\nThere are four distinct findings. Findings 2 and 3 are concrete, traced behavioural regressions (a lone common predicate is dropped, and `break` on an OR operand loses common factors), so they are not counted as noise. Finding 4 concerns code that predates the commit and is hedged as only possibly relevant, so it counts as speculative or unrelated. The test suggestions are not counted as a separate finding.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 485,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2959,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 485,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2959,
+          "webSearchRequests": 0,
+          "costUSD": 0.0169681,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2959,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0169681,
+      "estimated_cost_usd": null,
+      "duration_s": 3.838
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ffaea1363684",
+  "scoring_hash": "b934dfffb0d4",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:51:00.344856+00:00"
+}

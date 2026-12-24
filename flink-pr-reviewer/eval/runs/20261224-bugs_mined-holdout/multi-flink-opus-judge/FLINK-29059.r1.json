@@ -1,0 +1,777 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-29059",
+  "subsystem": "table",
+  "split": "holdout",
+  "introducing_sha": "8236644816a8070499ff4327b7ee71cbb4660afa",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Partition keys and values are put into the generated WHERE clause without quoting\n`flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java:132`\n\n- **Failure:** Analyzing a table partitioned by a STRING or DATE column, e.g. `PARTITION(dt)` with partition dt='2022-01-01' or country='US', generates `WHERE dt=2022-01-01` (integer arithmetic) or `WHERE country=US` (a column reference). The statement normally fails to validate. If the string value equals a column name, it compares two columns and silently stores wrong statistics. Keys that are reserved words, such as `date`, do not parse because they are not in backticks.\n- **Fix:** Escape the key with EncodingUtils.escapeIdentifier and render the value as a literal of the partition column's type (quoted and escaped for strings, DATE/TIMESTAMP literals for temporal types). Emit `IS NULL` for null or default partitions.\n\n## 2. [BLOCKING] ANALYZE with a partition value fails on catalogs without listPartitionsByFilter support\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java:1391`\n\n- **Failure:** With the default GenericInMemoryCatalog, `ANALYZE TABLE t PARTITION(e=2, a) COMPUTE STATISTICS` calls listPartitionsByFilter, which always throws UnsupportedOperationException. convertAnalyzeTable rethrows it as a ValidationException with a null message, so any statement with a partition value fails. HiveCatalog throws the same exception for filters it cannot translate. The new tests pass only because TestValuesCatalog overrides the method.\n- **Fix:** Catch UnsupportedOperationException, then call listPartitions and keep the specs that match the given values, as PushPartitionIntoTableSourceScanRule does. Alternatively, use listPartitions(path, partialSpec).\n\n## 3. [MAJOR] DATE, TIME and TIMESTAMP partition values are always rejected when building the filter literal\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java:1449`\n\n- **Failure:** For `ANALYZE TABLE t PARTITION(dt='2022-01-01') ...` with a DATE partition column, the code creates a java.sql.Date but passes the schema's data type, whose conversion class is java.time.LocalDate. ValueLiteralExpression.validateValueDataType requires the conversion class to be assignable from the value class, so it throws a ValidationException. The java.sql.Time and java.sql.Timestamp branches fail the same way, so these three cases can never work on any catalog.\n- **Fix:** Create LocalDate, LocalTime and LocalDateTime values, or bridge the data type to the java.sql class with `dataType.notNull().bridgedTo(...)`.\n\n## 4. [MAJOR] TIMESTAMP and TIME min/max are stored in units the planner does not use\n`flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java:279`\n\n- **Failure:** TIMESTAMP min/max are stored as epoch seconds and TIME min/max as nanoseconds of day, while TIMESTAMP_LTZ uses milliseconds. CatalogTableStatisticsConverter passes these longs through unchanged, and SelectivityEstimator compares them with literals in milliseconds. After ANALYZE, a filter such as `ts > TIMESTAMP '2020-01-01 00:00:00'` on recent data sees a max about 1000 times too small and is estimated at selectivity 0. The optimizer then plans with badly wrong row counts.\n- **Fix:** Store milliseconds for both types (`toInstant(ZoneOffset.UTC).toEpochMilli()` and `toNanoOfDay() / 1_000_000`). If another unit must be kept for a catalog, convert it by column type before building ColumnStats.\n\n## 5. [MAJOR] Column statistics fail for Hive tables that have a TIMESTAMP column\n`flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java:102`\n\n- **Failure:** `ANALYZE TABLE hive_t COMPUTE STATISTICS FOR ALL COLUMNS` on a Hive table with a `timestamp` column produces CatalogColumnStatisticsDataLong for a TIMESTAMP_WITHOUT_TIME_ZONE type. HiveStatsUtil.getColumnStatisticsData does not list that type and throws CatalogException. The command fails after the scan job has run and the row count was already written, and no column gets statistics. For partitioned tables the remaining partitions are skipped.\n- **Fix:** Add TIMESTAMP_WITHOUT_TIME_ZONE to the long-stats branch in HiveStatsUtil.getColumnStatisticsData (lines 251-257).\n\n## 6. [MAJOR] ANALYZE TABLE destroys existing statistics it did not recompute\n`flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java:217`\n\n- **Failure:** convertToTableStatistics always returns -1 for file count, total size and raw data size, and the current statistics are never read. For a Hive table or partition with valid numFiles, totalSize and rawDataSize, HiveCatalog.updateStats writes all four values, so the existing ones become -1. In GenericInMemoryCatalog, `FOR COLUMNS b` after `FOR COLUMNS a` also replaces the whole column map and drops the statistics of a.\n- **Fix:** Read the current table or partition statistics first and carry over file count, sizes and properties, changing only the row count. Merge the new column statistics into the existing map before altering.\n\n## 7. [MAJOR] Result aliases are not quoted, so columns that need backticks break ANALYZE\n`flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java:158`\n\n- **Failure:** For a column named `my col` or `a-b`, the generated select item is ``(COUNT(1) - COUNT(`my col`)) AS my col_nullCount``, which does not parse. All other aliases (ndv, min, max and so on) are built the same way. `FOR ALL COLUMNS` therefore fails for the whole table if one column has such a legal name. A backtick inside a column name also breaks the quoted references.\n- **Fix:** Escape both the column references and the aliases with EncodingUtils.escapeIdentifier. Keep the unescaped alias for Row.getFieldAs, or use positional aliases.\n\n## 8. [MINOR] New equals() on column statistics ignores nullCount and properties\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataLong.java:69`\n\n- **Failure:** Two statistics objects that differ only in nullCount or properties compare as equal, because those fields live in CatalogColumnStatisticsDataBase and are never compared. The Binary, Boolean, Date, Double and String classes have the same fault, and CatalogColumnStatistics.equals inherits it. Code that uses equality to detect changed statistics would miss a changed null count. The nullCount values expected in AnalyzeTableITCase are also never checked.\n- **Fix:** Implement equals and hashCode in CatalogColumnStatisticsDataBase over nullCount and properties, and call super.equals and super.hashCode in all six subclasses.\n\n## 9. [MINOR] CatalogColumnStatisticsDataDouble breaks the equals/hashCode contract\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataDouble.java:82`\n\n- **Failure:** equals treats min and max as equal within 1e-6, but hashCode hashes the exact values, so equal objects can have different hash codes and hash-based lookups fail. The tolerance also makes equality non-transitive. If min or max is infinite or NaN, the difference is NaN and the object is not equal to its own copy().\n- **Fix:** Compare min and max with Objects.equals, and put any tolerance needed for float values into the test assertions.",
+  "review_usage": {
+    "input_tokens": 52,
+    "output_tokens": 47019,
+    "cache_read_input_tokens": 1890278,
+    "cache_creation_input_tokens": 368984,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 38,
+        "outputTokens": 34189,
+        "cacheReadInputTokens": 1316508,
+        "cacheCreationInputTokens": 240360,
+        "webSearchRequests": 0,
+        "costUSD": 1.4350568,
+        "thinkingTokens": 12786,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 240360
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 15972,
+        "cacheReadInputTokens": 573770,
+        "cacheCreationInputTokens": 128624,
+        "webSearchRequests": 0,
+        "costUSD": 1.4632420000000002,
+        "thinkingTokens": 2742,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 128624
+      }
+    },
+    "reported_cost_usd": 2.8982988,
+    "estimated_cost_usd": null,
+    "duration_s": 385.16499999999996
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "In GenericInMemoryCatalog, `FOR COLUMNS b` after `FOR COLUMNS a` also replaces the whole column map and drops the statistics of a.",
+    "reasoning": "Finding 6 identifies the same root cause as the ground truth: existing statistics are never read, so altering column statistics with only the newly computed columns replaces the whole map and drops the others. Its fix, merging the new column statistics into the existing map before altering, matches. It also covers the related loss of table-level file count and size statistics.\n\nOf the nine findings, the equals/hashCode items (8 and 9) are minor. Only item 8, which concerns equality semantics with little demonstrated runtime impact, is counted as likely noise.",
+    "total_findings": 9,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 636,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4117,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 636,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4117,
+          "webSearchRequests": 0,
+          "costUSD": 0.023110099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 227,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4117,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.023110099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 4.714
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "230686b629ed",
+  "scoring_hash": "e5468463da92",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AnalyzeTableUtil.analyzeTable",
+            "checked": "Compared catalog alter* contracts with the HiveCatalog and GenericInMemoryCatalog implementations; -1 fields overwrite existing stats."
+          },
+          {
+            "location": "AnalyzeTableUtil.executeSqlAndGenerateStatistics",
+            "checked": "Inner batch query via executeSql, single row; result types match getFieldAs usage."
+          },
+          {
+            "location": "AnalyzeTableUtil.generateAnalyzeSql / getColumnStatsSelects",
+            "checked": "Partition literals and aliases are not quoted; APPROX_COUNT_DISTINCT supports every type listed."
+          },
+          {
+            "location": "AnalyzeTableUtil.convertToTableStatistics",
+            "checked": "Unknown file count and size are written as -1."
+          },
+          {
+            "location": "AnalyzeTableUtil.convertToColumnStatistics / convertToColumnStatisticsData",
+            "checked": "Compared with CatalogTableStatisticsConverter and HiveStatsUtil type dispatch; timestamp units differ and Hive TIMESTAMP is unsupported."
+          },
+          {
+            "location": "AnalyzeTableUtil alias getters",
+            "checked": "Unquoted aliases derived from column names."
+          },
+          {
+            "location": "TableEnvironmentImpl.executeInternal branch",
+            "checked": "SQL client generic path handles the operation; streaming is rejected."
+          },
+          {
+            "location": "AnalyzeTableOperation constructor, getters, asSummaryString",
+            "checked": "Plain holder; no visitor or enumeration of operations requires it."
+          },
+          {
+            "location": "CatalogColumnStatistics equals/hashCode/toString",
+            "checked": "All fields included."
+          },
+          {
+            "location": "CatalogColumnStatisticsData{Binary,Boolean,Date,Long,String} equals/hashCode/toString",
+            "checked": "Base-class nullCount and properties are omitted."
+          },
+          {
+            "location": "CatalogColumnStatisticsDataDouble equals/doubleCompare/hashCode",
+            "checked": "Tolerance equality conflicts with hashCode; nullCount omitted."
+          },
+          {
+            "location": "CatalogTableStatistics equals/hashCode/toString",
+            "checked": "All fields included."
+          },
+          {
+            "location": "Date equals/hashCode/toString",
+            "checked": "Single field, consistent."
+          },
+          {
+            "location": "SqlToOperationConverter.convert dispatch",
+            "checked": "SqlAnalyzeTable routed to the new converter."
+          },
+          {
+            "location": "SqlToOperationConverter.convertAnalyzeTable",
+            "checked": "Temporary table, view, partition key and column kind checks."
+          },
+          {
+            "location": "SqlToOperationConverter.getPartitionSpecs",
+            "checked": "Compared with PushPartitionIntoTableSourceScanRule; the UnsupportedOperationException fallback is missing."
+          },
+          {
+            "location": "SqlToOperationConverter.getPartitionKeyExpr / getPartitionValueExpr",
+            "checked": "Literal classes per type root; unsupported types throw."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "No fallback when the catalog does not support listPartitionsByFilter",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java",
+            "line": 1391,
+            "trigger": "A partitioned table in GenericInMemoryCatalog (the default catalog), or any catalog without filter listing, with at least one partition value given, e.g. `ANALYZE TABLE t PARTITION(e=2, a) COMPUTE STATISTICS` or PARTITION(e=2,a=5).",
+            "wrong_behavior": "listPartitionsByFilter throws UnsupportedOperationException. convertAnalyzeTable rethrows it as ValidationException with a null message, so the statement always fails. Only the all-keys-without-values form works.",
+            "evidence": "GenericInMemoryCatalog.java:599-602 throws UnsupportedOperationException. SqlToOperationConverter getPartitionSpecs calls listPartitionsByFilter with no catch. The sibling PushPartitionIntoTableSourceScanRule.java:327-331 catches UnsupportedOperationException and falls back. Tests pass only because TestValuesCatalog overrides the method.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Generated WHERE clause does not quote partition values or keys",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 150,
+            "trigger": "A table partitioned by a STRING, DATE or TIMESTAMP column, e.g. dt STRING with partition '2022-01-01' or region='eu'. Also reserved-word partition keys.",
+            "wrong_behavior": "The SQL becomes `WHERE dt=2022-01-01` (integer arithmetic) or `region=eu` (unknown column). The query fails, or compares wrongly and writes a row count of 0 as the partition's statistics.",
+            "evidence": "generateAnalyzeSql: `e.getKey() + \"=\" + e.getValue()`. Values are the raw strings from the CatalogPartitionSpec returned by listPartitions.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Column names are used in unquoted result aliases",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 179,
+            "trigger": "FOR ALL COLUMNS on a table with a column needing backticks, e.g. `my col` or `a-b`.",
+            "wrong_behavior": "The alias `my col_nullCount` is emitted unquoted, so the generated SQL does not parse and ANALYZE fails.",
+            "evidence": "getColumnStatsSelects formats \"(COUNT(1) - COUNT(`%s`)) AS %s\" with getNullCountColumn(c), which is `%s_nullCount` without backticks. The other aliases are built the same way.",
+            "confidence": 0.92
+          },
+          {
+            "title": "ANALYZE overwrites existing file count and size statistics with -1",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 244,
+            "trigger": "A Hive table or partition that already has numFiles, totalSize and rawDataSize in its parameters is analyzed.",
+            "wrong_behavior": "The values are replaced by -1, destroying metadata that Hive or other engines had collected. Catalog-specific properties are also dropped in replace-style catalogs.",
+            "evidence": "convertToTableStatistics returns new CatalogTableStatistics(rowCount,-1,-1,-1). HiveCatalog.updateStats (HiveCatalog.java:1563-1569) puts all four values into the parameters unconditionally. analyzeTable never reads the existing statistics first.",
+            "confidence": 0.85
+          },
+          {
+            "title": "FOR COLUMNS on a Hive TIMESTAMP column fails in HiveStatsUtil",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 306,
+            "trigger": "ANALYZE TABLE hive_t COMPUTE STATISTICS FOR ALL COLUMNS where hive_t has a TIMESTAMP column (TIMESTAMP_WITHOUT_TIME_ZONE in Flink).",
+            "wrong_behavior": "A CatalogColumnStatisticsDataLong is produced, but HiveStatsUtil has no TIMESTAMP_WITHOUT_TIME_ZONE branch and throws CatalogException. The whole command fails after table stats have already been written, and no column stats are stored.",
+            "evidence": "HiveStatsUtil.java:251-257 lists TINYINT..BIGINT, TIMESTAMP_WITH_LOCAL_TIME_ZONE, TIME and TIMESTAMP_WITH_TIME_ZONE only, and line 345 throws. The limitation predates this commit but is newly reached by it. Not run.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Timestamp min/max units differ between TIMESTAMP (seconds) and TIMESTAMP_LTZ (milliseconds)",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 315,
+            "trigger": "ANALYZE columns of type TIMESTAMP and TIMESTAMP_LTZ holding the same instant.",
+            "wrong_behavior": "The catalog stores values differing by a factor of 1000 and sub-second precision is lost for TIMESTAMP only. Any consumer assuming one unit misestimates.",
+            "evidence": "NTZ uses toEpochSecond(ZoneOffset.UTC); LTZ uses toEpochMilli(). The test expects -31536000 for column m and -31535999877 for column n.",
+            "confidence": 0.7
+          },
+          {
+            "title": "New public equals() on column statistics ignores nullCount and properties",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataLong.java",
+            "line": 69,
+            "trigger": "Two Long, Date, Double, String, Boolean or Binary statistics objects differing only in nullCount (or properties).",
+            "wrong_behavior": "equals returns true, so CatalogColumnStatistics.equals also reports different statistics as equal. Catalog or user code using equality to detect changes would skip updates; test assertions on nullCount are vacuous.",
+            "evidence": "All six subclass equals compare only their own fields. nullCount and properties are private fields of CatalogColumnStatisticsDataBase.java:30-32 and are never compared.",
+            "confidence": 0.95
+          },
+          {
+            "title": "CatalogColumnStatisticsDataDouble equals/hashCode contract broken",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataDouble.java",
+            "line": 83,
+            "trigger": "min=1.0 versus min=1.0000001; or min or max equal to Infinity or NaN compared with a copy.",
+            "wrong_behavior": "Objects that are equal have different hash codes, which breaks hash-based collections. Infinity or NaN statistics are not equal to their own copy.",
+            "evidence": "doubleCompare uses Math.abs(d1-d2) < 1e-6, while hashCode is Objects.hash(min,max,ndv).",
+            "confidence": 0.9
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 11278,
+        "cache_read_input_tokens": 310824,
+        "cache_creation_input_tokens": 80461,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 11278,
+            "cacheReadInputTokens": 310824,
+            "cacheCreationInputTokens": 80461,
+            "webSearchRequests": 0,
+            "costUSD": 0.4657264,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4777,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 80461,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4657264,
+        "estimated_cost_usd": null,
+        "duration_s": 71.938
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AnalyzeTableUtil.analyzeTable",
+            "checked": "Sequential per-partition alter calls, partial-failure state, rerun behavior, and overwrite of existing stats in the in-memory and Hive catalogs."
+          },
+          {
+            "location": "AnalyzeTableUtil.executeSqlAndGenerateStatistics",
+            "checked": "Blocking collect on the caller thread; iterator not closed and no JobClient exposed. The fetcher closes itself on IOException."
+          },
+          {
+            "location": "AnalyzeTableUtil.generateAnalyzeSql / getColumnStatsSelects",
+            "checked": "Partition literal rendering; the table identifier is rendered escaped."
+          },
+          {
+            "location": "AnalyzeTableUtil.convertTo* and column name helpers",
+            "checked": "Stateless conversion. Checked that the produced stat types are accepted by HiveStatsUtil."
+          },
+          {
+            "location": "TableEnvironmentImpl.executeInternal ANALYZE branch",
+            "checked": "Streaming guard and exception wrapping (cause kept). Runs synchronously on the user or gateway thread."
+          },
+          {
+            "location": "AnalyzeTableOperation constructor, accessors, asSummaryString",
+            "checked": "Immutable after construction; no shared mutable state across threads."
+          },
+          {
+            "location": "CatalogColumnStatistics and CatalogColumnStatisticsData* equals/hashCode/toString, CatalogTableStatistics, Date",
+            "checked": "No main-code caller found comparing to UNKNOWN through equals. Data* equals ignores nullCount and Double equals/hashCode disagree; contract checks are left to the other reviewers."
+          },
+          {
+            "location": "SqlToOperationConverter.convert dispatch and convertAnalyzeTable",
+            "checked": "Table resolution, temporary and view rejection, column selection; no lifecycle state."
+          },
+          {
+            "location": "SqlToOperationConverter.getPartitionSpecs / getPartitionKeyExpr / getPartitionValueExpr",
+            "checked": "Catalog support for listPartitionsByFilter, compared with the fallback in PushPartitionIntoTableSourceScanRule."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "No fallback when the catalog does not support listPartitionsByFilter",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java",
+            "line": 1385,
+            "trigger": "A partitioned table in the default GenericInMemoryCatalog, `ANALYZE TABLE t PARTITION(e=2, a) COMPUTE STATISTICS` (any partition value given). Also HiveCatalog when it cannot build a filter for the value type.",
+            "wrong_behavior": "listPartitionsByFilter throws UnsupportedOperationException, which is rethrown as a ValidationException with a null message. The statement always fails on the in-memory catalog whenever a partition value is specified.",
+            "evidence": "GenericInMemoryCatalog.java:599-603 throws unconditionally; HiveCatalog.java:969-973 throws when no filter. The sibling PushPartitionIntoTableSourceScanRule.java:327-333 catches this and falls back to listPartitions plus pruning. The tests pass only because TestValuesCatalog overrides the method.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Column statistics for Hive TIMESTAMP columns are rejected, leaving stats half written",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 102,
+            "trigger": "A HiveCatalog table with a TIMESTAMP column (Flink TIMESTAMP_WITHOUT_TIME_ZONE), `ANALYZE TABLE t COMPUTE STATISTICS FOR ALL COLUMNS`.",
+            "wrong_behavior": "The util produces CatalogColumnStatisticsDataLong, but HiveStatsUtil has no branch for TIMESTAMP_WITHOUT_TIME_ZONE and throws CatalogException. The statement fails after the whole scan job has run and after table or partition row count was already altered. No column stats are written for any column, and for partitioned tables the remaining partitions are skipped.",
+            "evidence": "HiveStatsUtil.java:251-257 lists TIMESTAMP_WITH_LOCAL_TIME_ZONE, TIME and TIMESTAMP_WITH_TIME_ZONE but not WITHOUT_TIME_ZONE; lines 345-349 throw. alterTableStatistics runs before alterTableColumnStatistics (AnalyzeTableUtil.java:100-103; partition path 87-91).",
+            "confidence": 0.82
+          },
+          {
+            "title": "ANALYZE overwrites previously stored statistics with unknowns or drops them",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 100,
+            "trigger": "(a) A Hive table or partition that already has numFiles, totalSize and rawDataSize, then ANALYZE TABLE. (b) In-memory catalog: `... FOR COLUMNS a` followed by `... FOR COLUMNS b`.",
+            "wrong_behavior": "(a) The new CatalogTableStatistics(rowCount,-1,-1,-1) is written over the existing values, so known file count and size become -1. (b) The second run replaces the whole column stats map, so the statistics of column a are lost.",
+            "evidence": "AnalyzeTableUtil.convertToTableStatistics returns -1 for the three other fields; HiveCatalog.java:1563-1569 updateStats writes all four parameters. GenericInMemoryCatalog.java:761-762 and 797-798 put a copy of the new object, replacing the old one; no read and merge is done.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Partition values are spliced into the generated WHERE clause without quoting",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 146,
+            "trigger": "A table partitioned by a STRING or DATE column, for example partition dt='2022-01-01' or name='abc', analyzed with `PARTITION(dt)`.",
+            "wrong_behavior": "Generates `WHERE dt=2022-01-01` or `WHERE name=abc`: a type or unknown-column error, so the statement fails. A string value equal to a column name turns into a column comparison and produces statistics over the wrong rows. Partition keys are not backticked either.",
+            "evidence": "AnalyzeTableUtil.java:143-148 concatenates e.getKey() + \"=\" + e.getValue() with raw catalog spec strings. The tests only use numeric partition keys.",
+            "confidence": 0.95
+          },
+          {
+            "title": "The statistics job cannot be cancelled through the statement's result",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 125,
+            "trigger": "A long ANALYZE TABLE on a large table, then the user or gateway cancels or interrupts the calling operation.",
+            "wrong_behavior": "executeSql blocks in collect() on the caller thread and returns TABLE_RESULT_OK with no JobClient. The inner iterator is never closed or cancelled by the caller, so the batch job can keep running and the statistics can still be written after the cancel. Whether an interrupt stops the fetch loop was not verified.",
+            "evidence": "AnalyzeTableUtil.java:123-125 uses iteratorToList(tableResult.collect()) with no try-with-resources and no cancel; CollectionUtil.java:109-117 just drains the iterator.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 9917,
+        "cache_read_input_tokens": 492163,
+        "cache_creation_input_tokens": 77410,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 9917,
+            "cacheReadInputTokens": 492163,
+            "cacheCreationInputTokens": 77410,
+            "webSearchRequests": 0,
+            "costUSD": 0.4580543,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3452,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77410,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4580543,
+        "estimated_cost_usd": null,
+        "duration_s": 64.551
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AnalyzeTableUtil.analyzeTable",
+            "checked": "Partition and non-partition paths, catalog calls against GenericInMemory and Hive catalogs, and overwrite of existing stats."
+          },
+          {
+            "location": "AnalyzeTableUtil.executeSqlAndGenerateStatistics",
+            "checked": "One-row result, empty column list gives null column stats, result types."
+          },
+          {
+            "location": "AnalyzeTableUtil.generateAnalyzeSql",
+            "checked": "Table identifier is escaped; partition keys and values are neither quoted nor escaped."
+          },
+          {
+            "location": "AnalyzeTableUtil.getColumnStatsSelects",
+            "checked": "Each type root; alias and column quoting; APPROX_COUNT_DISTINCT types; BINARY/complex types."
+          },
+          {
+            "location": "AnalyzeTableUtil.convertToTableStatistics",
+            "checked": "rowCount is a non-null Long; -1 for the other fields."
+          },
+          {
+            "location": "AnalyzeTableUtil.convertToColumnStatistics / Data",
+            "checked": "Null handling on empty input, unit conversions per temporal type, decimal and float widening, BINARY, default branch."
+          },
+          {
+            "location": "AnalyzeTableUtil column-name helpers",
+            "checked": "Alias uniqueness and unquoted special characters."
+          },
+          {
+            "location": "TableEnvironmentImpl.executeInternal ANALYZE branch",
+            "checked": "Streaming rejection and exception wrapping."
+          },
+          {
+            "location": "AnalyzeTableOperation constructor, getters, asSummaryString",
+            "checked": "Null partition spec, empty columns, summary text; no defect."
+          },
+          {
+            "location": "CatalogColumnStatistics equals/hashCode/toString",
+            "checked": "Delegates to per-type equals; consistent apart from those."
+          },
+          {
+            "location": "CatalogColumnStatisticsData{Binary,Boolean,Date,Double,Long,String} equals/hashCode/toString",
+            "checked": "Compared fields against the class fields and base class; checked the double tolerance against hashCode."
+          },
+          {
+            "location": "CatalogTableStatistics equals/hashCode/toString",
+            "checked": "All fields covered; no production caller relied on identity equality."
+          },
+          {
+            "location": "catalog.stats.Date equals/hashCode/toString",
+            "checked": "Consistent."
+          },
+          {
+            "location": "SqlToOperationConverter.convert dispatch",
+            "checked": "SqlAnalyzeTable is reached through instanceof."
+          },
+          {
+            "location": "SqlToOperationConverter.convertAnalyzeTable",
+            "checked": "Missing, temporary and view tables, partition key set check, all/explicit/no columns, computed and metadata columns."
+          },
+          {
+            "location": "SqlToOperationConverter.getPartitionSpecs",
+            "checked": "Empty filters, listPartitionsByFilter support in GenericInMemory and Hive catalogs."
+          },
+          {
+            "location": "SqlToOperationConverter.getPartitionKeyExpr / getPartitionValueExpr",
+            "checked": "Field index, literal conversion classes per type, Hive ExpressionExtractor handling of them."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Partition values and keys are spliced into the stats SQL without quoting",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 150,
+            "trigger": "A table partitioned by a STRING, DATE or TIMESTAMP column, e.g. dt STRING with partition dt='2020-01-01', or country='US'. Also a key that is a reserved word (`date`, `hour`), or a __HIVE_DEFAULT_PARTITION__ value. Both `PARTITION(dt)` and explicit values reach this code.",
+            "wrong_behavior": "The SQL becomes `WHERE country=US`, which fails with an unknown column, or `WHERE dt=2020-01-01`, which is integer arithmetic (2018) and fails on type or matches the wrong rows. If the string equals a column name it compares two columns and stores wrong statistics. Reserved-word keys fail to parse.",
+            "evidence": "AnalyzeTableUtil.java generateAnalyzeSql: `.map(e -> e.getKey() + \"=\" + e.getValue())`. The values are raw strings from catalog.listPartitions or listPartitionsByFilter. Tests use only INT/BIGINT partition keys.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Column aliases are unquoted and backticks in names are not escaped",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 169,
+            "trigger": "FOR ALL COLUMNS on a table with a column that needs quoting, such as `my col`, `a-b`, `user.id`, or a name containing a backtick.",
+            "wrong_behavior": "The generated `... AS my col_nullCount` is a parse error, so ANALYZE TABLE fails.",
+            "evidence": "getColumnStatsSelects formats `(COUNT(1) - COUNT(`%s`)) AS %s` with getNullCountColumn(c) = \"%s_nullCount\" unquoted; the other aliases are the same. `%s` inside backticks is not escaped.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Explicit partition values fail on catalogs without listPartitionsByFilter support",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java",
+            "line": 1400,
+            "trigger": "`ANALYZE TABLE t PARTITION(e=1, a=1) COMPUTE STATISTICS` with GenericInMemoryCatalog (the default catalog), or with a HiveCatalog table partitioned by DATE or TIMESTAMP when a value is given.",
+            "wrong_behavior": "listPartitionsByFilter throws UnsupportedOperationException, which convertAnalyzeTable rethrows as a ValidationException (often with a null message). The documented statement cannot run. listPartitions(path, spec) or listPartitions plus client-side matching would work.",
+            "evidence": "GenericInMemoryCatalog.java:599-603 throws UnsupportedOperationException. HiveTableUtil.java:582-585 returns null for DATETIME literals, so HiveCatalog.java:969-972 throws. The tests only pass because TestValuesCatalog overrides the method.",
+            "confidence": 0.95
+          },
+          {
+            "title": "TIMESTAMP stats are stored in seconds but TIMESTAMP_LTZ in milliseconds",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 279,
+            "trigger": "ANALYZE a TIMESTAMP(3) or TIMESTAMP(9) column.",
+            "wrong_behavior": "min and max use toEpochSecond, while the LTZ branch uses toEpochMilli. Sub-second precision is lost, and the two timestamp types get statistics in units 1000x apart. A consumer that assumes one unit misestimates range selectivity.",
+            "evidence": "AnalyzeTableUtil.java TIMESTAMP_WITHOUT_TIME_ZONE uses `toEpochSecond(ZoneOffset.UTC)`; TIMESTAMP_WITH_LOCAL_TIME_ZONE uses `toEpochMilli()`. The test expects -31536000 for one and -31535999877 for the other. TIME is stored in nanoseconds (toNanoOfDay).",
+            "confidence": 0.75
+          },
+          {
+            "title": "Hive tables with a TIMESTAMP column cannot store the computed column stats",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 101,
+            "trigger": "HiveCatalog table with a `timestamp` column (mapped to TIMESTAMP(9) without time zone), ANALYZE ... FOR ALL COLUMNS.",
+            "wrong_behavior": "The stats are produced as CatalogColumnStatisticsDataLong, but HiveStatsUtil's long branch does not list TIMESTAMP_WITHOUT_TIME_ZONE. It throws CatalogException after the row count was already altered, so no column stats are written and the command fails.",
+            "evidence": "HiveStatsUtil.java:251-257 omits TIMESTAMP_WITHOUT_TIME_ZONE and falls through to the throw at 345-349. AnalyzeTableUtil calls alterTableStatistics and then alterTableColumnStatistics.",
+            "confidence": 0.8
+          },
+          {
+            "title": "ANALYZE overwrites existing file count, size and properties with unknown",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 218,
+            "trigger": "A Hive table or partition that already has numFiles, totalSize and rawDataSize (set by Hive or a Flink sink) is analyzed.",
+            "wrong_behavior": "Those values are replaced with -1, so existing statistics are destroyed. Only rowCount was recomputed.",
+            "evidence": "convertToTableStatistics returns `new CatalogTableStatistics(rowCount, -1, -1, -1)` without reading the current stats. HiveCatalog.updateStats (1563-1569) puts all four values unconditionally; GenericInMemoryCatalog replaces the whole object.",
+            "confidence": 0.75
+          },
+          {
+            "title": "New equals() on column statistics ignores nullCount",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataLong.java",
+            "line": 69,
+            "trigger": "Two statistics objects with identical min/max/ndv (or lengths/true/false counts) but different nullCount or properties, compared with equals or used in a set or map.",
+            "wrong_behavior": "They compare as equal, although nullCount is a real statistic. The same applies to the Binary, Boolean, Date, Double and String subclasses, and CatalogColumnStatistics.equals inherits it. The ITCase assertions therefore never verify nullCount.",
+            "evidence": "The equals methods compare only the subclass fields. nullCount lives in CatalogColumnStatisticsDataBase (getNullCount at line 43), which defines no equals, and no subclass includes it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Double stats equals uses a tolerance but hashCode uses exact values",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataDouble.java",
+            "line": 93,
+            "trigger": "Two instances whose min values differ by less than 1e-6, or two separate instances with infinite min or max.",
+            "wrong_behavior": "Equal objects can have different hash codes, which breaks HashMap and HashSet. Identical infinite values compare unequal because Inf - Inf is NaN.",
+            "evidence": "doubleCompare returns `Math.abs(d1 - d2) < 1e-6` while hashCode is `Objects.hash(min, max, ndv)`.",
+            "confidence": 0.85
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Table name not escaped in the generated SQL",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 163,
+            "reason": "ObjectIdentifier.toString() returns asSerializableString(), which escapes all three parts (ObjectIdentifier.java:133-178)."
+          },
+          {
+            "title": "java.sql Date/Time/Timestamp literals rejected for partition filters",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java",
+            "line": 1450,
+            "reason": "Those classes are supported input conversions of DATE, TIME and TIMESTAMP, and dataType.notNull() keeps them. The separate catalog-support failure is reported above."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 12994,
+        "cache_read_input_tokens": 513521,
+        "cache_creation_input_tokens": 82489,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 12994,
+            "cacheReadInputTokens": 513521,
+            "cacheCreationInputTokens": 82489,
+            "webSearchRequests": 0,
+            "costUSD": 0.5112761,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4557,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 82489,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5112761,
+        "estimated_cost_usd": null,
+        "duration_s": 82.309
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "GenericInMemoryCatalog.listPartitionsByFilter (599-603) throws a message-less UnsupportedOperationException. getPartitionSpecs has no fallback, while PushPartitionIntoTableSourceScanRule:327-333 does."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C4",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "AnalyzeTableUtil:132 concatenates raw key and value strings into the WHERE clause. No quoting or typing happens anywhere before executeSql."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "All result aliases are formatted with a bare %s, so any column name that needs backticks yields unparsable SQL. Backticks inside names are not escaped either."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C3",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "convertToTableStatistics hard-codes -1, and HiveCatalog.updateStats (1563-1569) writes all four values unconditionally. The in-memory catalog also replaces the whole column stats map. Existing statistics are silently lost."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C2",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "HiveTypeUtil:181 maps Hive timestamp to TIMESTAMP(9) without time zone. HiveStatsUtil:251-257 does not list that type root and falls through to the throw at 345. This commit is what produces such stats for Hive tables."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "There is a real consumer. SelectivityEstimator passes numeric min/max through unchanged (comparableToDouble) and compares them with TIMESTAMP and TIME literals in milliseconds, so stats in seconds and nanoseconds give wrong selectivities."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "All six new equals methods compare only subclass fields. The base class holds nullCount and properties and defines no equals."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "doubleCompare uses a 1e-6 tolerance while hashCode hashes exact values. Infinity minus Infinity is NaN, so equal infinite stats compare unequal."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "drop",
+            "reason": "No proof of a defect specific to this commit. The iterator is fully drained on success, and the swallowed interrupt is existing behaviour in CollectResultFetcher.sleepBeforeRetry (237-247), which this commit does not touch."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is accepted: the specialist cites ObjectIdentifier.toString() delegating to asSerializableString(), which escapes each part."
+          },
+          {
+            "ids": [
+              "statements-D2"
+            ],
+            "decision": "report",
+            "reason": "The dismissal is wrong. ValueLiteralExpression.validateValueDataType:284 first requires the data type's conversion class to be assignable from the value class. That class is LocalDate by default for DATE (DateType:55), and notNull() keeps it, so java.sql.Date is rejected before supportsInputConversion is checked."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Partition keys and values are put into the generated WHERE clause without quoting",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 132,
+            "failure": "Analyzing a table partitioned by a STRING or DATE column, e.g. `PARTITION(dt)` with partition dt='2022-01-01' or country='US', generates `WHERE dt=2022-01-01` (integer arithmetic) or `WHERE country=US` (a column reference). The statement normally fails to validate. If the string value equals a column name, it compares two columns and silently stores wrong statistics. Keys that are reserved words, such as `date`, do not parse because they are not in backticks.",
+            "fix": "Escape the key with EncodingUtils.escapeIdentifier and render the value as a literal of the partition column's type (quoted and escaped for strings, DATE/TIMESTAMP literals for temporal types). Emit `IS NULL` for null or default partitions."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "ANALYZE with a partition value fails on catalogs without listPartitionsByFilter support",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java",
+            "line": 1391,
+            "failure": "With the default GenericInMemoryCatalog, `ANALYZE TABLE t PARTITION(e=2, a) COMPUTE STATISTICS` calls listPartitionsByFilter, which always throws UnsupportedOperationException. convertAnalyzeTable rethrows it as a ValidationException with a null message, so any statement with a partition value fails. HiveCatalog throws the same exception for filters it cannot translate. The new tests pass only because TestValuesCatalog overrides the method.",
+            "fix": "Catch UnsupportedOperationException, then call listPartitions and keep the specs that match the given values, as PushPartitionIntoTableSourceScanRule does. Alternatively, use listPartitions(path, partialSpec)."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "DATE, TIME and TIMESTAMP partition values are always rejected when building the filter literal",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/operations/SqlToOperationConverter.java",
+            "line": 1449,
+            "failure": "For `ANALYZE TABLE t PARTITION(dt='2022-01-01') ...` with a DATE partition column, the code creates a java.sql.Date but passes the schema's data type, whose conversion class is java.time.LocalDate. ValueLiteralExpression.validateValueDataType requires the conversion class to be assignable from the value class, so it throws a ValidationException. The java.sql.Time and java.sql.Timestamp branches fail the same way, so these three cases can never work on any catalog.",
+            "fix": "Create LocalDate, LocalTime and LocalDateTime values, or bridge the data type to the java.sql class with `dataType.notNull().bridgedTo(...)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "TIMESTAMP and TIME min/max are stored in units the planner does not use",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 279,
+            "failure": "TIMESTAMP min/max are stored as epoch seconds and TIME min/max as nanoseconds of day, while TIMESTAMP_LTZ uses milliseconds. CatalogTableStatisticsConverter passes these longs through unchanged, and SelectivityEstimator compares them with literals in milliseconds. After ANALYZE, a filter such as `ts > TIMESTAMP '2020-01-01 00:00:00'` on recent data sees a max about 1000 times too small and is estimated at selectivity 0. The optimizer then plans with badly wrong row counts.",
+            "fix": "Store milliseconds for both types (`toInstant(ZoneOffset.UTC).toEpochMilli()` and `toNanoOfDay() / 1_000_000`). If another unit must be kept for a catalog, convert it by column type before building ColumnStats."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Column statistics fail for Hive tables that have a TIMESTAMP column",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 102,
+            "failure": "`ANALYZE TABLE hive_t COMPUTE STATISTICS FOR ALL COLUMNS` on a Hive table with a `timestamp` column produces CatalogColumnStatisticsDataLong for a TIMESTAMP_WITHOUT_TIME_ZONE type. HiveStatsUtil.getColumnStatisticsData does not list that type and throws CatalogException. The command fails after the scan job has run and the row count was already written, and no column gets statistics. For partitioned tables the remaining partitions are skipped.",
+            "fix": "Add TIMESTAMP_WITHOUT_TIME_ZONE to the long-stats branch in HiveStatsUtil.getColumnStatisticsData (lines 251-257)."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ANALYZE TABLE destroys existing statistics it did not recompute",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 217,
+            "failure": "convertToTableStatistics always returns -1 for file count, total size and raw data size, and the current statistics are never read. For a Hive table or partition with valid numFiles, totalSize and rawDataSize, HiveCatalog.updateStats writes all four values, so the existing ones become -1. In GenericInMemoryCatalog, `FOR COLUMNS b` after `FOR COLUMNS a` also replaces the whole column map and drops the statistics of a.",
+            "fix": "Read the current table or partition statistics first and carry over file count, sizes and properties, changing only the row count. Merge the new column statistics into the existing map before altering."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Result aliases are not quoted, so columns that need backticks break ANALYZE",
+            "file": "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/AnalyzeTableUtil.java",
+            "line": 158,
+            "failure": "For a column named `my col` or `a-b`, the generated select item is ``(COUNT(1) - COUNT(`my col`)) AS my col_nullCount``, which does not parse. All other aliases (ndv, min, max and so on) are built the same way. `FOR ALL COLUMNS` therefore fails for the whole table if one column has such a legal name. A backtick inside a column name also breaks the quoted references.",
+            "fix": "Escape both the column references and the aliases with EncodingUtils.escapeIdentifier. Keep the unescaped alias for Row.getFieldAs, or use positional aliases."
+          },
+          {
+            "severity": "MINOR",
+            "title": "New equals() on column statistics ignores nullCount and properties",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataLong.java",
+            "line": 69,
+            "failure": "Two statistics objects that differ only in nullCount or properties compare as equal, because those fields live in CatalogColumnStatisticsDataBase and are never compared. The Binary, Boolean, Date, Double and String classes have the same fault, and CatalogColumnStatistics.equals inherits it. Code that uses equality to detect changed statistics would miss a changed null count. The nullCount values expected in AnalyzeTableITCase are also never checked.",
+            "fix": "Implement equals and hashCode in CatalogColumnStatisticsDataBase over nullCount and properties, and call super.equals and super.hashCode in all six subclasses."
+          },
+          {
+            "severity": "MINOR",
+            "title": "CatalogColumnStatisticsDataDouble breaks the equals/hashCode contract",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/catalog/stats/CatalogColumnStatisticsDataDouble.java",
+            "line": 82,
+            "failure": "equals treats min and max as equal within 1e-6, but hashCode hashes the exact values, so equal objects can have different hash codes and hash-based lookups fail. The tolerance also makes equality non-transitive. If min or max is infinite or NaN, the difference is NaN and the object is not equal to its own copy().",
+            "fix": "Compare min and max with Objects.equals, and put any tolerance needed for float values into the test assertions."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 12830,
+        "cache_read_input_tokens": 573770,
+        "cache_creation_input_tokens": 128624,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 15972,
+            "cacheReadInputTokens": 573770,
+            "cacheCreationInputTokens": 128624,
+            "webSearchRequests": 0,
+            "costUSD": 1.4632420000000002,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2742,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 128624,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.4632420000000002,
+        "estimated_cost_usd": null,
+        "duration_s": 302.856
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:16:02.175367+00:00"
+}

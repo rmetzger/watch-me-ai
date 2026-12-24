@@ -1,0 +1,151 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23884",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "e3010c16947ed8da2ecb7d89a3aa08dacecc524a",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two blocking and two major problems in the new drain path. These come from reading the code; I ran no tests, and Bash was denied partway through, so I finished with file search.\n\n## BLOCKING\n\n**1. `SourceOperator.stop()` runs on the RPC thread and races with `emitNext()`**\n`SourceOperatorStreamTask.triggerStopWithSavepointWithDrainAsync` and `MultipleInputStreamTask.triggerCheckpointAsync` call `stop()` directly. Their caller is `Task.triggerCheckpointBarrier`, not the mailbox thread. `operatingMode` is a plain field that both threads check and then write.\n\n- **Lost stop:** `emitNext` is in `OUTPUT_NOT_INITIALIZED`, `stop()` writes `SOURCE_STOPPED`, then `emitNext` overwrites it with `READING`. `emittedEndOfData` never completes, so the savepoint hangs.\n- **Double end of data:** `stop()` reads `READING`, `emitNext` gets `END_OF_INPUT` and writes `DATA_FINISHED`, then `stop()` writes `SOURCE_STOPPED`. The next `emitNext` returns `END_OF_DATA` again, so `endData()` and operator `finish()` run twice.\n\n**Fix:** run `stop()` as a mailbox mail, as `SourceStreamTask` already does, and return a future chained to its result.\n\n**2. Ordinary failures during drain can kill the whole TaskManager JVM**\n`StreamTask.assertTriggeringCheckpointExceptions` rethrows from `exceptionally` and then calls `FutureUtils.assertNoException`, which uses `FatalExitExceptionHandler`.\n\n- **Source or `finish()` failure:** if the legacy source throws while being cancelled, or `endInput`/`endData` throws in `completeProcessing`, `sourceThread.getCompletionFuture()` fails and the process exits. This should only fail the task.\n- **Checkpoint failure:** an exception from `super.triggerCheckpointAsync` reaches the same handler.\n- **Shutdown:** the `RejectedExecutionException` branch doesn't work here. An exception thrown inside `thenCompose`, or passed on from an earlier stage, arrives wrapped in `CompletionException`. A closed mailbox during cancellation therefore also exits the JVM.\n\n**Fix:** unwrap with `ExceptionUtils.stripCompletionException` before the `instanceof` check. Send other errors to the task's failure path (e.g. `mailboxProcessor.reportThrowable`), not the fatal handler.\n\n## MAJOR\n\n**3. Drain hangs for sources that were finished on restore**\n`SourceOperatorStreamTask.init` uses `StreamTaskFinishedOnRestoreSourceInput`, which returns `END_OF_DATA` without calling the operator's `emitNext`. `stop()` then moves the operator to `SOURCE_STOPPED`, but nothing ever completes `emittedEndOfData`. If such a task is still running (for example, waiting for downstream consumption), the barrier is never triggered and the savepoint times out. Chained sources in `MultipleInputStreamTask` look exposed in the same way, though I didn't check how their inputs are built.\n\n**Fix:** have `stop()` return a completed future when the chain is finished on restore.\n\n**4. `SourceOperator.getAvailableFuture()` can leak memory**\nEach call with an unavailable reader does `CompletableFuture.anyOf(sourceReaderAvailable, forcedStop)`. That registers a new dependent on `forcedStop`, which normally never completes. On Java 8 these entries are not cleaned up when the other future fires, so they build up for the life of an idle or bursty source. This rests on JDK behaviour I know of, not something checked in this repo.\n\n**Fix:** reuse one combined future per reader future, using a helper that registers on `forcedStop` only once.\n\n## MINOR\n\n**5. Chained sources still get no `MAX_WATERMARK` on drain** (this predates the commit)\n`endData()` now calls `advanceToEndOfEventTime()`, but `MultipleInputStreamTask` doesn't override it. Event-time windows fed by chained sources may not flush on `--drain`.\n\n**Fix:** emit `MAX_WATERMARK` from each chained source output when draining.\n\n**6. Test coverage is reduced**\n`FlinkKinesisITCase` is now ignored as a whole class (FLINK-23528). `terminateWithSavepointWithoutComplicationsShouldSucceedAndLeadJobToFinished` was removed. The new `SavepointITCase` drain test uses only a legacy source, so it doesn't cover the `SourceOperator` path where findings 1 and 3 occur.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 12218,
+    "cache_read_input_tokens": 227784,
+    "cache_creation_input_tokens": 73320,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 12218,
+        "cacheReadInputTokens": 227784,
+        "cacheCreationInputTokens": 73320,
+        "webSearchRequests": 0,
+        "costUSD": 0.43825440000000004,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9145,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 73320,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.43825440000000004,
+    "estimated_cost_usd": null,
+    "duration_s": 83.249
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.95,
+    "matched_excerpt": "`SourceOperatorStreamTask.triggerStopWithSavepointWithDrainAsync` and `MultipleInputStreamTask.triggerCheckpointAsync` call `stop()` directly. Their caller is `Task.triggerCheckpointBarrier`, not the mailbox thread. `operatingMode` is a plain field that both threads check and then write.",
+    "reasoning": "Finding 1 names the core root cause: SourceOperator.stop() is called off the mailbox thread in both affected methods, racing on the non-thread-safe operatingMode. It proposes running stop() as a mailbox mail. Finding 2 also covers the CompletionException-wrapped RejectedExecutionException missed by the instanceof check, which is the third part of the ground truth. The review does not identify that the synchronous savepoint is registered too late, letting the task finish without waiting for it. The primary bug is still clearly caught.\n\nOf the six findings, three are counted as likely noise. The memory-leak claim (4) rests on unverified JDK behaviour. The test-coverage comment (6) is not a code defect. The chained-source watermark issue (5) is described by the review as predating the commit.",
+    "total_findings": 6,
+    "likely_noise_findings": 3,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 561,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2880,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 561,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2880,
+          "webSearchRequests": 0,
+          "costUSD": 0.0174121,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2880,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0174121,
+      "estimated_cost_usd": null,
+      "duration_s": 4.019
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "4335549aa34f",
+  "scoring_hash": "bd3edebb3356",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "SourceOperator.stop() runs on the RPC thread and races with emitNext()",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Task.triggerCheckpointBarrier (Task.java:1308) calls triggerCheckpointAsync directly on the caller's thread. SourceOperatorStreamTask.java:132-139 and MultipleInputStreamTask.java:199-203 then call stop() without going through the mailbox. operatingMode is a plain, non-volatile field that stop() checks and writes while the mailbox thread does the same in emitNext/convertToInternalStatus. A stop can be overwritten by READING, or DATA_FINISHED can be overwritten by SOURCE_STOPPED, which gives a second END_OF_DATA and a second endData(). SourceStreamTask.java:277 already does this through a mailbox mail."
+      },
+      {
+        "title": "Ordinary failures during drain reach the fatal exit handler and kill the TaskManager JVM",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamTask.java:1204-1224 rethrows every error except a bare RejectedExecutionException, then calls FutureUtils.assertNoException. That uses FatalExitExceptionHandler, which calls forceProcessExit (FatalExitExceptionHandler.java:47). For legacy sources the input is sourceThread.getCompletionFuture().thenCompose(...) (SourceStreamTask.java:283-289). User source or finish() failures and CancelTaskException complete that future exceptionally (SourceStreamTask.java:327-338). Errors passing through thenCompose arrive wrapped in CompletionException, so the instanceof check at StreamTask.java:1209 also misses a closed mailbox."
+      },
+      {
+        "title": "Drain hangs for sources that were finished on restore",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "StreamTaskFinishedOnRestoreSourceInput.emitNext (lines 41-48) never calls the operator, so emittedEndOfData is never completed and the thenCompose in SourceOperatorStreamTask.java:133-138 never triggers the checkpoint. OperatorChain.java:348-350 builds chained sources the same way. The trigger is narrow: it needs checkpoints-after-tasks-finish, a restore with the task already finished, and a drain in the short window before that task exits. The input returns END_OF_DATA and END_OF_INPUT immediately, and the task then waits only for downstream to process its data (StreamTask.java:826-839). The result is a failed or expired savepoint, not data loss."
+      },
+      {
+        "title": "getAvailableFuture() leaks memory by calling anyOf with the long-lived forcedStop future",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SourceOperator.java:362-365 creates a new CompletableFuture.anyOf(sourceReaderAvailable, forcedStop) on every call where the reader is not AVAILABLE. forcedStop completes only in stop(), so it lives as long as the job. The method is called each time the task goes idle (StreamTask.java:515) and on per-input availability checks (StreamMultipleInputProcessor.java:64,155), so dependents are registered repeatedly on a never-completing future. Retention by anyOf on Java 8 is known JDK behaviour that I did not reproduce here. This is a hot path in long-running streaming jobs, and reusing a combined future is cheap."
+      },
+      {
+        "title": "Chained sources get no MAX_WATERMARK on drain in MultipleInputStreamTask",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The claim that MultipleInputStreamTask does not override advanceToEndOfEventTime is false. MultipleInputStreamTask.java:304-309 overrides it and emits Watermark.MAX_WATERMARK to every chained source output. StreamTask.endData() calls it at StreamTask.java:523."
+      },
+      {
+        "title": "Test coverage is reduced and the SourceOperator drain path is not covered",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "SavepointITCase.java:170-222 already has testStopWithSavepointForFlip27SourceWithDrain, which runs a drain end to end on a FLIP-27 source (env.fromSequence). The commit also adds SourceOperatorTest.testStop and testStopWithSavepointDrainWaitsForSourcesFinish for chained sources. The Kinesis ignore is deliberate and tracked in FLINK-23528. The removed JobMaster test used a NoOp blocking task, and the new SavepointITCase drain tests exercise real drains."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 9367,
+      "cache_read_input_tokens": 320820,
+      "cache_creation_input_tokens": 81560,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 9367,
+          "cacheReadInputTokens": 320820,
+          "cacheCreationInputTokens": 81560,
+          "webSearchRequests": 0,
+          "costUSD": 0.9040240000000002,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 3923,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 81560,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.9040240000000002,
+      "estimated_cost_usd": null,
+      "duration_s": 75.728
+    }
+  },
+  "timestamp": "2026-12-24T13:20:53.523259+00:00"
+}

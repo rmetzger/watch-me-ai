@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-26543",
+  "subsystem": "python",
+  "split": "holdout",
+  "introducing_sha": "a68698264ce1ebc37921ad6517eccd5c3700aeeb",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two blocking or major regressions and several problems in loopback mode itself. This is from reading the code only; I ran no tests, and some shell commands were denied.\n\n## BLOCKING\n\n**1. Leftover debug code writes the worker environment to `/tmp/test.txt`**\n`flink-python/pyflink/fn_execution/beam/beam_boot.py`, non-loopback branch\n- **Failure:** every process-mode worker start, including on real clusters, appends `str(env)` to a fixed path. That environment now holds the whole operator configuration (`jobOptions = config.toMap()`, then `env.putAll(jobOptions)`), so any credentials in it end up on disk.\n- **Also:** the file grows without limit. If another user owns it, or `/tmp` doesn't exist (Windows), `open` raises and the worker fails to start.\n- **Fix:** delete the two lines.\n\n## MAJOR\n\n**2. Table Python aggregates lose the default state cache size**\n`AbstractPythonStreamAggregateOperator.open()` / `configJobOptions()`\n- **Failure:** `configJobOptions()` runs after `super.open()`, which has already built and opened the runner. `BeamPythonFunctionRunner.open` only passes the `state_cache_size` experiment if `jobOptions` contains `python.state.cache-size`, and the environment is built from `jobOptions` there too.\n- **Effect:** unless the user set the option explicitly, it is now missing, so the SDK harness state cache is disabled. Before this commit the default was always put in from the constructor. This affects cluster mode too.\n- **Fix:** add the defaults before the runner is created, for example through a hook called from the base `open()` after `jobOptions = config.toMap()`.\n\n**3. The archives/parallelism guard doesn't work in the Table API**\n`pyflink/table/table_environment.py`, `_before_execute`\n- **Failure:** `config.get_string(\"parallelism.default\", \"1\")` assumes `1` when the key is unset. A local job then usually runs at the CPU count, or at whatever `env.set_parallelism` set, which is not stored under that key.\n- **Effect:** with `python-archives`, loopback is enabled anyway. Several worker threads then `os.chdir` to different extraction directories within one process, so relative paths can resolve to the wrong or a deleted directory.\n- **Fix:** use the effective parallelism, including operator-level overrides, or disable loopback whenever archives are configured.\n\n**4. Loopback ignores `python.executable`**\nBoth `_before_execute` and `_generate_stream_graph`\n- **Failure:** a user calls `set_python_executable(...)`, or points it at an interpreter inside an archive with parallelism 1. UDFs still run in the client interpreter, so its packages and Python version are used.\n- **Why tests miss it:** `os.environ[\"python\"]` is copied into the client process, so a check on that variable still passes.\n- **Fix:** enable loopback only when the configured executable is unset or matches `sys.executable`.\n\n**5. Workers permanently change the client process**\n`beam_worker_pool_service.py`, `_start_sdk_worker_main`\n- **Working directory:** `chdir` moves the user's script into a temp directory that is deleted when the operator closes. Later relative paths or `os.getcwd()` then fail.\n- **Environment and imports:** `os.environ.update` and `sys.path.insert` are never undone. Parallel workers overwrite each other's values, such as the memory limit. A later job can import stale modules already in `sys.modules`.\n- **Logging:** each worker sets the user's root logger to `ERROR` and adds another handler, removing only the handler at exit. The level stays changed, and concurrent workers duplicate each other's log records.\n- **Fix:** don't change the working directory or root log level in the client process, or fall back to a separate process when that isolation is needed. Restore anything that is changed.\n\n**6. `PYTHONPATH` is split on `':'`**\nSame method\n- **Failure:** on Windows the separator is `;` and paths contain drive letters (`C:\\...`). The entries are broken apart, so imports of `python-files` and requirements fail.\n- **Fix:** `split(os.pathsep)`.\n\n## MINOR\n\n**7. The loopback address stays set, and each call starts a new server**\n- Every execute, explain-plan (`get_execution_plan`) or `to_pandas` call starts another gRPC server that lives until exit.\n- `loopback.server.address` is never removed. If archives are added after a first run, the \"disabled\" warning is logged but the old address is still used.\n- **Fix:** reuse one server, and clear the key when loopback is disabled.\n\n**8. Worker startup errors can be hidden or cause hangs**\n- `_parse_param_lock` has no `try/finally` (use `with`). If `chdir` raises, the lock stays held and later workers block.\n- `beam_boot.py` ignores `StartWorkerResponse.error`.\n\n**Also:** the shared test base classes now set `_remote_mode = True`, so only the tests that switch it back exercise the new default path. The warning message says \"Lookback\" instead of \"Loopback\".",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 11435,
+    "cache_read_input_tokens": 294392,
+    "cache_creation_input_tokens": 71044,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 11435,
+        "cacheReadInputTokens": 294392,
+        "cacheCreationInputTokens": 71044,
+        "webSearchRequests": 0,
+        "costUSD": 0.4279852,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5942,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 71044,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4279852,
+    "estimated_cost_usd": null,
+    "duration_s": 72.98
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.82,
+    "matched_excerpt": "`beam_boot.py` ignores `StartWorkerResponse.error`.",
+    "reasoning": "Finding 8, titled \"Worker startup errors can be hidden or cause hangs\", states that `beam_boot.py` ignores `StartWorkerResponse.error`. This is the ground-truth root cause: the return value of `StartWorker` in the loopback branch is discarded, so startup failures are hidden. The mention is brief, rated minor, and does not spell out that the boot script exits successfully. It also does not discuss exceptions raised inside the worker thread. Even so, the mechanism and consequence are identified.\n\nThe review raises about ten distinct issues: the eight numbered findings, with finding 8 covering both the lock not being released and the ignored error, plus the test base class coverage gap and the \"Lookback\" typo. Of these, the typo and the test-coverage remark count as noise or stylistic.",
+    "total_findings": 11,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 467,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2927,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 467,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2927,
+          "webSearchRequests": 0,
+          "costUSD": 0.0166601,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2927,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0166601,
+      "estimated_cost_usd": null,
+      "duration_s": 3.811
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "8f4b40f4af5d",
+  "scoring_hash": "a1612bbe049a",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:34:31.786650+00:00"
+}

@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-19894",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "c54293ba385ffc8b6f7a873932da6fa1dee99b8b",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found eight verified issues. I reviewed by reading the code only: I couldn't run Python here, so nothing was reproduced. The pandas and pyarrow behaviour is from knowledge of the versions pinned in `setup.py` (`pandas<=0.25.3`, `pyarrow<0.16`).\n\n### MAJOR\n\n**1. Float-indexed DataFrames silently lose or duplicate rows**\n- **Location:** `flink-python/pyflink/table/table_environment.py`, `from_pandas` (`pdf_slices = [pdf[start:start + step] ...]`)\n- **Mechanism:** `pdf[a:b]` is positional for most indexes. For a `Float64Index`, pandas slices by label and includes both ends.\n  - With index `[0.5, 100.0, 200.0]` and the default `splits_num=1`, `pdf[0:3]` returns only the first row. The other two are dropped without an error.\n  - With index `[0.0, 1.0, 2.0, 3.0]` and `splits_num=2`, the slices are labels 0–2 and 2–4, so row `2.0` is emitted twice.\n  - Float indexes are common after `set_index`, or when an index contains NaN.\n- **Fix:** Use `pdf.iloc[start:start + step]`, and add a test with a non-default index.\n\n**2. `cancel()` is ignored within a batch, which breaks exactly-once for stop-with-savepoint**\n- **Location:** `AbstractArrowSourceFunction.java`, `run()` (`while (nextRowId < rowCount)`)\n- **Mechanism:** `running` is only checked between batches. `splits_num` defaults to 1, so the whole DataFrame is normally one batch.\n  - On stop-with-savepoint, `StreamTask` calls `finishTask()` once the savepoint completes. `SourceStreamTask` then calls `cancel()` and interrupts the source thread.\n  - The inner loop does not check the interrupt either, so it keeps emitting rows unless `collect` happens to block.\n  - Those rows come after the savepoint offset. Resuming from the savepoint emits them again, contradicting the exactly-once guarantee in the new docs.\n  - Ordinary cancellation is delayed in the same way. `FromElementsFunction` checks `isRunning` for every element.\n- **Fix:** Use `while (running && nextRowId < rowCount)`. Pop the batch only when `nextRowId == rowCount`, otherwise a partly emitted batch is removed from state.\n\n**3. Schema inference fails for every timestamp column, and for most time and decimal columns**\n- **Location:** `flink-python/pyflink/table/types.py`, `from_arrow_type`, used by `from_pandas` when `schema` is omitted or is a list of names\n- **Mechanism:** The inferred types are ones `_to_java_type` rejects.\n  - `datetime64[ns]` becomes `TimestampType(9)`, but only precision 3 is accepted.\n  - `datetime.time` values become `TimeType(6)`, but only precision 0 is accepted.\n  - Decimals keep their inferred precision, but only `(38, 18)` is accepted.\n  - As a result, `t_env.from_pandas(pdf)` raises `TypeError: The precision must be 3 for TimestampType` for any DataFrame with a datetime column. `test_from_pandas_with_names` avoids this by dropping `f10` to `f15`.\n- **Fix:** Normalise inferred types to the supported precisions, with an explicit policy for lossy values. Alternatively, carry the real precision through to Java instead of going via legacy `TypeInformation`. Add inference tests for these types.\n\n**4. Timezone-aware timestamps are shifted by the session timezone offset in the Blink planner**\n- **Location:** `flink-python/pyflink/table/utils.py`, `tz_convert_to_internal`, reached from `from_pandas` via `ArrowSerializer`\n- **Mechanism:** For `TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)`, a timezone-aware series is converted to local wall-clock time and its timezone is stripped. Arrow then encodes that wall clock as if it were UTC.\n  - On the Java side, `ArrowTimestampColumnVector.getTimestamp` passes the value to `TimestampData.fromEpochMillis`. Blink treats this type as a true epoch instant (`DataFormatConverters` uses `TimestampData.fromInstant` / `toInstant`).\n  - With session timezone `Asia/Shanghai`, `1970-01-01T00:00Z` is stored as `08:00Z`, eight hours off.\n  - Pandas UDFs apply an inverse conversion on input, which hides the shift there. `from_pandas` has no such counterpart.\n- **Fix:** For this source, convert aware values to UTC before stripping the timezone. Localise naive values to the session timezone and then convert them to UTC. Add a test with a non-UTC session timezone.\n\n### MINOR\n\n**5. Empty DataFrames fail with an unrelated error**\n- **Location:** `table_environment.py`, `from_pandas` (`step = -(-len(pdf) // splits_num)`)\n- **Mechanism:** With `len(pdf) == 0`, `step` is 0 and `range(0, 0, 0)` raises `ValueError: range() arg 3 must not be zero`, even when a full schema is given.\n- **Fix:** Handle the empty case explicitly. `dump_to_stream` must also write a valid empty stream, or the Java source must be created with no batches. Validate `splits_num > 0` as well.\n\n**6. A schema that is too short silently drops columns**\n- **Location:** `table_environment.py`, `from_pandas` (`zip(schema, arrow_schema)` and `zip(arrow_schema.names, schema)`), and `utils.py`, `pandas_to_arrow`\n- **Mechanism:** `zip` truncates, and `pandas_to_arrow` iterates only over `len(schema)`. `from_pandas(two_column_pdf, ['a'])` therefore returns a one-column table with no error. A `RowType` with too few fields does the same.\n- **Fix:** Raise a `ValueError` when the schema length differs from `len(pdf.columns)`.\n\n**7. Unsupported Arrow types raise `NameError` instead of the intended `TypeError`**\n- **Location:** `types.py`, `from_arrow_type`, final `else` branch\n- **Mechanism:** The message uses `str(dt)`, but `dt` is not defined; the parameter is `arrow_type`. An all-`None` object column (Arrow `null`) or a categorical column gives `NameError: name 'dt' is not defined`.\n- **Fix:** Use `str(arrow_type)`. The message should also say \"from Arrow type\".\n\n**8. The documentation does not match the code**\n- **Location:** `from_pandas` docstring, and `conversion_of_pandas.md` / `.zh.md`\n- **Mechanism:**\n  - The docstring says the default parallelism is used if `splits_num` is not specified, but the default is `1`. All data then goes to a single source subtask, whatever the job parallelism.\n  - The last example on both docs pages is missing the closing `)` for `from_pandas(`, so copying it gives a `SyntaxError`.\n- **Fix:** Default `splits_num` to `None` and resolve it to the environment's parallelism, or correct the docstring. Add the missing parenthesis on both pages.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 10796,
+    "cache_read_input_tokens": 247244,
+    "cache_creation_input_tokens": 78223,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 10796,
+        "cacheReadInputTokens": 247244,
+        "cacheCreationInputTokens": 78223,
+        "webSearchRequests": 0,
+        "costUSD": 0.8911848,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5760,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 78223,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.8911848,
+    "estimated_cost_usd": null,
+    "duration_s": 103.328
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`pdf[a:b]` is positional for most indexes. For a `Float64Index`, pandas slices by label and includes both ends.",
+    "reasoning": "Finding 1 identifies the exact root cause: in `from_pandas`, `pdf[start:start + step]` is label-based for float indexes, so rows are silently dropped or duplicated. It also proposes the right fix, `pdf.iloc`.\n\nThe review raises eight distinct findings. Findings 1–7 describe concrete defects with specific mechanisms: the float-index slicing, cancel handling, timestamp, time and decimal inference, timezone shift, empty DataFrame, schema truncation, and the undefined `dt` variable. Finding 8 is a documentation mismatch, including a real syntax error in the examples, so it is minor but actionable. None were independently verified here. Only the documentation finding could arguably count as low-value, and since it includes a real broken example, I did not count it as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 485,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3694,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 485,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3694,
+          "webSearchRequests": 0,
+          "costUSD": 0.019908099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3694,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.019908099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 3.917
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "0748905c76bc",
+  "scoring_hash": "8b602a460b93",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:33:41.745475+00:00"
+}

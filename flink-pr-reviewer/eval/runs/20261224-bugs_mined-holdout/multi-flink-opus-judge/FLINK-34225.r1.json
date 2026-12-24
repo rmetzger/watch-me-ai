@@ -1,0 +1,1021 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-34225",
+  "subsystem": "network",
+  "split": "holdout",
+  "introducing_sha": "1199c7106a42ae8954a7f6eb8966db6f1596c497",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Shared channel hangs at a segment boundary because producer and consumer disagree on the pinned subpartition\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java:139`\n\n- **Failure:** A channel consumes subpartitions X and Y, and Y fills a segment (data buffers, then END_OF_SEGMENT) while X has data queued. The union pins only on DATA_BUFFER, so END_OF_SEGMENT releases the pin and X's buffers are sent next. On the consumer, TieredStorageConsumerClient swallows END_OF_SEGMENT, so SingleInputGate keeps (partial=true, Y) and only asks for Y. NettyConnectionReaderImpl.readBuffer returns empty because the head belongs to X, so X is never consumed, Y's next segment stays queued behind it, and the job hangs.\n- **Fix:** When the buffer is END_OF_SEGMENT, keep the previous partial-record state in cacheBuffer, so the union stays on the same subpartition until its next segment is requested. Add a test with a segment switch while another subpartition has data.\n\n## 2. [BLOCKING] With a remote tier, the first tiered read on a recovered channel throws UnsupportedDataTypeException\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/tiered/netty/NettyConnectionReaderImpl.java:66`\n\n- **Failure:** Remote storage is configured and a channel consumes more than one subpartition. When the gate consumes EndOfChannelState, readRecoveredOrNormalBuffer falls through to readBufferFromTieredStore in the same call, before the channel is converted. RemoteTierConsumerAgent's peek returns an initial subpartition, and the client tries the memory/disk agent first. Its readBuffer calls RecoveredInputChannel.peekNextBufferSubpartitionId(), which throws because only the peek method here got the RecoveredInputChannel guard, so the task fails at startup.\n- **Fix:** Return Optional.empty() at the start of readBuffer when the provided channel is a RecoveredInputChannel, before the required segment id is recorded. Alternatively, skip the tiered read in SingleInputGate for recovered channels, since conversion requeues the channel.\n\n## 3. [BLOCKING] Task thread spins forever holding the gate lock when the remote tier keeps offering an already claimed subpartition\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java:982`\n\n- **Failure:** Remote storage is configured, and subpartition X of a shared channel was first served by the memory or disk tier, so RemoteTierConsumerAgent never removed X from initSubpartitionIds. Once the netty queue is empty and the last buffer was an event, the remote peek returns X again, but the client asks only X's locked memory/disk agent and gets nothing. The new `continue` repeats this with the same X while holding inputChannelsWithData. The task thread busy-loops, netty threads block in queueChannel, and other subpartitions available only in the remote tier are never read, so the job can hang.\n- **Fix:** Make every iteration progress. For example, have the remote agent drop an initial/available subpartition once it has been offered or is owned by another tier, and leave the loop when peek returns a subpartition that just yielded no buffer.\n\n## 4. [MAJOR] UnionResultSubpartitionView leaks its cached buffers on release\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java:182`\n\n- **Failure:** A consumer is cancelled, fails or disconnects while the union holds up to 10 prefetched buffers, which is normal when credit is short. Those buffers were already polled from the child views, so releasing the children does not recycle them, and releaseAllResources never touches cachedBuffers. Memory-tier buffers and segments of the TaskManager-wide batch shuffle read pool are lost on each such release. The method also takes no lock, so a concurrent notifyDataAvailable can cache more buffers after release.\n- **Fix:** Under `lock`, set isReleased and drain cachedBuffers, then recycle the drained buffers and release the child views. Make cacheBuffer and notifyDataAvailable return early when isReleased is set.\n\n## 5. [MAJOR] Swallowed END_OF_DATA / END_OF_PARTITION buffers are never recycled\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java:854`\n\n- **Failure:** A shared channel receives the first N-1 END_OF_DATA or END_OF_PARTITION events of its N subpartitions. Both new branches `continue` without recycling, and transformEvent, which normally recycles events, is never reached. For a local channel reading the disk tier, the event is a slice that retains a pooled read segment. That segment never returns to the shared BatchShuffleReadBufferPool, so repeated tasks drain the pool and disk reads stall or time out.\n- **Fix:** Call buffer.get().recycleBuffer() before both `continue` statements.\n\n## 6. [MAJOR] Child view can deliver data to the union before it is registered, causing an NPE\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/ResultPartition.java:316`\n\n- **Failure:** createSubpartitionView(i, unionView) registers the listener and starts disk scheduling before it returns, so an IO or producer thread can notify the union before notifyViewCreated(i, view) runs. cacheBuffer then stores allViews.inverse().get(view) == null as the subpartition id, and peekNextBufferSubpartitionId throws an NPE when unboxing it. notifyViewCreated also modifies the HashBiMap without the lock while notifications from earlier views read it.\n- **Fix:** Make registration atomic with respect to notifications. For example, hold the union's lock in notifyViewCreated, do not cache from views that are not registered yet, and call cacheBuffer/notify the listener once all views are registered.\n\n## 7. [MAJOR] A disk read error is thrown on the IO thread and terminates the TaskManager\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java:165`\n\n- **Failure:** A disk read fails or a read-buffer request times out in the middle of a segment while the union's cache is empty. DiskIOScheduler.failReader queues the error payload and calls notifyAvailable, and the union now polls it right there on the IO thread. The child view throws an IOException, which is rethrown as a RuntimeException out of DiskIOScheduler.run into the handler that calls FatalExitExceptionHandler. The whole TaskManager process exits instead of the error being sent to the one affected consumer.\n- **Fix:** Do not throw from notifyDataAvailable. Store the exception in the union, notify the availability listener, report the union as available, and throw the stored exception from getNextBuffer/peekNextBufferSubpartitionId on the consuming thread.",
+  "review_usage": {
+    "input_tokens": 64,
+    "output_tokens": 91826,
+    "cache_read_input_tokens": 3197192,
+    "cache_creation_input_tokens": 526983,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 54,
+        "outputTokens": 74913,
+        "cacheReadInputTokens": 2742834,
+        "cacheCreationInputTokens": 385640,
+        "webSearchRequests": 0,
+        "costUSD": 2.5660814000000003,
+        "thinkingTokens": 46656,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 385640
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 16913,
+        "cacheReadInputTokens": 454358,
+        "cacheCreationInputTokens": 141343,
+        "webSearchRequests": 0,
+        "costUSD": 1.5599156,
+        "thinkingTokens": 8878,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 141343
+      }
+    },
+    "reported_cost_usd": 4.125997,
+    "estimated_cost_usd": null,
+    "duration_s": 305.351
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "createSubpartitionView(i, unionView) registers the listener and starts disk scheduling before it returns, so an IO or producer thread can notify the union before notifyViewCreated(i, view) runs. cacheBuffer then stores allViews.inverse().get(view) == null as the subpartition id, and peekNextBufferSubpartitionId throws an NPE when unboxing it.",
+    "reasoning": "Finding 6 matches the ground-truth bug on every point. A child view can notify the union before notifyViewCreated registers it, so cacheBuffer records a null subpartition id and peekNextBufferSubpartitionId later throws an NPE. It also notes that the HashBiMap is modified without the lock while notification threads read it.\n\nThe review raises 7 distinct findings. The others concern the segment-boundary pin, recovered channels with the tiered store, a remote-tier busy loop, cached buffer leaks on release, unrecycled end events and an IO-thread exception. Each gives a concrete failure mechanism and reads as a plausible real defect. None is stylistic or pedantic. I could not verify them against the code, so none is counted as noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 548,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3686,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 548,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3686,
+          "webSearchRequests": 0,
+          "costUSD": 0.0205061,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3686,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0205061,
+      "estimated_cost_usd": null,
+      "duration_s": 3.809
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "a5495b1b11e6",
+  "scoring_hash": "a8ecb07f1db8",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Swallowed END_OF_DATA / END_OF_PARTITION buffers are never recycled",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 854,
+            "trigger": "A shared channel with N>1 subpartitions receives the first N-1 END_OF_DATA or END_OF_PARTITION events; this matters most for a local channel reading the disk tier, where the event sits in a pooled read buffer.",
+            "wrong_behavior": "The loop hits `continue` without recycleBuffer(), so the buffer is dropped and never returned. Pooled producer-side read buffers leak and can exhaust the pool.",
+            "evidence": "SingleInputGate.java:849-863 `continue`s directly; the only recycle for events is transformEvent (line 1037), which is never reached. That disk-tier reads use pooled buffers was inferred from ProducerMergedPartitionFileReader and DiskIOScheduler, not traced line by line.",
+            "confidence": 0.8
+          },
+          {
+            "title": "UnionResultSubpartitionView.releaseAllResources leaks cached buffers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 184,
+            "trigger": "Task cancel, failover or channel release while cachedBuffers holds up to CACHE_CAPACITY (10) prefetched buffers. A concurrent notifyDataAvailable can also cache more after release.",
+            "wrong_behavior": "Only the child views are released. The buffers already pulled out of the children are never recycled or cleared. The method is also unsynchronized with cacheBuffer, so a released union can keep pulling and serving buffers.",
+            "evidence": "UnionResultSubpartitionView.java:184-189 never touches cachedBuffers. Children drain only their own queues (TieredStorageResultSubpartitionView.releaseQueue, lines 228-236), and the cached buffers have left those queues.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Child view can notify the union before it is registered in allViews, giving a null subpartition id",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/ResultPartition.java",
+            "line": 315,
+            "trigger": "createSubpartitionView(i, unionView) calls connectionEstablished, so the disk IO thread or producer thread writes a payload and notifies before unionView.notifyViewCreated(i, view) runs on the next line.",
+            "wrong_behavior": "union.notifyDataAvailable runs cacheBuffer, pulls the buffer, and allViews.inverse().get(view) returns null. Tuple2(buffer, null) is cached, and peekNextBufferSubpartitionId later throws an NPE when unboxing f1. HashBiMap is also read and written concurrently without the lock.",
+            "evidence": "ResultPartition.java:315-316; UnionResultSubpartitionView.java:84-86 (unlocked put), 92 (int unboxing), 144 (inverse().get); TieredStorageNettyServiceImpl.java:139-142 and DiskIOScheduler.java:156-166 (schedules reading immediately).",
+            "confidence": 0.75
+          },
+          {
+            "title": "Busy loop in readBufferFromTieredStore when peek keeps returning a subpartition that yields no buffer",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 977,
+            "trigger": "Remote tier plus memory or disk tier, with a multi-subpartition channel. RemoteTierConsumerAgent holds an entry for subpartition X (from initSubpartitionIds or a scanner notification) while the client has locked X to another tier's agent (currentConsumerAgentAndSegmentIds), which currently has no data for X.",
+            "wrong_behavior": "Peek returns X from the remote agent. client.getNextBuffer asks only the locked agent and gets empty, the remote entry is never removed, and `continue` repeats. The task thread spins while holding inputChannelsWithData, at least until data reaches the netty queue, and hangs if it never does.",
+            "evidence": "SingleInputGate.java:944-983 has no progress guarantee. TieredStorageConsumerClient.java:99-119 calls only the locked agent. RemoteTierConsumerAgent.java:106-123 returns queued ids, and they are removed only inside its own getNextBuffer (lines 133-138, 180-182).",
+            "confidence": 0.65
+          },
+          {
+            "title": "Peek and getNextBuffer are not atomic for the union view, so a buffer can be sent with subpartition id -1",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 89,
+            "trigger": "PartitionRequestQueue calls peek while cache and children are empty (-1). A producer or IO thread then adds data before reader.getNextBuffer(), which caches and returns it.",
+            "wrong_behavior": "BufferResponse carries subpartitionId -1. On the receiver, the head of receivedBuffers reports -1, so NettyConnectionReader peek says nothing is available and readBuffer never matches: the channel stalls.",
+            "evidence": "PartitionRequestQueue.java:317-318 makes two separate calls; UnionResultSubpartitionView.java:89-102 locks each separately; RemoteInputChannel.java:245-251 returns the stored id.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Legacy hybrid shuffle now needs credit to send END_OF_DATA and END_OF_PARTITION",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/Buffer.java",
+            "line": 380,
+            "trigger": "Legacy HsResultPartition (no tiered storage) with a remote consumer at 0 credit, where the next cached buffer is EndOfData or EndOfPartition.",
+            "wrong_behavior": "These events used to be EVENT_BUFFER. HsSubpartitionConsumer only reports availability without credit when cachedNextDataType == EVENT_BUFFER, so they are now held back until credit arrives, which can delay or stall completion of the channel.",
+            "evidence": "HsSubpartitionConsumer.java:127-131 compares with EVENT_BUFFER exactly instead of using isEvent(); Buffer.java getDataType now maps these events to the new types. The open step is whether the receiver always grants credit in that state.",
+            "confidence": 0.65
+          },
+          {
+            "title": "RECOVERY_METADATA event is appended to in-flight buffers, which the channel state writer rejects",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/RemoteInputChannel.java",
+            "line": 809,
+            "trigger": "Unaligned checkpoint barrier on a RemoteInputChannel with more than one subpartition and at least one in-flight data buffer.",
+            "wrong_behavior": "getInflightBuffersUnsafe returns a non-data buffer (DataType.RECOVERY_METADATA has isBuffer=false). addInputData runs checkBufferIsBuffer, which throws IllegalArgumentException and fails the state write. If it were persisted, restore would lose the data type. Currently only reachable if unaligned checkpoints apply to these shared (hybrid batch) channels, which batch jobs do not use.",
+            "evidence": "RemoteInputChannel.java:797-814; ChannelStateWriteRequest.java:228-243; Buffer.java RECOVERY_METADATA(false, true, ...).",
+            "confidence": 0.6
+          },
+          {
+            "title": "Restored partial-record flag is always false",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 928,
+            "trigger": "A RECOVERY_METADATA buffer is read after the last recovered buffer ended mid-record.",
+            "wrong_behavior": "The stored flag is `buffer.getDataType() == DATA_BUFFER`, evaluated inside the branch where the type is RECOVERY_METADATA, so it is always false. The recorded subpartition is never pinned, and the next read may take another subpartition and interleave it into a spanning record. The metadata event is also passed on to the task as an ordinary event.",
+            "evidence": "SingleInputGate.java:920-931 and 945-946 (the subpartition is only used when the flag is true).",
+            "confidence": 0.65
+          },
+          {
+            "title": "RecoveredInputChannel guard added to peek but not to readBuffer",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/tiered/netty/NettyConnectionReaderImpl.java",
+            "line": 66,
+            "trigger": "Remote tier plus memory or disk tier: after the recovered state is consumed but before channel conversion, RemoteTierConsumerAgent peek returns an init subpartition and the client tries the memory or disk agent first.",
+            "wrong_behavior": "readBuffer calls RecoveredInputChannel.peekNextBufferSubpartitionId, which throws UnsupportedDataTypeException for a multi-subpartition channel, failing the task.",
+            "evidence": "NettyConnectionReaderImpl.java:47-49 guards only peek, line 66 does not; RecoveredInputChannel.java:195-197 throws; SingleInputGate.java:890-900 falls through to the tiered read with a recovered channel. Whether conversion can lag behind this read was not proven.",
+            "confidence": 0.3
+          }
+        ],
+        "coverage": [
+          {
+            "location": "RecoveryMetadata",
+            "checked": "equals, hashCode and unsupported read/write; serialized only through the EventSerializer fast path."
+          },
+          {
+            "location": "EventSerializer to/from RECOVERY_METADATA",
+            "checked": "Type id 10 is unique and the 8-byte layout round-trips."
+          },
+          {
+            "location": "Buffer.DataType additions / getDataType",
+            "checked": "Netty encodes ordinals (appended at end); looked for exact EVENT_BUFFER comparisons and found HsSubpartitionConsumer."
+          },
+          {
+            "location": "BufferReaderWriterUtil header mapping",
+            "checked": "Both directions cover END_OF_DATA and END_OF_PARTITION; all file writers go through generateDataTypeHeader."
+          },
+          {
+            "location": "DeduplicatedQueue.poll/isEmpty",
+            "checked": "Set and queue stay consistent."
+          },
+          {
+            "location": "ResultPartition.createSubpartitionView",
+            "checked": "Union wiring order and callers of the listener."
+          },
+          {
+            "location": "RoundRobinSubpartitionSelector / SubpartitionSelector",
+            "checked": "Partial-record pinning, removal and re-add on each path."
+          },
+          {
+            "location": "UnionResultSubpartitionView",
+            "checked": "Each method against the ResultSubpartitionView contract: peek, get, notify, release, isReleased, credit and backlog, segment id, throwing stubs."
+          },
+          {
+            "location": "RemoteInputChannel.getInflightBuffersUnsafe",
+            "checked": "Consumer of the list (channel state writer) and reachability."
+          },
+          {
+            "location": "SingleInputGate convertRecoveredInputChannels",
+            "checked": "Queueing before the partition request runs on the task thread; no defect found."
+          },
+          {
+            "location": "SingleInputGate waitAndGetNextData, readBufferFromInputChannel, readBufferFromTieredStore",
+            "checked": "Event counting, buffer ownership, recovery metadata and loop termination."
+          },
+          {
+            "location": "SingleInputGate AvailabilityNotifierImpl map",
+            "checked": "Every subpartition id maps to its channel index."
+          },
+          {
+            "location": "SingleInputGateFactory",
+            "checked": "Channel count, consumer specs, and the shared-channel condition against legacy hybrid."
+          },
+          {
+            "location": "NettyConnectionReaderImpl.peek",
+            "checked": "RecoveredInputChannel behavior in peek and readBuffer."
+          },
+          {
+            "location": "TieredStorageNettyServiceImpl.setupInputChannels",
+            "checked": "Registration pairing for each subpartition."
+          },
+          {
+            "location": "TieredStorageConsumerSpec",
+            "checked": "All construction and read sites updated."
+          },
+          {
+            "location": "DiskTierConsumerAgent / MemoryTierConsumerAgent constructors",
+            "checked": "One reader per subpartition; peek filters by the index set."
+          },
+          {
+            "location": "RemoteTierConsumerAgent constructor",
+            "checked": "Init set and its interaction with peek, getNextBuffer and notifications."
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Union acknowledgeAllDataProcessed throws while the single tiered view ignores it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 203,
+            "reason": "SingleInputGate.acknowledgeAllRecordsProcessed (line 1128) skips the channel call when tiered storage is enabled, and the union is only used with tiered storage."
+          },
+          {
+            "title": "Single-subpartition channels hit TieredStorageResultSubpartitionView.peek, which throws",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/tiered/netty/TieredStorageResultSubpartitionView.java",
+            "line": 119,
+            "reason": "InputChannel.java:111-114 and 198-199, and CreditBasedSequenceNumberingViewReader lines 119, 140 and 247, return the fixed id when the set has size 1."
+          },
+          {
+            "title": "SortBufferAccumulator's EVENT_BUFFER check no longer catches the new event types",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/tiered/storage/SortBufferAccumulator.java",
+            "line": 222,
+            "reason": "It only guards large records; EndOfData and EndOfPartition serialize to a few bytes and do not reach the large-record path."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 26,
+        "output_tokens": 26490,
+        "cache_read_input_tokens": 1403102,
+        "cache_creation_input_tokens": 134435,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 26,
+            "outputTokens": 26490,
+            "cacheReadInputTokens": 1403102,
+            "cacheCreationInputTokens": 134435,
+            "webSearchRequests": 0,
+            "costUSD": 0.9430022000000002,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 14519,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 134435,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9430022000000002,
+        "estimated_cost_usd": null,
+        "duration_s": 170.799
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "api/RecoveryMetadata (class, accessors, write/read stubs, equals/hashCode)",
+            "checked": "Immutable. write/read are never reached because EventSerializer special-cases the class. Restore path traced under RemoteInputChannel."
+          },
+          {
+            "location": "EventSerializer to/from RECOVERY_METADATA",
+            "checked": "Writes and reads 8 bytes symmetrically; no threading or lifecycle aspect."
+          },
+          {
+            "location": "Buffer.DataType END_OF_DATA / END_OF_PARTITION / RECOVERY_METADATA, getDataType",
+            "checked": "Searched for consumers that compare with EVENT_BUFFER; HsSubpartitionConsumer is affected."
+          },
+          {
+            "location": "BufferReaderWriterUtil header values",
+            "checked": "END_OF_DATA and END_OF_PARTITION round-trip through spilled files."
+          },
+          {
+            "location": "DeduplicatedQueue.poll/isEmpty",
+            "checked": "Set and queue stay consistent; callers hold the union lock."
+          },
+          {
+            "location": "ResultPartition.createSubpartitionView(indexSet)",
+            "checked": "Union construction order against producer-thread notifications; partial failure while creating views."
+          },
+          {
+            "location": "RoundRobinSubpartitionSelector",
+            "checked": "Walked partial-record stickiness, null reads and re-notification; END_OF_SEGMENT clears stickiness."
+          },
+          {
+            "location": "UnionResultSubpartitionView (all methods)",
+            "checked": "Lock coverage, lock order, wake-ups, buffer ownership on release, error path, constructor/notifyViewCreated visibility."
+          },
+          {
+            "location": "RemoteInputChannel.getInflightBuffersUnsafe",
+            "checked": "Traced snapshot to restore through RecoveredChannelStateHandler."
+          },
+          {
+            "location": "SingleInputGate fields and constructor",
+            "checked": "Accessed by the task thread under inputChannelsWithData."
+          },
+          {
+            "location": "SingleInputGate.convertRecoveredInputChannels",
+            "checked": "New queueChannel call; consumer client starts afterwards; no stale recovered channel object found queued."
+          },
+          {
+            "location": "SingleInputGate.waitAndGetNextData END_OF_DATA/END_OF_PARTITION counting",
+            "checked": "Counter balance, requeueing and ownership of dropped buffers."
+          },
+          {
+            "location": "SingleInputGate.readBufferFromInputChannel RECOVERY_METADATA",
+            "checked": "Reachability and stored status."
+          },
+          {
+            "location": "SingleInputGate.readBufferFromTieredStore",
+            "checked": "Loop termination, partial-record pinning, segment switching, interaction with netty threads."
+          },
+          {
+            "location": "SingleInputGate.AvailabilityNotifierImpl",
+            "checked": "Maps built once at construction and only read afterwards."
+          },
+          {
+            "location": "SingleInputGateFactory",
+            "checked": "Shared channel only for hybrid with tiered storage; specs match channel indexes."
+          },
+          {
+            "location": "NettyConnectionReaderImpl.peekNextBufferSubpartitionId",
+            "checked": "Recovered-channel guard; Remote and Local peek implementations."
+          },
+          {
+            "location": "TieredStorageNettyServiceImpl.setupInputChannels",
+            "checked": "One registration per subpartition, same setup thread."
+          },
+          {
+            "location": "TieredStorageConsumerSpec",
+            "checked": "Immutable holder."
+          },
+          {
+            "location": "Disk/MemoryTierConsumerAgent constructors",
+            "checked": "One reader per subpartition over a shared channel; peek and read consistency."
+          },
+          {
+            "location": "RemoteTierConsumerAgent constructor",
+            "checked": "initSubpartitionIds now holds several ids; followed its use in peek and getNextBuffer."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Deadlock at a segment switch: producer union moves to another subpartition after END_OF_SEGMENT while the consumer stays pinned to the old one",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 945,
+            "trigger": "A shared channel consumes subpartitions Y and X over netty (memory or disk tier). Y's data buffer is followed by END_OF_SEGMENT while X also has data.",
+            "wrong_behavior": "The producer union treats END_OF_SEGMENT as non-partial and sends X's buffers next on the same FIFO channel. The consumer stored (partial=true, Y) from the preceding DATA_BUFFER. TieredStorageConsumerClient handles END_OF_SEGMENT internally and recurses for Y; the channel head is now X, so readBuffer returns empty. The gate then keeps asking only for Y, so X at the head is never consumed and Y's next segment stays behind it. The job hangs.",
+            "evidence": "UnionResultSubpartitionView.cacheBuffer sets partial only for DATA_BUFFER (~line 137), so END_OF_SEGMENT unpins. SingleInputGate:945-947 reuses lastSubpartitionId; 968-984 updates status only when a buffer is present. TieredStorageConsumerClient.getNextBuffer handles END_OF_SEGMENT by recursion without returning it. NettyConnectionReaderImpl.readBuffer returns empty when peek != subpartitionId. TieredStorageResultSubpartitionView.getNextBuffer stops after END_OF_SEGMENT until the next segment is required.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Task thread can spin forever in the new while(true) loop when the remote tier is configured",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 977,
+            "trigger": "Remote storage path set, shared channel with more than 1 subpartition. Subpartition X's first buffer is served by the memory or disk agent (so RemoteTierConsumerAgent.getNextBuffer is never called for X), then the netty queue is momentarily empty.",
+            "wrong_behavior": "Memory and disk peek return -1. Remote peek keeps returning X from initSubpartitionIds without checking availability. getNextBuffer(X) uses the cached non-remote agent and returns empty, so nothing removes X. Because size>1 the loop continues with the same X. The task thread busy-loops while holding inputChannelsWithData: the mailbox and cancellation are blocked, and netty threads block in queueChannel, which can prevent the data that would end the loop.",
+            "evidence": "RemoteTierConsumerAgent.peekNextBufferSubpartitionId returns initSubpartitionIds.get(partitionId).iterator().next(); the entry is removed only in the remote getNextBuffer. TieredStorageConsumerClient.getNextBuffer calls only the cached agent, and on first use breaks at the first tier that returns a buffer. SingleInputGate:977-982 continues. TieredStorageConfiguration adds the remote tier after memory and disk.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Union view releaseAllResources never recycles cachedBuffers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 183,
+            "trigger": "The consumer cancels, fails over, or the connection closes while up to 10 buffers are cached (the normal state when credit is short).",
+            "wrong_behavior": "The cached buffers have already been polled out of the underlying views' queues, so releasing the views does not reach them. They are never recycled, and producer memory-tier or disk-read pool buffers leak across restarts. The method also takes no lock, so a concurrent cacheBuffer can poll more buffers from the views after release.",
+            "evidence": "UnionResultSubpartitionView.releaseAllResources only calls view.releaseAllResources() and sets isReleased; cachedBuffers is never drained. TieredStorageResultSubpartitionView.releaseQueue recycles only what is still in its payload manager.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Subpartition view can notify the union before notifyViewCreated registers it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/ResultPartition.java",
+            "line": 315,
+            "trigger": "While createSubpartitionView(i, unionView) is returning, the disk IO scheduler or the producer task thread writes for subpartition i and calls union.notifyDataAvailable(view) before unionView.notifyViewCreated(i, view).",
+            "wrong_behavior": "cacheBuffer reads a buffer and stores allViews.inverse().get(view) == null as its subpartition id. peekNextBufferSubpartitionId then unboxes null and throws an NPE on the netty or consumer thread. notifyViewCreated also mutates the HashBiMap without the union lock while other threads read it under the lock.",
+            "evidence": "TieredStorageNettyServiceImpl.createResultSubpartitionView registers the availability listener and calls connectionEstablished before returning the view; DiskIOScheduler.connectionEstablished calls triggerScheduling. UnionResultSubpartitionView.notifyViewCreated is unsynchronized; cacheBuffer ends with Tuple2.of(buffer, allViews.inverse().get(currentView)); peek returns cachedBuffers.peek().f1 as int.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Dropped END_OF_DATA / END_OF_PARTITION buffers are not recycled",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 854,
+            "trigger": "A shared channel receives all but the last of the per-subpartition EndOfData/EndOfPartition events, for example on a LocalInputChannel reading events from the disk tier.",
+            "wrong_behavior": "`continue` discards the Buffer without recycleBuffer(). transformEvent, which normally recycles it, is never reached. A pooled segment (the local channel passes the producer's buffer through) is never returned to the pool.",
+            "evidence": "SingleInputGate:854-861 `continue` with no recycle; transformEvent recycles in its finally block. Open step: that disk-tier event buffers are backed by pooled read segments; remote netty events are unpooled.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Read errors are now consumed on the producer's notify thread and the consumer is not told",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 164,
+            "trigger": "A producer-side error payload (for example a disk read failure) is at the head of a subpartition view when union.notifyDataAvailable prefetches it.",
+            "wrong_behavior": "getNextBuffer releases that view and throws IOException, which is rethrown as RuntimeException into the producer or IO thread. The error is gone from the queue, union.isReleased() stays false and the tiered view's getFailureCause() is null, so no ErrorResponse is sent. The consumer can wait forever. Before this change, the netty or consumer thread read the error and propagated it.",
+            "evidence": "UnionResultSubpartitionView.notifyDataAvailable catches IOException and throws RuntimeException; TieredStorageResultSubpartitionView.readNettyPayload calls releaseAllResources() and throws; getFailureCause returns null. Open step: the exact writer.close(error) notification call path was not read.",
+            "confidence": 0.45
+          },
+          {
+            "title": "HsSubpartitionConsumer no longer treats END_OF_PARTITION / END_OF_DATA as events that bypass credit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionConsumer.java",
+            "line": 129,
+            "trigger": "Legacy hybrid shuffle, remote consumer with zero credit (notably zero exclusive buffers), and END_OF_DATA or END_OF_PARTITION at the head.",
+            "wrong_behavior": "getAvailabilityAndBacklog compares with EVENT_BUFFER only, so the event is reported unavailable without credit. It adds nothing to the backlog that would make the consumer grant credit, so it may never be sent. This also disagrees with CreditBasedSequenceNumberingViewReader.getNextDataType, which uses isEvent().",
+            "evidence": "HsSubpartitionConsumer:127-131 `cachedNextDataType == Buffer.DataType.EVENT_BUFFER`; Buffer.getDataType now returns END_OF_DATA/END_OF_PARTITION for these events. Open step: whether getSubpartitionBacklog counts events.",
+            "confidence": 0.4
+          },
+          {
+            "title": "RecoveryMetadata written to channel state would be restored as record bytes",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/RemoteInputChannel.java",
+            "line": 809,
+            "trigger": "An unaligned checkpoint with in-flight data on a RemoteInputChannel consuming more than 1 subpartition, followed by restore.",
+            "wrong_behavior": "Channel state keeps bytes only, not the DataType. The 8-byte event is restored into a regular data buffer and fed to the record deserializer, corrupting the stream. The RECOVERY_METADATA branch in SingleInputGate would not fire. That branch also always stores partial=false.",
+            "evidence": "RemoteInputChannel:797-815 appends the event to inflightBuffers; RecoveredChannelStateHandler.recover copies bytes into a buffer from requestBufferBlocking. Currently looks unreachable, because shared channels require hybrid (batch) shuffle, which has no checkpoints.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "First EndOfPartition releases the whole union reader in the netty server",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestQueue.java",
+            "line": 300,
+            "reason": "writeAndFlushNextMessageIfPossible has no EndOfPartition-triggered release; readers are released only on cancel, channel close or error."
+          },
+          {
+            "title": "Recovered channel reads from the tiered store and calls the unsupported peek",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/tiered/netty/NettyConnectionReaderImpl.java",
+            "line": 47,
+            "reason": "peekNextBufferSubpartitionId returns -1 for RecoveredInputChannel, and readBufferFromTieredStore skips requeueing for it."
+          },
+          {
+            "title": "Lock-order deadlock between the union lock and the gate lock",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 172,
+            "reason": "notifyDataAvailable calls the listener outside the union lock. The only nested path (notifyRequiredSegmentId) runs on a thread that already holds the gate lock reentrantly, or on netty where the listener only schedules an event-loop task."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 24139,
+        "cache_read_input_tokens": 523708,
+        "cache_creation_input_tokens": 119208,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 24139,
+            "cacheReadInputTokens": 523708,
+            "cacheCreationInputTokens": 119208,
+            "webSearchRequests": 0,
+            "costUSD": 0.7706168,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 16355,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 119208,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7706168,
+        "estimated_cost_usd": null,
+        "duration_s": 157.22
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "api/RecoveryMetadata",
+            "checked": "Ctor, getter, throwing write/read (bypassed by EventSerializer), equals, hashCode, toString. OK."
+          },
+          {
+            "location": "EventSerializer serialize/deserialize",
+            "checked": "8-byte absolute puts and matching getInt. OK."
+          },
+          {
+            "location": "Buffer.DataType and getDataType",
+            "checked": "New ordinals are appended. Searched for EVENT_BUFFER comparisons; HsSubpartitionConsumer is affected. RECOVERY_METADATA has isBuffer=false."
+          },
+          {
+            "location": "BufferReaderWriterUtil header mapping",
+            "checked": "END_OF_DATA and END_OF_PARTITION round-trip. RECOVERY_METADATA is not written to files."
+          },
+          {
+            "location": "DeduplicatedQueue.poll/isEmpty",
+            "checked": "Set and queue stay consistent; poll on an empty queue returns null."
+          },
+          {
+            "location": "ResultPartition.createSubpartitionView",
+            "checked": "Size 1 is unchanged. For size>1, the listener can fire before notifyViewCreated."
+          },
+          {
+            "location": "RoundRobinSubpartitionSelector",
+            "checked": "Partial stickiness, re-add, remove and switchable traced."
+          },
+          {
+            "location": "SubpartitionSelector",
+            "checked": "Interface only."
+          },
+          {
+            "location": "UnionResultSubpartitionView",
+            "checked": "peek, getNextBuffer, cacheBuffer, both notify methods, release, resume, acknowledge, failure cause, availability, segment id, queued counts, buffer size. Problems in acknowledge, release and the construction race."
+          },
+          {
+            "location": "RemoteInputChannel.getInflightBuffersUnsafe",
+            "checked": "The metadata buffer fails the channel-state writer's isBuffer check."
+          },
+          {
+            "location": "SingleInputGate ctor, requestPartitions conversion",
+            "checked": "Counter arrays are sized by channel count; the queueChannel after conversion is fine."
+          },
+          {
+            "location": "SingleInputGate.waitAndGetNextData",
+            "checked": "END_OF_DATA and END_OF_PARTITION counting per channel is fine."
+          },
+          {
+            "location": "SingleInputGate.readBufferFromInputChannel",
+            "checked": "RECOVERY_METADATA handling; the partial flag is always false."
+          },
+          {
+            "location": "SingleInputGate.readBufferFromTieredStore",
+            "checked": "Partial and subpartition stickiness across END_OF_SEGMENT can hang."
+          },
+          {
+            "location": "AvailabilityNotifierImpl",
+            "checked": "Every subpartition maps to its channel index."
+          },
+          {
+            "location": "SingleInputGateFactory (create, createInputChannels, calculateNumChannels)",
+            "checked": "Shared and non-shared channel counts agree with the loops."
+          },
+          {
+            "location": "NettyConnectionReaderImpl.peek",
+            "checked": "-1 for a recovered channel. A single-subpartition channel returns its id without calling the view."
+          },
+          {
+            "location": "TieredStorageNettyServiceImpl.setupInputChannels",
+            "checked": "One registration per subpartition with the same channel index."
+          },
+          {
+            "location": "TieredStorageConsumerSpec",
+            "checked": "Accessor change only."
+          },
+          {
+            "location": "Disk/Memory consumer agents ctor",
+            "checked": "One reader per subpartition."
+          },
+          {
+            "location": "RemoteTierConsumerAgent ctor",
+            "checked": "All ids added to the initial set; peek and getNextBuffer drain it."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "UnionResultSubpartitionView.acknowledgeAllDataProcessed throws, but every consumer calls it on EndOfData",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 203,
+            "trigger": "New hybrid mode with one channel consuming 2 or more subpartitions. All EndOfData events arrive and the gate delivers the last one to CheckpointedInputGate.",
+            "wrong_behavior": "UnsupportedOperationException. With a local channel it is thrown on the task thread and the task fails. With a remote channel it is thrown in the producer's netty handler when the ack message arrives. The job cannot finish normally.",
+            "evidence": "CheckpointedInputGate.java:186-187 calls inputGate.acknowledgeAllRecordsProcessed on EndOfData. SingleInputGate.acknowledgeAllRecordsProcessed forwards to the channel. LocalInputChannel.java:331 calls subpartitionView.acknowledgeAllDataProcessed(). RemoteInputChannel.java:458 leads to CreditBasedSequenceNumberingViewReader.java:170, which makes the same call. TieredStorageResultSubpartitionView implements it as a no-op.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Shared channel hangs at a segment boundary: consumer stays pinned to subpartition A while the producer switches to B",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 945,
+            "trigger": "A channel consumes A and B. A sends DATA_BUFFERs and then END_OF_SEGMENT while B has data queued.",
+            "wrong_behavior": "The consumer's status stays (partial=true, A). TieredStorageConsumerClient absorbs END_OF_SEGMENT and asks for A's next segment. On the producer, END_OF_SEGMENT is not a DATA_BUFFER, so the union switches to B and sends B's buffers ahead of A's next segment. The channel head is B and the consumer only asks for A, so readBuffer returns empty forever and the task hangs.",
+            "evidence": "UnionResultSubpartitionView.java:139-142 sets partial only for DATA_BUFFER, so END_OF_SEGMENT releases the selector. TieredStorageResultSubpartitionView.getNextBuffer stops A until notifyRequiredSegmentId. TieredStorageConsumerClient.getNextBuffer recurses on END_OF_SEGMENT. NettyConnectionReaderImpl.readBuffer returns empty if peek != subpartitionId. SingleInputGate.java:971-986 updates the status only when a buffer is present, and returns empty while partial.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Union view can cache a buffer before the view is registered in allViews (null subpartition id)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/ResultPartition.java",
+            "line": 315,
+            "trigger": "createSubpartitionView(i, unionView) registers writers with the producers, and the disk IO scheduler or memory-tier producer thread adds a payload and notifies before notifyViewCreated(i, view) runs.",
+            "wrong_behavior": "cacheBuffer stores allViews.inverse().get(view), which is null. peekNextBufferSubpartitionId then unboxes null in the ternary with -1 and throws NPE. notifyViewCreated also writes the non-thread-safe HashBiMap without the lock while other threads may read it.",
+            "evidence": "TieredStorageNettyServiceImpl.java:139-142 registers the listener and calls connectionEstablished before returning the view. UnionResultSubpartitionView.java:84-94 (put without lock, unboxing) and 145 (inverse lookup).",
+            "confidence": 0.6
+          },
+          {
+            "title": "Cached buffers are never recycled when the union view is released",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 180,
+            "trigger": "Release on cancel, failure or a closed connection while cachedBuffers holds up to 10 buffers.",
+            "wrong_behavior": "The buffers were already polled from the underlying views, so releasing those views does not free them. Producer pool buffers leak. The method also takes no lock, so a concurrent notification can cache more buffers during or after release.",
+            "evidence": "releaseAllResources (lines 180-185) only releases allViews and sets isReleased. It never touches cachedBuffers, and cacheBuffer does not check isReleased.",
+            "confidence": 0.88
+          },
+          {
+            "title": "RecoveryMetadata in-flight buffer fails the channel-state writer's isBuffer check",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/RemoteInputChannel.java",
+            "line": 809,
+            "trigger": "An unaligned checkpoint on a RemoteInputChannel with more than one subpartition and at least one in-flight data buffer. Whether checkpoints occur in this batch-only configuration is the open point.",
+            "wrong_behavior": "checkArgument(buffer.isBuffer()) throws IllegalArgumentException in the channel state writer. Even if it were written, only the bytes are persisted and recovery reads them as DATA_BUFFER, so the metadata would be taken for record data.",
+            "evidence": "Buffer.java: RECOVERY_METADATA has isBuffer=false. ChannelStateWriteRequest.checkBufferIsBuffer is applied to every input-data buffer. RecoveredChannelStateHandler replays persisted bytes into ordinary network buffers.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Legacy hybrid shuffle no longer treats END_OF_PARTITION or END_OF_DATA as available without credit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/Buffer.java",
+            "line": 380,
+            "trigger": "Old hybrid mode (HsResultPartition): the next cached buffer is EndOfData or EndOfPartition and the consumer has 0 credits.",
+            "wrong_behavior": "HsSubpartitionConsumer compares cachedNextDataType == EVENT_BUFFER, which these events no longer match, so availability is false. The end event waits for credit and can stall if none is announced.",
+            "evidence": "HsSubpartitionConsumer.java:127-131 against the new mappings in Buffer.DataType.getDataType. The open step is whether credit always arrives eventually.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Recovered metadata computes the partial-record flag from the metadata buffer itself",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 928,
+            "trigger": "A RECOVERY_METADATA buffer is read after restoring in-flight data that ends in a partial record.",
+            "wrong_behavior": "The flag is always false because the buffer's type is RECOVERY_METADATA, so the gate does not stay on the recorded final subpartition. The metadata event is also passed on to the task.",
+            "evidence": "SingleInputGate.java:920-932: inside the RECOVERY_METADATA branch it tests getDataType() == DATA_BUFFER, then returns the buffer.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Every DATA_BUFFER is treated as partial, so an idle subpartition blocks the others",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 139,
+            "trigger": "A emits a data buffer ending on a record boundary and then nothing for a long time, while B has data queued.",
+            "wrong_behavior": "The selector keeps returning A and B is not sent until A produces again. This could deadlock if A's producer is waiting for buffers held by B; that step is unproven.",
+            "evidence": "UnionResultSubpartitionView.java:139-142 and RoundRobinSubpartitionSelector.getNextSubpartitionToConsume, which returns the last subpartition while partial.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Single-subpartition tiered local channel would hit the throwing peek of TieredStorageResultSubpartitionView",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/InputChannel.java",
+            "line": 197,
+            "reason": "InputChannel.peekNextBufferSubpartitionId returns the fixed subpartitionId when the channel has one subpartition. CreditBasedSequenceNumberingViewReader.java:247 does the same on the server."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 24284,
+        "cache_read_input_tokens": 816024,
+        "cache_creation_input_tokens": 131997,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 24284,
+            "cacheReadInputTokens": 816024,
+            "cacheCreationInputTokens": 131997,
+            "webSearchRequests": 0,
+            "costUSD": 0.8524624000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 15782,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 131997,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8524624000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 156.117
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The union unpins on END_OF_SEGMENT because it only pins for DATA_BUFFER. The gate keeps (partial=true, Y) because TieredStorageConsumerClient swallows the event and recurses. readBuffer returns empty while the channel head belongs to X, and nothing resets the pin."
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "runtime-D2"
+            ],
+            "decision": "report",
+            "reason": "The dismissal is wrong when a remote tier is configured. waitAndGetNextData falls through to the tiered read in the same call that consumes EndOfChannelState, so the channel is always still a RecoveredInputChannel. RemoteTierConsumerAgent.peek returns an init subpartition, the memory/disk agent is tried first, and readBuffer line 66 calls the peek that throws UnsupportedDataTypeException."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The remote peek returns initSubpartitionIds.iterator().next() until the remote agent's own getNextBuffer is called for that id. The client only asks the locked memory/disk agent, so `continue` repeats with the same id while holding inputChannelsWithData."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. releaseAllResources never touches cachedBuffers, and child views only drain their own payload queues. The method takes no lock, and cacheBuffer does not check isReleased."
+          },
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. `continue` skips transformEvent, the only place that recycles events. ProducerMergedPartitionFileReader.sliceBuffer returns slices that retain the pooled read segment, also for events, and LocalInputChannel passes such slices through."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C4",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. createResultSubpartitionView registers the listener and starts disk scheduling before returning, while notifyViewCreated runs afterwards without the lock. cacheBuffer can store a null id, which peek unboxes."
+          },
+          {
+            "ids": [
+              "runtime-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed, and worse than claimed. failReader writes the error and calls notifyAvailable on the IO thread. The union polls it and throws a RuntimeException, which reaches the catch Throwable in DiskIOScheduler.triggerScheduling and calls FatalExitExceptionHandler."
+          },
+          {
+            "ids": [
+              "contracts-C5"
+            ],
+            "decision": "drop",
+            "reason": "PartitionRequestQueue only polls readers registered after getAvailabilityAndBacklog().isAvailable() or next.moreAvailable(). For the union both require a non-empty cachedBuffers, and only this netty thread drains it, so peek cannot return -1 followed by a buffer."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C7",
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "When the next type is one of these events, CreditBasedSequenceNumberingViewReader.getNextDataType uses isEvent() and returns it without credit. PartitionRequestQueue then re-registers the reader through next.moreAvailable(), so the changed comparison in HsSubpartitionConsumer does not hold the event back."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C8",
+              "statements-C5"
+            ],
+            "decision": "drop",
+            "reason": "Needs a channel with more than one subpartition. SingleInputGateFactory's isSharedInputChannelSupported allows that only for tiered hybrid shuffle, which is batch-only and has no unaligned checkpoints. No reachable path found."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "statements-C7"
+            ],
+            "decision": "drop",
+            "reason": "The flag is indeed always false, but RECOVERY_METADATA is only created by an unaligned checkpoint on a shared channel, and those exist only for tiered hybrid batch shuffle. No reachable path found."
+          },
+          {
+            "ids": [
+              "statements-C1"
+            ],
+            "decision": "drop",
+            "reason": "SingleInputGate.acknowledgeAllRecordsProcessed forwards to the channel only under `if (!enabledTieredStorage())`, and shared channels exist only with tiered storage."
+          },
+          {
+            "ids": [
+              "statements-C8"
+            ],
+            "decision": "drop",
+            "reason": "Treating every DATA_BUFFER as partial is a deliberate choice documented in cacheBuffer, needed to keep spanning records contiguous. EndOfData finally releases the pin, and no deadlock was shown."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal is correct: the enabledTieredStorage() guard in SingleInputGate.acknowledgeAllRecordsProcessed prevents the call."
+          },
+          {
+            "ids": [
+              "contracts-D2",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal is correct: InputChannel and CreditBasedSequenceNumberingViewReader return the fixed subpartitionId for single-subpartition sets."
+          },
+          {
+            "ids": [
+              "contracts-D3"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal is correct: the check sits in writeLargeRecord, which these tiny events do not reach."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal is correct: PartitionRequestQueue releases readers only on cancel, close or error."
+          },
+          {
+            "ids": [
+              "runtime-D3"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal is correct: the union calls the listener outside its lock, and the nested notifyRequiredSegmentId path is reentrant or only schedules an event-loop task."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Shared channel hangs at a segment boundary because producer and consumer disagree on the pinned subpartition",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 139,
+            "failure": "A channel consumes subpartitions X and Y, and Y fills a segment (data buffers, then END_OF_SEGMENT) while X has data queued. The union pins only on DATA_BUFFER, so END_OF_SEGMENT releases the pin and X's buffers are sent next. On the consumer, TieredStorageConsumerClient swallows END_OF_SEGMENT, so SingleInputGate keeps (partial=true, Y) and only asks for Y. NettyConnectionReaderImpl.readBuffer returns empty because the head belongs to X, so X is never consumed, Y's next segment stays queued behind it, and the job hangs.",
+            "fix": "When the buffer is END_OF_SEGMENT, keep the previous partial-record state in cacheBuffer, so the union stays on the same subpartition until its next segment is requested. Add a test with a segment switch while another subpartition has data."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "With a remote tier, the first tiered read on a recovered channel throws UnsupportedDataTypeException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/tiered/netty/NettyConnectionReaderImpl.java",
+            "line": 66,
+            "failure": "Remote storage is configured and a channel consumes more than one subpartition. When the gate consumes EndOfChannelState, readRecoveredOrNormalBuffer falls through to readBufferFromTieredStore in the same call, before the channel is converted. RemoteTierConsumerAgent's peek returns an initial subpartition, and the client tries the memory/disk agent first. Its readBuffer calls RecoveredInputChannel.peekNextBufferSubpartitionId(), which throws because only the peek method here got the RecoveredInputChannel guard, so the task fails at startup.",
+            "fix": "Return Optional.empty() at the start of readBuffer when the provided channel is a RecoveredInputChannel, before the required segment id is recorded. Alternatively, skip the tiered read in SingleInputGate for recovered channels, since conversion requeues the channel."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Task thread spins forever holding the gate lock when the remote tier keeps offering an already claimed subpartition",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 982,
+            "failure": "Remote storage is configured, and subpartition X of a shared channel was first served by the memory or disk tier, so RemoteTierConsumerAgent never removed X from initSubpartitionIds. Once the netty queue is empty and the last buffer was an event, the remote peek returns X again, but the client asks only X's locked memory/disk agent and gets nothing. The new `continue` repeats this with the same X while holding inputChannelsWithData. The task thread busy-loops, netty threads block in queueChannel, and other subpartitions available only in the remote tier are never read, so the job can hang.",
+            "fix": "Make every iteration progress. For example, have the remote agent drop an initial/available subpartition once it has been offered or is owned by another tier, and leave the loop when peek returns a subpartition that just yielded no buffer."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "UnionResultSubpartitionView leaks its cached buffers on release",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 182,
+            "failure": "A consumer is cancelled, fails or disconnects while the union holds up to 10 prefetched buffers, which is normal when credit is short. Those buffers were already polled from the child views, so releasing the children does not recycle them, and releaseAllResources never touches cachedBuffers. Memory-tier buffers and segments of the TaskManager-wide batch shuffle read pool are lost on each such release. The method also takes no lock, so a concurrent notifyDataAvailable can cache more buffers after release.",
+            "fix": "Under `lock`, set isReleased and drain cachedBuffers, then recycle the drained buffers and release the child views. Make cacheBuffer and notifyDataAvailable return early when isReleased is set."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Swallowed END_OF_DATA / END_OF_PARTITION buffers are never recycled",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/consumer/SingleInputGate.java",
+            "line": 854,
+            "failure": "A shared channel receives the first N-1 END_OF_DATA or END_OF_PARTITION events of its N subpartitions. Both new branches `continue` without recycling, and transformEvent, which normally recycles events, is never reached. For a local channel reading the disk tier, the event is a slice that retains a pooled read segment. That segment never returns to the shared BatchShuffleReadBufferPool, so repeated tasks drain the pool and disk reads stall or time out.",
+            "fix": "Call buffer.get().recycleBuffer() before both `continue` statements."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Child view can deliver data to the union before it is registered, causing an NPE",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/ResultPartition.java",
+            "line": 316,
+            "failure": "createSubpartitionView(i, unionView) registers the listener and starts disk scheduling before it returns, so an IO or producer thread can notify the union before notifyViewCreated(i, view) runs. cacheBuffer then stores allViews.inverse().get(view) == null as the subpartition id, and peekNextBufferSubpartitionId throws an NPE when unboxing it. notifyViewCreated also modifies the HashBiMap without the lock while notifications from earlier views read it.",
+            "fix": "Make registration atomic with respect to notifications. For example, hold the union's lock in notifyViewCreated, do not cache from views that are not registered yet, and call cacheBuffer/notify the listener once all views are registered."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "A disk read error is thrown on the IO thread and terminates the TaskManager",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/UnionResultSubpartitionView.java",
+            "line": 165,
+            "failure": "A disk read fails or a read-buffer request times out in the middle of a segment while the union's cache is empty. DiskIOScheduler.failReader queues the error payload and calls notifyAvailable, and the union now polls it right there on the IO thread. The child view throws an IOException, which is rethrown as a RuntimeException out of DiskIOScheduler.run into the handler that calls FatalExitExceptionHandler. The whole TaskManager process exits instead of the error being sent to the one affected consumer.",
+            "fix": "Do not throw from notifyDataAvailable. Store the exception in the union, notify the availability listener, report the union as available, and throw the stored exception from getNextBuffer/peekNextBufferSubpartitionId on the consuming thread."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 16913,
+        "cache_read_input_tokens": 454358,
+        "cache_creation_input_tokens": 141343,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 16913,
+            "cacheReadInputTokens": 454358,
+            "cacheCreationInputTokens": 141343,
+            "webSearchRequests": 0,
+            "costUSD": 1.5599156,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8878,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 141343,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.5599156,
+        "estimated_cost_usd": null,
+        "duration_s": 134.552
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Shared channel hangs at a segment boundary because producer and consumer disagree on the pinned subpartition",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "UnionResultSubpartitionView.cacheBuffer treats only DATA_BUFFER as partial. END_OF_SEGMENT therefore releases the pin and the round-robin selector moves to X. TieredStorageConsumerClient.java:124-129 swallows END_OF_SEGMENT and recurses for the same subpartition. NettyConnectionReaderImpl.java:66 then returns empty because the queue head belongs to X. SingleInputGate's lastBufferStatus stays (true, Y), so later calls only ask for Y and never drain X. MemoryTierProducerAgent.java:125-129 emits END_OF_SEGMENT straight after data buffers, so any multi-segment subpartition can trigger this."
+      },
+      {
+        "title": "With a remote tier, the first tiered read on a recovered channel throws UnsupportedDataTypeException",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SingleInputGate.readRecoveredOrNormalBuffer falls through to readBufferFromTieredStore once stateConsumedFuture is done, while the channel is still a RecoveredInputChannel. RemoteTierConsumerAgent.java:106-112 returns an initial subpartition. The client then tries the memory/disk agent first, which reaches NettyConnectionReaderImpl.readBuffer line 66, and that has no RecoveredInputChannel guard. With more than one subpartition, InputChannel.java:197-201 delegates to RecoveredInputChannel.peekNextBufferSubpartitionIdInternal (line 196), which throws."
+      },
+      {
+        "title": "Task thread spins forever holding the gate lock when the remote tier keeps offering an already claimed subpartition",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "RemoteTierConsumerAgent removes X from initSubpartitionIds only in its own getNextBuffer (lines 131-138). TieredStorageConsumerClient.java:99-119 never calls that once the memory or disk agent has served X. Peek (lines 106-112) keeps returning iterator().next() == X, and the claimed agent returns empty. The new `continue` in SingleInputGate.readBufferFromTieredStore then repeats with no state change, inside synchronized(inputChannelsWithData). It is reachable after X's END_OF_DATA or END_OF_PARTITION when the netty queue is empty, and a Y that exists only in the remote tier is never offered."
+      },
+      {
+        "title": "UnionResultSubpartitionView leaks its cached buffers on release",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "UnionResultSubpartitionView.releaseAllResources only releases the child views and sets isReleased. It never drains cachedBuffers and takes no lock. The cached buffers (up to 10) were already polled out of the child's NettyPayloadManager, so TieredStorageResultSubpartitionView.releaseQueue (lines 228-237) cannot recycle them. Disk-tier buffers hold segments of the TaskManager-wide BatchShuffleReadBufferPool, so cancelling or failing a consumer leaks shared memory."
+      },
+      {
+        "title": "Swallowed END_OF_DATA / END_OF_PARTITION buffers are never recycled",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The new branches in SingleInputGate.waitAndGetNextData `continue` without recycling. Events are normally recycled only in the finally block of transformEvent (SingleInputGate.java:1034-1038), which is skipped here. For local disk-tier reads, ProducerMergedPartitionFileReader.java:232-235 creates each event as a retained slice of a pooled read segment. The segment never returns to the BatchShuffleReadBufferPool, and this happens in normal execution, not only on failure."
+      },
+      {
+        "title": "Child view can deliver data to the union before it is registered, causing an NPE",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "TieredStorageNettyServiceImpl.java:139-142 registers the listener and calls connectionEstablished before returning the view. DiskIOScheduler.connectionEstablished (lines 156-166) immediately schedules reads on an IO thread. ResultPartition calls notifyViewCreated only after createSubpartitionView returns. An early notification makes cacheBuffer store a null id from allViews.inverse().get(view), and peekNextBufferSubpartitionId then unboxes it. The HashBiMap is also mutated without the lock. The window is small but it is a real race on every shared channel setup."
+      },
+      {
+        "title": "A disk read error is thrown on the IO thread and terminates the TaskManager",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "DiskIOScheduler.failReader (lines 491-498) queues an error payload and calls notifyAvailable on the IO thread. That now runs UnionResultSubpartitionView.notifyDataAvailable, then cacheBuffer, then the child's getNextBuffer. The child throws IOException for the error payload (TieredStorageResultSubpartitionView.java:196-199), and the union rethrows it as RuntimeException. Nothing catches it before DiskIOScheduler.java:321-326, which calls FatalExitExceptionHandler. Before this commit the listener only enqueued the reader, so a read error or buffer timeout failed just the consumer."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 9946,
+      "cache_read_input_tokens": 382321,
+      "cache_creation_input_tokens": 105751,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 9946,
+          "cacheReadInputTokens": 382321,
+          "cacheCreationInputTokens": 105751,
+          "webSearchRequests": 0,
+          "costUSD": 1.1214322,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 4481,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 105751,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 1.1214322,
+      "estimated_cost_usd": null,
+      "duration_s": 76.25
+    }
+  },
+  "timestamp": "2026-12-24T15:01:07.438808+00:00"
+}

@@ -1,0 +1,145 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-37663",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "a5b0d3297748c1be47ad579a88f24df2255a8df1",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found one real concurrency bug in the new queue, plus a few minor issues. I traced these by reading the code and did not run any tests.\n\n## MAJOR\n\n**1. Stale `Condition` entries in `notFull` can leave a blocked fetcher stuck**\n`FutureCompletingBlockingQueue.java`, `waitOnPut` / `signalNextPutter` / `put`\n\n`waitOnPut` adds the thread's condition to `notFull`, but only `signalNextPutter` ever removes it. A thread that leaves `await()` another way (`wakeUpPuttingThread`, interrupt or spurious wakeup) leaves its entry behind. A later `dequeue` can then spend its only signal on that stale entry.\n\nWith capacity 1 (the new default) and two fetchers:\n1. The queue is full. Fetcher A blocks, so `notFull = [cA]`.\n2. A is woken through `wakeUpPuttingThread(A)`, for example by `addSplits`. `put` returns `false`, and `cA` stays queued.\n3. Fetcher B blocks, so `notFull = [cA, cB]`.\n4. The consumer polls. `dequeue` signals `cA`, where nobody is waiting.\n5. The queue is now empty and B is still parked. Further `poll()` calls on the empty queue return early and signal nobody. `enqueue` doesn't signal a putter at capacity 1 either.\n\nB stays stuck until some other thread puts an element and the consumer takes it. If A is idle, blocked in a long `fetch()` or shut down, B stalls indefinitely and its splits stop making progress.\n\nThe only in-tree manager, `SingleThreadFetcherManager`, normally has one putter, so this mainly affects multi-fetcher subclasses of `SplitFetcherManager`, which its Javadoc explicitly supports. With a single fetcher, the leftover entries are duplicates of its own condition, so they waste space but don't stall it.\n\n**Suggested fix:** remove the entry whenever the wait ends:\n```java\nnotFull.add(cond);\ntry {\n    cond.await();\n} finally {\n    notFull.remove(cond); // no-op if signalNextPutter already polled it\n}\n```\nA signal can also reach a thread that then exits through an interrupt, so consider calling `signalNextPutter()` on that path if there is still space. Add a test with two putters: block A, wake it, block B, `poll()` once, and assert that B completes.\n\n## MINOR\n\n**2. Per-fetcher state is never released**\n`FutureCompletingBlockingQueue.java`, `maybeCreateCondition`\n\n`putConditionAndFlags` is indexed by fetcher ID, and IDs only increase (`fetcherIdGenerator`). `SingleThreadFetcherManager` creates a new fetcher each time an idle one has been shut down. A long-running source with intermittent split assignment therefore grows and copies this array indefinitely. Growth is slow, but it has no bound. A map keyed by ID, with removal in the fetcher's shutdown hook, would fix it.\n\n**3. `TestingSplitReader` can lose a wakeup**\n`TestingSplitReader.java`, `fetch` / `wakeUp`\n\n`notifyAll()` has no matching flag. If `wakeUp()` runs after `FetchTask` checks `isWakenUp()` but before `fetch()` reaches `wait()`, the reader blocks until another wakeup arrives, so a test can hang or wait out the close timeout. A spurious wakeup would also return `null` without the task being woken, and `put` would then throw an NPE. Set a flag in `wakeUp()` and wait in a loop on it.\n\n**4. New queue tests can miss failures**\n`FutureCompletingBlockingQueueTest.java`, `testConcurrency` / `testWakeUpPut`\n\n- `fail()` and the assertions run on spawned threads, so `testConcurrency` can pass even if they fail.\n- `bitSet.get(value)` is called outside the `synchronized` block.\n- In `testWakeUpPut`, a failed assertion skips `latch.countDown()`, so the test hangs instead of failing.\n\nCapture errors and rethrow them on the test thread, and do the check and set under one lock.\n\n**5. `removeAssignedSplit` is now unused**\n`SplitFetcher.java`, `run`\n\nThe callback now calls `assignedSplits::remove` directly. That leaves the private method dead and drops its debug log of removed splits. Restore `this::removeAssignedSplit` or delete the method.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 8919,
+    "cache_read_input_tokens": 155717,
+    "cache_creation_input_tokens": 46901,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8919,
+        "cacheReadInputTokens": 155717,
+        "cacheCreationInputTokens": 46901,
+        "webSearchRequests": 0,
+        "costUSD": 0.2923817,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5442,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 46901,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.2923817,
+    "estimated_cost_usd": null,
+    "duration_s": 60.463
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`waitOnPut` adds the thread's condition to `notFull`, but only `signalNextPutter` ever removes it. A thread that leaves `await()` another way (`wakeUpPuttingThread`, interrupt or spurious wakeup) leaves its entry behind. A later `dequeue` can then spend its only signal on that stale entry.",
+    "reasoning": "Finding 1 matches the ground-truth root cause exactly. It identifies that only signalNextPutter removes entries from notFull, so wakeup or spurious exits leave stale conditions behind. It also explains that a later signal is wasted on a stale entry, leaving a truly blocked putter parked while the queue has space, and it mentions duplicate entries. It proposes the correct fix (remove in a finally block).\n\nThere are five distinct findings. Finding 1 is the real bug. Findings 2 (unbounded per-fetcher state), 3 (TestingSplitReader lost wakeup) and 4 (tests can miss failures) are plausible, actionable concerns. Finding 5 (unused removeAssignedSplit and a dropped debug log) is minor cleanup, counted as noise. Finding 2 is slow growth and borderline, but it is a concrete observation, so it is not counted as noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 589,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2707,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 589,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2707,
+          "webSearchRequests": 0,
+          "costUSD": 0.0170001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2707,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0170001,
+      "estimated_cost_usd": null,
+      "duration_s": 4.495
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "9f462a472c90",
+  "scoring_hash": "8f537532f73d",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Stale Condition entries in notFull can leave a blocked fetcher stuck",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "FutureCompletingBlockingQueue.java:219-224 adds the condition to notFull before await(). Only signalNextPutter (226-230) removes it, so a wakeup through wakeUpPuttingThread (179-191) leaves the entry behind. At capacity 1, dequeue (207-217) signals exactly one entry. If that entry is stale, the signal is lost. poll() on the now empty queue returns null at 129-131, and enqueue (202) never signals because sizeBefore < 0 is false. The wakeup is reachable through SplitFetcher.addSplits -> wakeUp -> FetchTask.wakeUp (FetchTask.java:96). A woken fetcher usually retries put, but the leftover duplicate entry survives that and can absorb a later signal while the fetcher is in a long fetch(). It needs at least two fetchers. The in-tree SingleThreadFetcherManager normally has one, but the SplitFetcherManager Javadoc (48-51) explicitly supports one thread per split. The result is a stalled source in a public base class, and the fix is small."
+      },
+      {
+        "title": "Per-fetcher state in putConditionAndFlags is never released",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "maybeCreateCondition (FutureCompletingBlockingQueue.java:232-240) only grows the array, and nothing clears its slots. Fetcher ids increase monotonically (SplitFetcherManager.java:133), and SingleThreadFetcherManager.java:45-50 creates a new fetcher after an idle one is removed. The cost is one array reference plus, only for fetchers that blocked or were woken in put, a small condition object. That is negligible next to creating a thread and split reader per fetcher, so it is not worth acting on."
+      },
+      {
+        "title": "TestingSplitReader can lose a wakeup or return null on a spurious wakeup",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "TestingSplitReader.java:50-53 does a bare wait() with no flag or loop, and wakeUp() (63-67) only calls notifyAll(). A notify that arrives before wait() is therefore lost. A spurious return yields null, which reaches put() from FetchTask.java:64 and throws an NPE at FutureCompletingBlockingQueue.java:85-87. The practical effect is negligible. This is a test mock used only in SourceReaderBaseTest.java:193, whose helper adds splits before the fetcher starts and does not close the reader, so the lost-wakeup race is not exercised there. The previous wakeUp() was a no-op, so this is already an improvement."
+      },
+      {
+        "title": "New queue tests can miss failures (assertions on spawned threads, unsynchronized bitSet.get, latch hang)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In FutureCompletingBlockingQueueTest.java:132-134, fail() runs on a consumer thread. The AssertionError kills only that thread, and the main thread just calls join() (142-144), so a duplicate-consumption bug leaves testConcurrency green. bitSet.get at 132 is outside the lock taken at 135. In testWakeUpPut, a failed assertion at 85-86 skips countDown() at 87, so the untimed latch.await() at 94 hangs. These are the main tests for a new hand-written concurrency primitive, and propagating the errors is a cheap fix."
+      },
+      {
+        "title": "removeAssignedSplit is now unused and its debug log is lost",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "SplitFetcher.java:89 now calls assignedSplits::remove directly. A repo-wide grep finds removeAssignedSplit only at its private definition (SplitFetcher.java:288-292). Behavior is the same apart from a dropped LOG.debug, so this is cosmetic dead code."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 5086,
+      "cache_read_input_tokens": 150933,
+      "cache_creation_input_tokens": 39006,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 5086,
+          "cacheReadInputTokens": 150933,
+          "cacheCreationInputTokens": 39006,
+          "webSearchRequests": 0,
+          "costUSD": 0.4439866,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1571,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 39006,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.4439866,
+      "estimated_cost_usd": null,
+      "duration_s": 45.085
+    }
+  },
+  "timestamp": "2026-12-24T13:24:35.783471+00:00"
+}

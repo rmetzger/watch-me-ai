@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-22982",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "febce3597bc927a839bcd7dae679c531401b6ad7",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found four issues in this commit. These come from reading the code; I ran nothing, neither the tests nor a reproduction.\n\n## BLOCKING\n\n**1. `PythonMapMergeRule.matches` can throw `ClassCastException` on a valid query**\n`PythonMapMergeRule.java:66-69`\n\n- **Mechanism:** `PythonUtil.isNonPythonCall` returns `false` for any node that isn't a `RexCall`, because `FunctionFinder.visitNode` returns `false`. A `RexInputRef` or `RexFieldAccess` therefore passes that guard and reaches `(RexCall) topProjects.get(0)`.\n- **Failing path:** `t.where(t.a > 1).select(row_udf(t.a).get('x'))`\n  - `SPLIT_REX_FIELD` and `PUSH_CONDITION` produce three stacked calcs: `[f0.x]` → `[row_udf(a)]` → `[a, where a > 1]`.\n  - The top project is a `RexFieldAccess`, so the cast fails during planning.\n- **Scope:** the rule is in the general batch and stream `LOGICAL_REWRITE` sets. It inspects every stack of three calcs, not only those from `map()`.\n- **Fix:** require `instanceof RexCall` and `PythonUtil.isPythonCall(...)` for both the top and bottom projects before casting or merging. The bottom check has the same hole: a plain column reference currently counts as a \"Python call\".\n\n**2. `matches` assumes the middle calc's first input column is a row**\n`PythonMapMergeRule.java:85-89`\n\n- **Mechanism:** `getFieldList().get(0).getValue().getFieldList()` runs before anything checks that column 0 is a struct. On a scalar type such as `INT`, Calcite fails an assertion, or throws an NPE when assertions are off.\n- **Failing path:** `t.select(int_udf(t.a).alias('x')).select((col('x') + 1).alias('y')).map(g)`\n  - The calcs are merged and then re-split into `[g(f0)]` → `[f0 + 1]` → `[int_udf(a)]`.\n  - All the earlier checks pass, and the middle calc's input column is `INT`.\n- **Fix:** return `false` unless that column's type `isStruct()`.\n\n**3. General and pandas functions get merged into one calc**\n`PythonMapMergeRule.java:143-178`\n\n- **Mechanism:** the rule never compares `PythonFunctionKind`. `t.map(general_udf).map(pandas_udf)`, or the reverse order, becomes `pandas_udf(general_udf(...))` in a single calc.\n- **Why nothing fixes it later:** `PythonCalcSplitPandasInProjectionRule` has already run, since the rules execute in sequence. `CommonExecPythonCalc` selects the pandas operator if any expression is pandas, so the general function receives `pandas.Series` batches instead of single values. This gives wrong results or a runtime failure, where the unmerged plan ran each function in its own operator.\n- **Fix:** merge only when the top and bottom calls have the same function kind, and add a mixed-kind plan test.\n\n## MAJOR\n\n**4. `wrap_inputs_as_row` no longer builds the expected row in several cases**\n`operation_utils.py:46-54`\n\nThe new pass-through decides from the runtime type of a single argument, so it can't tell a chained map result from an ordinary column value.\n\n- **Single `ROW` column:** for a table with one column `r ROW<a, b>`, `t.map(f)` used to give `f` a `Row(r)`, so `x[0]` was `r`. It now gives `f` the value `r` itself, so `x[0]` is `r.a`. This changes behaviour for queries that involve no chaining. The same helper is used on the aggregate path (line 198), and a pandas `DataFrame` column is affected in the same way.\n- **Chained results that aren't a `Row` or tuple:** merged functions now pass raw Python objects to each other without going through the row coder.\n  - If the first function returns a list `[1, 2]` for its `ROW` result, the second receives `Row([1, 2])`, a one-field row, so `x[1]` fails.\n  - A `None` result becomes `Row(None)` instead of a row of null fields.\n- **Fix:** have the planner or proto mark inputs that are already a whole row from a chained call, instead of guessing by type. Normalise that result (list, tuple or `None`) to the declared row shape.\n\n## Test coverage\nThe new plan test only chains the same general function three times, and the Python test only chains two pandas functions. Neither covers issues 1–4. Cases for mixed kinds, a non-row middle input, a top-level field access and a single `ROW` column would.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 10210,
+    "cache_read_input_tokens": 192537,
+    "cache_creation_input_tokens": 60479,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 10210,
+        "cacheReadInputTokens": 192537,
+        "cacheCreationInputTokens": 60479,
+        "webSearchRequests": 0,
+        "costUSD": 0.3632897,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6254,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 60479,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3632897,
+    "estimated_cost_usd": null,
+    "duration_s": 71.766
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.7,
+    "matched_excerpt": "`PythonUtil.isNonPythonCall` returns `false` for any node that isn't a `RexCall`... A `RexInputRef` or `RexFieldAccess` therefore passes that guard and reaches `(RexCall) topProjects.get(0)`.",
+    "reasoning": "Finding 1 identifies the main root cause exactly. The `!isNonPythonCall` guard lets non-call nodes such as RexInputRef or RexFieldAccess through, so the RexCall cast on the top projection throws ClassCastException. It also notes the same hole in the bottom check and proposes the right fix. The triggering query differs from the ground-truth example (field access rather than a filtered select), but the mechanism is the same.\n\nThe review misses the second part of the ground truth: the rule checks only the middle Calc's condition, so a filter on the top or bottom Calc is ignored and a top filter is discarded on merge. It is graded as caught because the primary failure is precisely identified, though coverage of the full bug description is incomplete.\n\nThe other findings (non-struct middle input, mixed general and pandas merge, wrap_inputs_as_row behaviour) are concrete, reasoned defect claims and are not counted as noise. The test-coverage note supports these findings and is not counted separately.",
+    "total_findings": 4,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 974,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2820,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 974,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2820,
+          "webSearchRequests": 0,
+          "costUSD": 0.0213021,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 384,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2820,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0213021,
+      "estimated_cost_usd": null,
+      "duration_s": 7.091
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ecb67ca9e1b3",
+  "scoring_hash": "fa83fe1b21b1",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T13:23:08.181882+00:00"
+}

@@ -1,0 +1,981 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-26543",
+  "subsystem": "python",
+  "split": "holdout",
+  "introducing_sha": "a68698264ce1ebc37921ad6517eccd5c3700aeeb",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Leftover debug code dumps the worker environment to /tmp/test.txt\n`flink-python/pyflink/fn_execution/beam/beam_boot.py:109`\n\n- **Failure:** Every non-loopback Python worker start, i.e. every cluster deployment, appends str(env) to the fixed path /tmp/test.txt. The environment holds the TaskManager's variables plus the full operator configuration (jobOptions is now config.toMap()), so credentials can end up in a file that grows without bound. If the file belongs to another OS user, or /tmp is missing or full, open() raises before the harness is launched and the Python worker cannot start.\n- **Fix:** Delete the `with open('/tmp/test.txt', 'a')` block.\n\n## 2. [MAJOR] Aggregate job options are set after the runner has already read them, disabling the default state cache\n`flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/AbstractPythonStreamAggregateOperator.java:161`\n\n- **Failure:** Run a streaming Python UDAF or table aggregate without setting python.state.cache-size explicitly. super.open() creates and opens the runner, and BeamPythonFunctionRunner.open() only adds the state_cache_size experiment if the key is already in jobOptions. configJobOptions() adds the default afterwards, so the experiment is never sent and the harness runs without its cross-bundle state cache. The old constructor code always passed the default, so this is a silent throughput regression for default configurations.\n- **Fix:** Add these defaults before the runner is created, e.g. call configJobOptions() at the start of createPythonFunctionRunner(), where jobOptions is already initialized, and remove the call after super.open().\n\n## 3. [MAJOR] Loopback worker pool accepts unauthenticated requests on all network interfaces\n`flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py:62`\n\n- **Failure:** Any local-mode PyFlink job opens an insecure gRPC port on `[::]`, although only `localhost` is advertised. A remote host that reaches the port can call StartWorker with its own params and provision_endpoint. The client process then applies the caller's sys.path, cwd and environment and connects an SDK harness to the caller's control service, which can send pickled functions to execute. This is remote code execution on the developer's machine.\n- **Fix:** Bind only to the loopback interface, e.g. add_insecure_port('localhost:0').\n\n## 4. [MAJOR] Stale loopback address keeps loopback active after it is reported as disabled\n`flink-python/pyflink/table/table_environment.py:1757`\n\n- **Failure:** With parallelism > 1, run any execute_sql first (a CREATE TABLE is enough), then add_python_archive, then the INSERT. The first call stores loopback.server.address in the table config. The later call only logs that loopback is disabled and leaves the key in place, so beam_boot still sends the workers to the old, still running server. Parallel workers then chdir one shared process into different archive directories, which is the case the guard is meant to prevent. The DataStream branch has the same omission on the environment config.\n- **Fix:** Remove loopback.server.address from the configuration whenever loopback is not used, in both _before_execute and _generate_stream_graph.\n\n## 5. [MAJOR] Archives guard checks only the default parallelism, not the operators' parallelism\n`flink-python/pyflink/datastream/stream_execution_environment.py:884`\n\n- **Failure:** Use add_python_archive with env.set_parallelism(1) and ds.map(f).set_parallelism(4) in a local job. The guard sees only the environment parallelism of 1 and enables loopback. Workers from different slots then chdir the same process into different temporary archive directories, and when the subtask owning the current one closes, its directory is deleted and the other subtasks' relative archive reads fail. The Table path has the same gap when table.exec.resource.default-parallelism is above 1 while parallelism.default is 1.\n- **Fix:** Compute the maximum parallelism over the environment and its transformations for DataStream, and also consider table.exec.resource.default-parallelism for Table, before enabling loopback.\n\n## 6. [MAJOR] Loopback mode silently ignores the configured python.executable\n`flink-python/pyflink/table/table_environment.py:1749`\n\n- **Failure:** Run a local job with set_python_executable pointing to another interpreter, e.g. a virtualenv with the UDF's packages. The condition here and the one in StreamExecutionEnvironment._generate_stream_graph never look at python.executable. The configured interpreter runs only beam_boot, which forwards to the client, so the UDFs execute in the client's interpreter. Packages available only in the configured environment are missing, or other versions are used without any warning.\n- **Fix:** In both places, skip loopback when python.executable is set to something other than sys.executable.\n\n## 7. [MAJOR] Loopback worker leaves the client in a deleted working directory with worker environment variables\n`flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py:98`\n\n- **Failure:** Run a local job with python archives at parallelism 1, then let the script continue. os.chdir moves the whole client process into the job's temporary archives directory and nothing restores it. ProcessPythonEnvironmentManager.close() deletes that directory, so later relative file access or os.getcwd() in the user's program fails. os.environ.update(params) likewise leaves worker variables such as PYFLINK_GATEWAY_DISABLED=true in the client, where child Python processes inherit them.\n- **Fix:** Save the original cwd and environment and restore them when the last worker finishes, or do not use loopback when _PYTHON_WORKING_DIR is needed.\n\n## 8. [MAJOR] UDFs use the client's already imported modules instead of the job's requirements and files\n`flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py:96`\n\n- **Failure:** Run a local job whose set_python_requirements pins a version of a package the client has already imported, such as cloudpickle, or a second job that ships a changed module with the same name. The worker only prepends paths to sys.path, so `import` returns the module cached in the client's sys.modules. The UDF silently runs with the wrong version or stale code. The commit removed the test_dependency.py assertion that cloudpickle is loaded from the requirements directory.\n- **Fix:** Fall back to a separate process when a requested dependency conflicts with a module that is already loaded, or at least when python requirements are configured, and log that loopback is disabled.\n\n## 9. [MAJOR] PYTHONPATH is split on ':' and breaks on Windows\n`flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py:93`\n\n- **Failure:** Run a local job on Windows with several Python files or requirements, giving a PYTHONPATH like `C:\\a;C:\\b`. Java joins the entries with File.pathSeparator, which is ';' there, but this code splits on ':'. That cuts at the drive letters and leaves entries such as `\\a;C` in sys.path. The UDF's imports then fail with ModuleNotFoundError.\n- **Fix:** Split with os.pathsep.\n\n## 10. [MINOR] Parameter lock stays held if applying the worker parameters fails\n`flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py:91`\n\n- **Failure:** If a job fails or is cancelled while a worker is starting, its temporary directory can be deleted before the worker thread calls os.chdir, which then raises. The lock is released only on the success path, so it stays held. Every later worker on the same servicer, including those of the restarted job, blocks in acquire() and never connects, so the job hangs.\n- **Fix:** Use `with self._parse_param_lock:` around the block.\n\n## 11. [MINOR] Every execution starts another gRPC server that is stopped only at interpreter exit\n`flink-python/pyflink/table/table_environment.py:1767`\n\n- **Failure:** In a long-lived local session such as a notebook, each execute_sql (including DDL without any Python UDF), to_pandas or execute_insert calls _before_execute and starts a new BeamFnLoopbackWorkerPoolServicer. DataStream execute() and get_execution_plan() do the same. The only stop is an atexit hook that also keeps the server referenced, so listening ports and server threads accumulate with the number of statements.\n- **Fix:** Start one loopback server per process, lazily, and reuse its address.\n\n## 12. [MINOR] Loopback worker silences the client's logging and leaves closed handlers attached\n`flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py:117`\n\n- **Failure:** Any local job with a Python UDF sets the root logger of the user's process to ERROR and never restores it. The user's own INFO and WARNING messages that rely on the root level disappear for the rest of the program. Each worker also adds an FnApiLogRecordHandler to the root logger that is closed but never removed, so later records keep going to a growing list of dead handlers.\n- **Fix:** Do not change the root logger level in loopback mode, and call logging.getLogger().removeHandler(fn_log_handler) before closing it.",
+  "review_usage": {
+    "input_tokens": 62,
+    "output_tokens": 59816,
+    "cache_read_input_tokens": 2311455,
+    "cache_creation_input_tokens": 385950,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 54,
+        "outputTokens": 47219,
+        "cacheReadInputTokens": 2067595,
+        "cacheCreationInputTokens": 285806,
+        "webSearchRequests": 0,
+        "costUSD": 1.8222814999999999,
+        "thinkingTokens": 21459,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 285806
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 12597,
+        "cacheReadInputTokens": 243860,
+        "cacheCreationInputTokens": 100144,
+        "webSearchRequests": 0,
+        "costUSD": 1.101896,
+        "thinkingTokens": 4133,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 100144
+      }
+    },
+    "reported_cost_usd": 2.9241775,
+    "estimated_cost_usd": null,
+    "duration_s": 253.94
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.98,
+    "matched_excerpt": "",
+    "reasoning": "No finding says that beam_boot.py's loopback branch ignores the StartWorker response, so that StartWorkerResponse.error is dropped and the script exits as if it had succeeded. Finding 1 is in beam_boot.py but concerns a leftover debug write. Finding 10 concerns a lock left held when applying parameters raises inside the worker pool service. That is a different mechanism (a hang), and it does not mention the unchecked response or the lost startup error. The noise count is a judgment call: the module-caching point (8) and the server-accumulation point (11) are treated as the more marginal or design-level findings. The claims were not verified against the code.",
+    "total_findings": 12,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 595,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4377,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 595,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4377,
+          "webSearchRequests": 0,
+          "costUSD": 0.0237401,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 204,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4377,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0237401,
+      "estimated_cost_usd": null,
+      "duration_s": 5.234
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "89d44afb7789",
+  "scoring_hash": "a1612bbe049a",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs debugging.md (en/zh)",
+            "checked": "Skipped (docs); used only for the stated intent of local debugging."
+          },
+          {
+            "location": "StreamExecutionEnvironment.__init__ / _generate_stream_graph",
+            "checked": "Local-target condition, archives guard (env config key matches add_python_archive), parallelism source, server lifecycle, config propagation into operators."
+          },
+          {
+            "location": "test_stream_execution_environment.py",
+            "checked": "Test only; noted which behaviours are forced into remote mode."
+          },
+          {
+            "location": "beam_boot.py",
+            "checked": "Loopback branch, env forwarding through the bash runner, leftover debug write, ignored StartWorker response, early process exit."
+          },
+          {
+            "location": "BeamFnLoopbackWorkerPoolServicer.__init__/start",
+            "checked": "Bind address, shutdown/atexit, one server per call."
+          },
+          {
+            "location": "StartWorker / StopWorker",
+            "checked": "Daemon thread; error response is ignored by the caller."
+          },
+          {
+            "location": "_start_sdk_worker_main",
+            "checked": "Compared with the subprocess path: interpreter, env, cwd, sys.path, logging setup, lock handling."
+          },
+          {
+            "location": "TableEnvironment.__init__ / _before_execute",
+            "checked": "All callers (execute_sql, execute, to_pandas, execute_insert, StatementSet.execute), merged config keys, parallelism source, stale config, legacy env overload."
+          },
+          {
+            "location": "test_dependency.py / test_case_utils.py",
+            "checked": "Tests only; used as evidence of behaviour that differs in loopback mode."
+          },
+          {
+            "location": "PythonConfigUtil.configPythonOperator / generateNewPythonConfig",
+            "checked": "Merge precedence is unchanged (old operator config overrides env); Configuration replaces PythonConfig consistently."
+          },
+          {
+            "location": "AbstractOneInput/TwoInputPythonFunctionOperator (datastream)",
+            "checked": "jobOptions moved to the base class; built at open from the merged config."
+          },
+          {
+            "location": "AbstractPythonFunctionOperator fields/ctor/open/accessors/createPythonEnvironmentManager/getFlinkMetricContainer",
+            "checked": "Transient initialisation order; no caller uses pythonConfig before open; no remaining getPythonConfig/setPythonConfig callers."
+          },
+          {
+            "location": "PythonCoProcess/KeyedCoProcess/KeyedProcess/Process operators",
+            "checked": "copy() passes config; argument order unchanged."
+          },
+          {
+            "location": "AbstractStatelessFunctionOperator",
+            "checked": "jobOptions is now the full config, a superset including table.exec.timezone."
+          },
+          {
+            "location": "AbstractPythonStreamAggregateOperator ctor/open/getUserDefinedFunctionsProto/configJobOptions",
+            "checked": "Ordering of configJobOptions against runner open: broken."
+          },
+          {
+            "location": "Arrow aggregate, over-window, scalar, Arrow scalar and table function operators",
+            "checked": "pythonConfig is read only after super.open(); no behaviour change."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Stream aggregate job options are added after the runner has already been opened",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/AbstractPythonStreamAggregateOperator.java",
+            "line": 161,
+            "trigger": "A streaming Python UDAF or table aggregate with python.state.cache-size left at its default (not in the config map).",
+            "wrong_behavior": "BeamPythonFunctionRunner gets no state_cache_size experiment, so Beam's cross-bundle state cache is disabled (size 0). Previously the default was always sent. Map state (data views, distinct aggregates) is re-fetched from the Java state backend every bundle, a silent performance regression. PYTHON map-state batch size is unaffected because it falls back to its default.",
+            "evidence": "open() calls super.open() (line 160) and only then configJobOptions() (161). super.open() runs createPythonFunctionRunner() and pythonFunctionRunner.open() (AbstractPythonFunctionOperator.java:130-131). BeamPythonFunctionRunner.open reads jobOptions.containsKey(STATE_CACHE_SIZE) at :219-228 and env.putAll(jobOptions) at :399, both before the puts. state_impl.py:349-358 disables caching when Beam's cache is off. The old buildJobOptions ran in the constructor.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Leftover debug code appends the whole worker environment to /tmp/test.txt",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 109,
+            "trigger": "Every process-mode Python worker start on a cluster (non-loopback branch).",
+            "wrong_behavior": "All environment variables, now including the entire operator Configuration (jobOptions = config.toMap()) and any credentials in the TaskManager environment, are written to a file in /tmp that grows without bound. If /tmp/test.txt is owned by another user or /tmp is unwritable or full, open() raises and the worker fails to start.",
+            "evidence": "beam_boot.py: with open('/tmp/test.txt', 'a') as fd: fd.write(str(env) + '\\n'); env = dict(os.environ). BeamPythonFunctionRunner.java:399 env.putAll(jobOptions).",
+            "confidence": 0.99
+          },
+          {
+            "title": "Loopback worker pool listens unauthenticated on all interfaces",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 61,
+            "trigger": "Any local-mode PyFlink job on a networked machine; a remote host calls StartWorker on the ephemeral port.",
+            "wrong_behavior": "The caller controls params (env, cwd, sys.path) and provision_endpoint. It can point the SDK harness at its own control service and have it run pickled functions, which is remote code execution in the client process.",
+            "evidence": "worker_server.add_insecure_port('[::]:0') although the advertised address is localhost; StartWorker performs no validation.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Loopback mode ignores the configured Python executable",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1749,
+            "trigger": "A local job that sets python.executable or set_python_executable (e.g. a venv inside add_python_archive, parallelism 1) that differs from the client interpreter. Same for DataStream.",
+            "wrong_behavior": "UDFs run in the client's interpreter as threads. The configured interpreter and its packages are silently ignored, giving import errors or different library versions.",
+            "evidence": "The condition checks only _remote_mode, local target and archives+parallelism. beam_boot.py:79-91 forwards to the pool instead of launching python_exec. The tests asserting the executable set _remote_mode=True (test_dependency.py) to keep passing.",
+            "confidence": 0.9
+          },
+          {
+            "title": "requirements.txt versions are not honoured for already-imported modules",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 93,
+            "trigger": "Local job with set_python_requirements pinning a package the client process has already imported (e.g. cloudpickle).",
+            "wrong_behavior": "Prepending the install dir to sys.path does not reload sys.modules, so the UDF uses the client's version, not the pinned one. Updated python files are likewise not reloaded between jobs.",
+            "evidence": "Only sys.path.insert(0, path) is done. test_dependency.py dropped the assertion that cloudpickle is loaded from the requirements install dir.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Worker params permanently mutate the client's cwd and environment",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 98,
+            "trigger": "Local job with python archives (parallelism 1), followed by client code using a relative path, or a second job or TableEnvironment with a different table.exec.timezone or dependencies.",
+            "wrong_behavior": "The client process stays chdir'ed into the job's temporary archives directory, which is deleted when the environment manager closes, so relative paths fail or os.getcwd raises. os.environ keeps PYFLINK_GATEWAY_DISABLED, PYTHONPATH and timezone values. Concurrent jobs overwrite each other's timezone and cwd.",
+            "evidence": "os.chdir(params['_PYTHON_WORKING_DIR']); os.environ.update(params) with no restore. ProcessPythonEnvironmentManager.java:134 deletes baseDirectory on close; coders.py:82 reads the timezone from os.environ.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Archives/parallelism guard misses the real job parallelism",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1755,
+            "trigger": "add_python_archive with effective parallelism > 1 but parallelism.default unset: a pure TableEnvironment on a multi-core machine, or StreamTableEnvironment over env.set_parallelism(4). DataStream: operator-level set_parallelism(>1) with env parallelism 1.",
+            "wrong_behavior": "Loopback stays enabled. Several operator instances chdir one shared process into different archive directories, and when one closes and deletes its directory the others' relative file access fails.",
+            "evidence": "parallelism = int(config.get_string(\"parallelism.default\", \"1\")) ignores the execution environment's parallelism; the DataStream path uses only self.get_parallelism(). The docs state loopback must be off when parallelism > 1 with archives.",
+            "confidence": 0.75
+          },
+          {
+            "title": "A new gRPC server is started on every execution and never stopped until exit",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1766,
+            "trigger": "A long-lived local session (notebook, loop) calling execute_sql, including DDL such as CREATE TABLE, or to_pandas; also every DataStream get_execution_plan or execute.",
+            "wrong_behavior": "Each call opens another listening server and port, kept alive by the atexit registration, so ports, sockets and threads accumulate, even for jobs with no Python UDF.",
+            "evidence": "_before_execute, called from execute_sql (:873), unconditionally runs BeamFnLoopbackWorkerPoolServicer().start(); start() registers atexit with a reference to the server and there is no reuse.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Stale loopback address survives in TableConfig after loopback is disabled",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1757,
+            "trigger": "First execution with parallelism 1, then add_python_archive and parallelism.default=2, then execute again on the same TableEnvironment.",
+            "wrong_behavior": "The warning says loopback is disabled, but loopback.server.address remains in the table configuration and workers still use loopback.",
+            "evidence": "The warning branch never removes the key set by an earlier call on self.get_config().get_configuration().",
+            "confidence": 0.85
+          },
+          {
+            "title": "Loopback harness changes the client's logging and likely drops UDF info logs",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 119,
+            "trigger": "Local job in loopback mode whose UDF calls logging.info or print.",
+            "wrong_behavior": "The root logger level is forced to ERROR for the whole client process, so UDF and user info logs are dropped. The subprocess path redirects print/stdout into logging and, as I understand Beam's sdk_worker_main, logs at INFO. Repeated workers also add handlers to the root logger.",
+            "evidence": "logging.getLogger().setLevel(logging.ERROR) and addHandler(fn_log_handler), never restored; beam_sdk_worker_main.py redirects print and stdout only under __main__. Beam's INFO level was not verified in installed source.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Boot process exits right after StartWorker",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 91,
+            "trigger": "Loopback worker takes more than about 5s to connect to the control service (loaded machine, slow GetProvisionInfo), or StartWorker returns an error.",
+            "wrong_behavior": "Beam's process environment factory checks that the launched process is alive while waiting for the worker, and would fail the job since beam_boot has already exited. The StartWorkerResponse.error is also ignored, so failures surface only indirectly.",
+            "evidence": "client.StartWorker(request) is the last statement of the branch and its return value is discarded. The ProcessEnvironmentFactory liveness loop is from my knowledge of Beam and was not read here.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Parameter lock is not released if applying params fails",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 92,
+            "trigger": "os.chdir raises, e.g. the working directory was already removed.",
+            "wrong_behavior": "_parse_param_lock stays held, and every later worker thread on this servicer blocks forever.",
+            "evidence": "acquire() and release() with no with/try-finally around chdir and environ.update.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Archives guard might check a key that add_python_archive never sets",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1757,
+            "reason": "Both add_python_archive methods write PythonOptions.PYTHON_ARCHIVES (python.archives), and configurePythonDependencies copies the input config, so the key survives in the merged config."
+          },
+          {
+            "title": "Env vars with dotted names might be dropped by the runner shell",
+            "file": "flink-python/pyflink/bin/pyflink-udf-runner.sh",
+            "line": 43,
+            "reason": "The runner is bash, which passes inherited non-identifier env names on to child processes."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 20,
+        "output_tokens": 17637,
+        "cache_read_input_tokens": 846350,
+        "cache_creation_input_tokens": 101582,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 20,
+            "outputTokens": 17637,
+            "cacheReadInputTokens": 846350,
+            "cacheCreationInputTokens": 101582,
+            "webSearchRequests": 0,
+            "costUSD": 0.667373,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8089,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 101582,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.667373,
+        "estimated_cost_usd": null,
+        "duration_s": 135.5
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs/*/debugging.md",
+            "checked": "Docs only; skipped."
+          },
+          {
+            "location": "stream_execution_environment.py __init__ / _generate_stream_graph",
+            "checked": "Env config mutation, server lifetime per call, parallelism and archive gating; execute_and_collect bypasses this path."
+          },
+          {
+            "location": "beam_boot.py __main__",
+            "checked": "Loopback branch exit relative to Beam's process-liveness wait; process branch side effects (debug file write)."
+          },
+          {
+            "location": "beam_worker_pool_service.py __init__/start/StartWorker/StopWorker",
+            "checked": "Server ownership and stop (atexit only), bind address, daemon threads, StopWorker no-op."
+          },
+          {
+            "location": "beam_worker_pool_service.py _start_sdk_worker_main",
+            "checked": "Process-global mutation (sys.path, cwd, environ, root logger), lock release on failure, handler cleanup."
+          },
+          {
+            "location": "table_environment.py __init__/_before_execute",
+            "checked": "Server per execute, persisted loopback address, merged config lookup."
+          },
+          {
+            "location": "test_dependency.py, test_case_utils.py",
+            "checked": "Tests; skipped."
+          },
+          {
+            "location": "PythonConfigUtil configPythonOperator / generateNewPythonConfig",
+            "checked": "Merge order kept: operator config overrides env config; works on Configuration now."
+          },
+          {
+            "location": "AbstractOneInput/TwoInput operator constructors and getJobOptions removal",
+            "checked": "jobOptions now built in open() from the merged config, before the runner is created."
+          },
+          {
+            "location": "AbstractPythonFunctionOperator open/get/setConfiguration/createPythonEnvironmentManager/getFlinkMetricContainer",
+            "checked": "Transient pythonConfig and jobOptions are set in open() before every use; config is serialized with the operator."
+          },
+          {
+            "location": "PythonProcess/CoProcess/KeyedProcess/KeyedCoProcess createRunner and copy",
+            "checked": "Pass jobOptions and config; copy() keeps the merged config."
+          },
+          {
+            "location": "AbstractStatelessFunctionOperator buildJobOptions removal",
+            "checked": "table.exec.timezone is still in config.toMap(); the whole config now becomes worker env."
+          },
+          {
+            "location": "AbstractPythonStreamAggregateOperator constructor/open/configJobOptions/proto",
+            "checked": "Order of option insertion relative to runner construction and open: broken."
+          },
+          {
+            "location": "Arrow aggregate, over-window, scalar, Arrow scalar, table function operators",
+            "checked": "pythonConfig is read only after super.open() has initialized it."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Aggregate state cache size is added to jobOptions after the runner has already been opened",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/AbstractPythonStreamAggregateOperator.java",
+            "line": 161,
+            "trigger": "Any Python UDAF / table aggregate / group window aggregate job that does not set python.state.cache-size explicitly (the default case).",
+            "wrong_behavior": "super.open() creates and opens the runner, which reads jobOptions for STATE_CACHE_SIZE (to set the state_cache_size experiment) and copies jobOptions into the worker env. The defaults are put afterwards, so neither sees them. The Beam harness state cache is silently disabled (size 0), and state is fetched over gRPC on every access, a severe throughput regression. MAP_STATE_ITERATE_RESPONSE_BATCH_SIZE is also absent from the env (the Java handler falls back to its default).",
+            "evidence": "AbstractPythonStreamAggregateOperator.java:160-161 calls super.open() then configJobOptions(); AbstractPythonFunctionOperator.java:105,130-131 creates and opens the runner inside super.open(); BeamPythonFunctionRunner.java:219-228 sets the experiment only if the key is present, and :399 does env.putAll(jobOptions). Previously buildJobOptions ran in the constructor and always put both keys.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Leftover debug code appends the whole worker environment to /tmp/test.txt",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 109,
+            "trigger": "Every process-mode (non-loopback, i.e. every cluster) Python worker start. Failure case: /tmp/test.txt already exists and is owned by another OS user, or /tmp is full or absent (Windows).",
+            "wrong_behavior": "open() raises and beam_boot dies before launching the harness, so all Python UDF tasks fail and keep failing on restart. Otherwise the file grows without bound and persists the full environment, including every job config entry (now all of config.toMap()) and any credentials.",
+            "evidence": "beam_boot.py non-loopback branch: `with open('/tmp/test.txt', 'a') as fd: fd.write(str(env) + '\\n')`, unguarded; BeamPythonFunctionRunner.java:399 puts jobOptions = config.toMap() into env.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Loopback worker chdirs the client process into a job temp directory that is later deleted",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 98,
+            "trigger": "Local execution with python.archives and parallelism 1, then the job finishes and the user script continues (second job, relative file access). Also operators with set_parallelism > env parallelism, which pass the gate and chdir the shared process to different directories.",
+            "wrong_behavior": "The client's cwd is never restored. ProcessPythonEnvironmentManager.close() deletes the base directory, so later relative paths and os.getcwd() in the user's program raise FileNotFoundError or resolve wrongly. Concurrent workers override each other's cwd.",
+            "evidence": "beam_worker_pool_service.py os.chdir(params['_PYTHON_WORKING_DIR']) with no restore; ProcessPythonEnvironmentManager.java:134 deletes baseDirectory, and :324 sets the working dir inside it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Each loopback worker sets the client's root logger to ERROR and leaves a closed log handler attached",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 121,
+            "trigger": "Any local-mode job with a Python UDF; repeated execute() calls or parallelism > 1.",
+            "wrong_behavior": "The user's process stops emitting INFO/WARNING root logs for the rest of its life. One FnApiLogRecordHandler per worker is added and only close()d, never removed, so later records are duplicated into dead handlers and their queues.",
+            "evidence": "_start_sdk_worker_main: logging.getLogger().setLevel(logging.ERROR); addHandler(fn_log_handler); the finally only calls fn_log_handler.close(). This logic was safe only in a disposable worker process.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Loopback permanently pollutes the client process environment, sys.path and module cache",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 99,
+            "trigger": "Local mode: run one job with add_python_file/requirements, then another in the same interpreter with changed or same-named modules, or with UDFs importing a package that the client already imported in a different version.",
+            "wrong_behavior": "os.environ keeps the worker variables (including PYFLINK_GATEWAY_DISABLED=true, inherited by child processes), sys.path keeps deleted temp dirs, and sys.modules serves stale or client-side modules instead of the job's files or requirements, so UDFs can run the wrong code.",
+            "evidence": "sys.path.insert and os.environ.update(params) with no restore; ProcessPythonEnvironmentManager.java:236 sets PYFLINK_GATEWAY_DISABLED. test_dependency.py was weakened because cloudpickle no longer resolves from the requirements dir.",
+            "confidence": 0.6
+          },
+          {
+            "title": "A new gRPC worker-pool server is started on every execute/plan call and never stopped until exit",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1767,
+            "trigger": "Long-lived local session (notebook, test loop) calling execute_sql/execute/to_pandas repeatedly, or get_execution_plan followed by execute on DataStream.",
+            "wrong_behavior": "Each call leaks a listening port, server threads and an atexit registration. Separately, the address stays in the config, so a later call that disables loopback (archives with parallelism > 1) still uses the old loopback server despite the warning.",
+            "evidence": "table_environment.py:1763-1767 and stream_execution_environment.py:890-892 create a fresh servicer each time; beam_worker_pool_service.py start() only registers atexit stop; the disabled branch does not remove loopback.server.address.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Loopback RPC server listens on all interfaces without authentication",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 66,
+            "trigger": "A local-mode job on a machine reachable over the network; a remote peer sends StartWorker with its own provision endpoint.",
+            "wrong_behavior": "The client process connects to the attacker's control service and runs its bundles (pickled functions), which is remote code execution. It can also set the process environment and cwd.",
+            "evidence": "add_insecure_port('[::]:0') although the advertised address is localhost; StartWorker trusts params and provision_endpoint.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Parameter lock is not released if applying worker params raises",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 89,
+            "trigger": "os.chdir or os.environ.update raises in one worker thread, e.g. the working dir was already removed by a cancelled or failed job.",
+            "wrong_behavior": "_parse_param_lock stays held, so any other worker thread on the same servicer blocks forever and never connects to the runner.",
+            "evidence": "self._parse_param_lock.acquire() ... release() without try/finally or with. Each execute creates a new servicer, which limits the reach to workers of the same job.",
+            "confidence": 0.35
+          },
+          {
+            "title": "beam_boot exits right after StartWorker while Beam still requires the process to be alive",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 79,
+            "trigger": "Loopback harness takes more than one 5s polling interval to connect to the control endpoint (slow machine or first-time import).",
+            "wrong_behavior": "ProcessEnvironmentFactory checks that the launched process is alive between waits; the launcher has already exited, so environment creation fails even though the in-process harness is starting. StartWorkerResponse.error is also ignored, so startup errors surface only as this generic failure.",
+            "evidence": "beam_boot.py loopback branch returns after client.StartWorker(request). The liveness check is in Beam's ProcessEnvironmentFactory, which I recalled and did not read here.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "table.exec.timezone lost for stateless operators after buildJobOptions removal",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/AbstractStatelessFunctionOperator.java",
+            "line": 95,
+            "reason": "jobOptions = config.toMap() in AbstractPythonFunctionOperator.open() copies every key, including table.exec.timezone."
+          },
+          {
+            "title": "pythonConfig is null when building protos or the metric container",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/AbstractPythonFunctionOperator.java",
+            "line": 104,
+            "reason": "It is assigned first in open(), before createPythonFunctionRunner(); the other readers run during or after that."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 14581,
+        "cache_read_input_tokens": 607429,
+        "cache_creation_input_tokens": 81174,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 14581,
+            "cacheReadInputTokens": 607429,
+            "cacheCreationInputTokens": 81174,
+            "webSearchRequests": 0,
+            "costUSD": 0.5312849,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6584,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 81174,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5312849,
+        "estimated_cost_usd": null,
+        "duration_s": 95.78
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamExecutionEnvironment.__init__ / _generate_stream_graph",
+            "checked": "Traced the local-target check, the parallelism/archives condition, server start per call and config propagation through configPythonOperator."
+          },
+          {
+            "location": "beam_boot.py loopback branch",
+            "checked": "Traced env forwarding, StartWorker response handling and process exit."
+          },
+          {
+            "location": "beam_boot.py process branch",
+            "checked": "Re-indented code is unchanged except the new /tmp/test.txt write."
+          },
+          {
+            "location": "BeamFnLoopbackWorkerPoolServicer.__init__/start",
+            "checked": "Checked the bind address, returned address, atexit stop and server lifetime."
+          },
+          {
+            "location": "StartWorker / StopWorker",
+            "checked": "Checked thread creation, error response and the no-op stop."
+          },
+          {
+            "location": "_start_sdk_worker_main",
+            "checked": "Checked lock, sys.path, chdir, os.environ, log handler and SdkHarness arguments."
+          },
+          {
+            "location": "TableEnvironment.__init__/_before_execute",
+            "checked": "Traced the callers (execute_sql, execute, table and statement set), the parallelism source and repeated invocation."
+          },
+          {
+            "location": "PythonConfigUtil.configPythonOperator / generateNewPythonConfig",
+            "checked": "Same merge precedence as before; now returns a Configuration."
+          },
+          {
+            "location": "AbstractOneInput/TwoInputPythonFunctionOperator",
+            "checked": "Removed jobOptions is replaced by the base class field, built from the merged config at open."
+          },
+          {
+            "location": "AbstractPythonFunctionOperator (fields, constructor, open, get/setConfiguration, env manager, metrics)",
+            "checked": "pythonConfig and jobOptions are transient and assigned before first use in open; config remains serializable; no remaining getPythonConfig callers in main code."
+          },
+          {
+            "location": "PythonCoProcess/KeyedCoProcess/KeyedProcess/Process operators (runner creation and copy)",
+            "checked": "jobOptions is set before createPythonFunctionRunner; copy passes the current config."
+          },
+          {
+            "location": "AbstractStatelessFunctionOperator",
+            "checked": "The runner is created inside super.open() after jobOptions is set; the timezone is still included via toMap."
+          },
+          {
+            "location": "AbstractPythonStreamAggregateOperator.open/getUserDefinedFunctionsProto/configJobOptions",
+            "checked": "Ordering of configJobOptions relative to runner open; found it runs too late."
+          },
+          {
+            "location": "Arrow aggregate, batch over-window, scalar, Arrow scalar and table function operators",
+            "checked": "pythonConfig is only accessed after super.open() assigns it or from within runner creation."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Debug code writes the whole worker environment to /tmp/test.txt",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 109,
+            "trigger": "Any non-loopback (cluster or process mode) Python worker start, including every production deployment.",
+            "wrong_behavior": "Appends str(env), including credentials and tokens in the environment and job config, to a fixed path in /tmp that grows without bound. If /tmp/test.txt belongs to another user, or /tmp does not exist (Windows), open() raises and the worker never starts.",
+            "evidence": "beam_boot.py non-loopback branch: env = dict(os.environ); with open('/tmp/test.txt','a') as fd: fd.write(str(env)+'\\n'), with no guard, before the harness is launched.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Stream aggregate job options are added after the runner is already opened",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/AbstractPythonStreamAggregateOperator.java",
+            "line": 161,
+            "trigger": "Any Python UDAF or table aggregate stream job that does not set python.state.cache-size explicitly.",
+            "wrong_behavior": "STATE_CACHE_SIZE is absent from jobOptions when BeamPythonFunctionRunner.open() builds the pipeline experiments and worker env, so the default 1000 is never passed and the Beam Python state cache is disabled. The default map-state batch size is also missing from the env.",
+            "evidence": "open() calls super.open() (line 160), which calls createPythonFunctionRunner() and runner.open(); BeamPythonFunctionRunner.java:219-228 and :399 read jobOptions there; configJobOptions() runs only afterwards at line 161. Before this commit the constructor's buildJobOptions always put both keys.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Loopback gRPC server listens on all interfaces without authentication",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 61,
+            "trigger": "Local-mode job on a machine reachable over the network; a remote host calls StartWorker with its own provision_endpoint and params (PYTHONPATH, _PYTHON_WORKING_DIR).",
+            "wrong_behavior": "The client process changes its sys.path, cwd and environment as the caller says and connects an SDK harness to the caller's control endpoint, which can send pickled functions: remote code execution.",
+            "evidence": "worker_server.add_insecure_port('[::]:0') binds all interfaces although the advertised address is localhost; StartWorker does no validation.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Loopback worker permanently mutates the client process's cwd, env and sys.path",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 93,
+            "trigger": "Local job with python-archives at parallelism 1; after it finishes the script continues (opens a relative path or runs a second job).",
+            "wrong_behavior": "The client's cwd is left in the worker's temporary archives directory, which ProcessPythonEnvironmentManager.close() deletes, so later relative paths fail. PYFLINK_GATEWAY_DISABLED, table.exec.timezone and other worker variables stay in os.environ. sys.path keeps deleted temp dirs, and already imported modules are not reloaded for later jobs. Concurrent workers overwrite each other's values.",
+            "evidence": "Lines 89-95: sys.path.insert, os.chdir(params['_PYTHON_WORKING_DIR']), os.environ.update(params), never restored; ProcessPythonEnvironmentManager.java:134 deletes the base directory containing that cwd.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Parameter lock is not released if applying parameters raises",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 88,
+            "trigger": "os.chdir or os.environ.update raises in one worker thread, e.g. the working directory no longer exists or a value is rejected.",
+            "wrong_behavior": "The lock stays held, so every later worker thread blocks forever and the jobs hang.",
+            "evidence": "acquire() at line 88 and release() at line 96 with no with/try-finally.",
+            "confidence": 0.8
+          },
+          {
+            "title": "PYTHONPATH is split on ':' which breaks Windows paths",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 90,
+            "trigger": "Local mode on Windows with add_python_file or any PYTHONPATH containing 'C:\\...;D:\\...'.",
+            "wrong_behavior": "Paths are cut at the drive colon and not split at ';', so sys.path gets garbage and UDF imports fail with ModuleNotFoundError.",
+            "evidence": "params['PYTHONPATH'].split(':'); Java joins with File.pathSeparator (ProcessPythonEnvironmentManager.java:391), and pyflink/bin/pyflink-udf-runner.bat exists.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Table path reads parallelism from parallelism.default with default '1'",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1755,
+            "trigger": "Local Table job with python archives where parallelism.default is unset (the local environment then uses the CPU count) or is set through table.exec.resource.default-parallelism.",
+            "wrong_behavior": "Loopback is enabled despite parallelism > 1. Several workers in one process chdir to different archive directories, which are deleted as subtasks close, so relative archive access fails. The DataStream path also checks only env parallelism, not per-operator parallelism.",
+            "evidence": "int(config.get_string('parallelism.default', '1')); the DataStream sibling uses self.get_parallelism() (stream_execution_environment.py:883).",
+            "confidence": 0.7
+          },
+          {
+            "title": "A new gRPC server is started on every execution and never stopped before exit",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1767,
+            "trigger": "A local session running many execute_sql statements (including DDL, with no Python UDF), or repeated env.execute() / get_execution_plan().",
+            "wrong_behavior": "Each call starts another server with its threads and port, stopped only via atexit, so resources grow with the number of statements. Statements with no Python code now also require importing grpc and apache_beam.",
+            "evidence": "_before_execute is called by execute_sql (line 873) and constructs BeamFnLoopbackWorkerPoolServicer().start() each time; stream_execution_environment.py:892 does the same.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Worker log handler is added to the client's root logger and never removed",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 114,
+            "trigger": "Any loopback execution in a user program that uses logging.",
+            "wrong_behavior": "The user's root logger level is forced to ERROR, so their INFO and WARNING logs vanish. Each worker adds another FnApiLogRecordHandler which is closed but not removed, so later records go to closed handlers and accumulate.",
+            "evidence": "logging.getLogger().setLevel(logging.ERROR); addHandler(fn_log_handler); the finally block only calls close().",
+            "confidence": 0.85
+          },
+          {
+            "title": "Loopback mode silently ignores python.executable",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1746,
+            "trigger": "Local job where set_python_executable points to another interpreter or a venv inside an archive (parallelism 1).",
+            "wrong_behavior": "UDFs run inside the client interpreter instead of the configured one, so packages or versions available only there are missing.",
+            "evidence": "_before_execute and _generate_stream_graph do not check python.executable; beam_boot forwards to the client's server whenever loopback.server.address is in os.environ.",
+            "confidence": 0.6
+          },
+          {
+            "title": "beam_boot process exits right after StartWorker in loopback mode",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 87,
+            "trigger": "Loopback worker takes more than a few seconds to connect to the control endpoint (slow first import or provisioning), or StartWorker returns an error.",
+            "wrong_behavior": "The process environment sees its boot process dead while waiting for the worker and may fail the job. The StartWorkerResponse.error is also discarded, so the real cause is lost.",
+            "evidence": "beam_boot calls client.StartWorker(request), ignores the response and falls off the end. The open step is Beam ProcessEnvironmentFactory's process-alive polling, which I did not read (it is in an external jar).",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "DataStream and stateless operators lose job options after the constructor stops building them",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/AbstractPythonFunctionOperator.java",
+            "line": 105,
+            "reason": "open() assigns jobOptions = config.toMap() before createPythonFunctionRunner(), and toMap includes table.exec.timezone set by getMergedConfig."
+          },
+          {
+            "title": "pythonConfig null before open",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/AbstractPythonFunctionOperator.java",
+            "line": 104,
+            "reason": "Every use found is in open() after super.open() or inside runner creation, which happens after assignment."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 15001,
+        "cache_read_input_tokens": 613816,
+        "cache_creation_input_tokens": 103050,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15001,
+            "cacheReadInputTokens": 613816,
+            "cacheCreationInputTokens": 103050,
+            "webSearchRequests": 0,
+            "costUSD": 0.6236236000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6786,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 103050,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6236236000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 97.526
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "open() calls super.open(), which creates and opens the runner, before configJobOptions(). BeamPythonFunctionRunner.open reads STATE_CACHE_SIZE at line 219 and copies jobOptions into env at line 399, so the defaults are never seen."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "beam_boot.py:109 writes str(env) to /tmp/test.txt, unguarded, on every non-loopback worker start. env includes all jobOptions."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C7",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "add_insecure_port('[::]:0') binds all interfaces while only localhost is advertised. StartWorker trusts the caller's params and provision endpoint."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C10"
+            ],
+            "decision": "report",
+            "reason": "Neither enabling condition looks at python.executable, and beam_boot forwards to the client process, so the configured interpreter never runs the UDFs."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C5"
+            ],
+            "decision": "report",
+            "reason": "Only sys.path is changed. Modules already in the client's sys.modules win over job files and requirements, and the commit removed the test assertion that checked this. The environment and cwd part of runtime-C5 is covered by the cwd/env finding."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "os.chdir and os.environ.update act on the client process and are never undone. ProcessPythonEnvironmentManager.close() deletes the directory that contains the new cwd."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "Confirmed for operator-level parallelism in DataStream and for table.exec.resource.default-parallelism in Table. The 'parallelism.default unset' trigger is wrong for local environments, because StreamExecutionEnvironment.createLocalEnvironment (line 2264) writes the core count into the config."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C6",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "_before_execute runs for every execute_sql, including DDL, and _generate_stream_graph runs for every execute or plan. Each starts a new server that is only stopped via atexit."
+          },
+          {
+            "ids": [
+              "contracts-C9"
+            ],
+            "decision": "report",
+            "reason": "The disabled branch only logs. An address stored by an earlier statement, even a DDL, stays in the config and beam_boot still uses it."
+          },
+          {
+            "ids": [
+              "contracts-C10",
+              "runtime-C4",
+              "statements-C9"
+            ],
+            "decision": "report",
+            "reason": "The client's root logger is set to ERROR and never restored, and the handler is closed but never removed."
+          },
+          {
+            "ids": [
+              "contracts-C11",
+              "runtime-C9",
+              "statements-C11"
+            ],
+            "decision": "drop",
+            "reason": "No proof. The Beam liveness check was not read by any specialist and is not available in the checkout. The boot script exits with code 0 on this path, and nothing in the repository shows that a clean exit aborts the wait. The ignored StartWorkerResponse.error only covers a failure to create a thread."
+          },
+          {
+            "ids": [
+              "contracts-C12",
+              "runtime-C8",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "acquire/release has no try/finally around os.chdir, which raises when the job's temp directory is already deleted. Workers of a restarted job use the same servicer and would block forever."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "Java joins PYTHONPATH with File.pathSeparator (ProcessPythonEnvironmentManager:391-398), while the new code splits on ':'. Windows is supported through pyflink-udf-runner.bat."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds: the guard checks PYTHON_ARCHIVES on the merged or environment config."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "No defect found. The Linux/macOS runner is a bash script and nothing in it filters inherited variables."
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds: open() sets jobOptions = config.toMap() before creating the runner, and getMergedConfig sets table.exec.timezone."
+          },
+          {
+            "ids": [
+              "runtime-D2",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds: pythonConfig is assigned at the start of AbstractPythonFunctionOperator.open(), before the runner is created."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Leftover debug code dumps the worker environment to /tmp/test.txt",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_boot.py",
+            "line": 109,
+            "failure": "Every non-loopback Python worker start, i.e. every cluster deployment, appends str(env) to the fixed path /tmp/test.txt. The environment holds the TaskManager's variables plus the full operator configuration (jobOptions is now config.toMap()), so credentials can end up in a file that grows without bound. If the file belongs to another OS user, or /tmp is missing or full, open() raises before the harness is launched and the Python worker cannot start.",
+            "fix": "Delete the `with open('/tmp/test.txt', 'a')` block."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Aggregate job options are set after the runner has already read them, disabling the default state cache",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/aggregate/AbstractPythonStreamAggregateOperator.java",
+            "line": 161,
+            "failure": "Run a streaming Python UDAF or table aggregate without setting python.state.cache-size explicitly. super.open() creates and opens the runner, and BeamPythonFunctionRunner.open() only adds the state_cache_size experiment if the key is already in jobOptions. configJobOptions() adds the default afterwards, so the experiment is never sent and the harness runs without its cross-bundle state cache. The old constructor code always passed the default, so this is a silent throughput regression for default configurations.",
+            "fix": "Add these defaults before the runner is created, e.g. call configJobOptions() at the start of createPythonFunctionRunner(), where jobOptions is already initialized, and remove the call after super.open()."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Loopback worker pool accepts unauthenticated requests on all network interfaces",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 62,
+            "failure": "Any local-mode PyFlink job opens an insecure gRPC port on `[::]`, although only `localhost` is advertised. A remote host that reaches the port can call StartWorker with its own params and provision_endpoint. The client process then applies the caller's sys.path, cwd and environment and connects an SDK harness to the caller's control service, which can send pickled functions to execute. This is remote code execution on the developer's machine.",
+            "fix": "Bind only to the loopback interface, e.g. add_insecure_port('localhost:0')."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Stale loopback address keeps loopback active after it is reported as disabled",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1757,
+            "failure": "With parallelism > 1, run any execute_sql first (a CREATE TABLE is enough), then add_python_archive, then the INSERT. The first call stores loopback.server.address in the table config. The later call only logs that loopback is disabled and leaves the key in place, so beam_boot still sends the workers to the old, still running server. Parallel workers then chdir one shared process into different archive directories, which is the case the guard is meant to prevent. The DataStream branch has the same omission on the environment config.",
+            "fix": "Remove loopback.server.address from the configuration whenever loopback is not used, in both _before_execute and _generate_stream_graph."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Archives guard checks only the default parallelism, not the operators' parallelism",
+            "file": "flink-python/pyflink/datastream/stream_execution_environment.py",
+            "line": 884,
+            "failure": "Use add_python_archive with env.set_parallelism(1) and ds.map(f).set_parallelism(4) in a local job. The guard sees only the environment parallelism of 1 and enables loopback. Workers from different slots then chdir the same process into different temporary archive directories, and when the subtask owning the current one closes, its directory is deleted and the other subtasks' relative archive reads fail. The Table path has the same gap when table.exec.resource.default-parallelism is above 1 while parallelism.default is 1.",
+            "fix": "Compute the maximum parallelism over the environment and its transformations for DataStream, and also consider table.exec.resource.default-parallelism for Table, before enabling loopback."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Loopback mode silently ignores the configured python.executable",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1749,
+            "failure": "Run a local job with set_python_executable pointing to another interpreter, e.g. a virtualenv with the UDF's packages. The condition here and the one in StreamExecutionEnvironment._generate_stream_graph never look at python.executable. The configured interpreter runs only beam_boot, which forwards to the client, so the UDFs execute in the client's interpreter. Packages available only in the configured environment are missing, or other versions are used without any warning.",
+            "fix": "In both places, skip loopback when python.executable is set to something other than sys.executable."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Loopback worker leaves the client in a deleted working directory with worker environment variables",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 98,
+            "failure": "Run a local job with python archives at parallelism 1, then let the script continue. os.chdir moves the whole client process into the job's temporary archives directory and nothing restores it. ProcessPythonEnvironmentManager.close() deletes that directory, so later relative file access or os.getcwd() in the user's program fails. os.environ.update(params) likewise leaves worker variables such as PYFLINK_GATEWAY_DISABLED=true in the client, where child Python processes inherit them.",
+            "fix": "Save the original cwd and environment and restore them when the last worker finishes, or do not use loopback when _PYTHON_WORKING_DIR is needed."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "UDFs use the client's already imported modules instead of the job's requirements and files",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 96,
+            "failure": "Run a local job whose set_python_requirements pins a version of a package the client has already imported, such as cloudpickle, or a second job that ships a changed module with the same name. The worker only prepends paths to sys.path, so `import` returns the module cached in the client's sys.modules. The UDF silently runs with the wrong version or stale code. The commit removed the test_dependency.py assertion that cloudpickle is loaded from the requirements directory.",
+            "fix": "Fall back to a separate process when a requested dependency conflicts with a module that is already loaded, or at least when python requirements are configured, and log that loopback is disabled."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "PYTHONPATH is split on ':' and breaks on Windows",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 93,
+            "failure": "Run a local job on Windows with several Python files or requirements, giving a PYTHONPATH like `C:\\a;C:\\b`. Java joins the entries with File.pathSeparator, which is ';' there, but this code splits on ':'. That cuts at the drive letters and leaves entries such as `\\a;C` in sys.path. The UDF's imports then fail with ModuleNotFoundError.",
+            "fix": "Split with os.pathsep."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Parameter lock stays held if applying the worker parameters fails",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 91,
+            "failure": "If a job fails or is cancelled while a worker is starting, its temporary directory can be deleted before the worker thread calls os.chdir, which then raises. The lock is released only on the success path, so it stays held. Every later worker on the same servicer, including those of the restarted job, blocks in acquire() and never connects, so the job hangs.",
+            "fix": "Use `with self._parse_param_lock:` around the block."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Every execution starts another gRPC server that is stopped only at interpreter exit",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1767,
+            "failure": "In a long-lived local session such as a notebook, each execute_sql (including DDL without any Python UDF), to_pandas or execute_insert calls _before_execute and starts a new BeamFnLoopbackWorkerPoolServicer. DataStream execute() and get_execution_plan() do the same. The only stop is an atexit hook that also keeps the server referenced, so listening ports and server threads accumulate with the number of statements.",
+            "fix": "Start one loopback server per process, lazily, and reuse its address."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Loopback worker silences the client's logging and leaves closed handlers attached",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_worker_pool_service.py",
+            "line": 117,
+            "failure": "Any local job with a Python UDF sets the root logger of the user's process to ERROR and never restores it. The user's own INFO and WARNING messages that rely on the root level disappear for the rest of the program. Each worker also adds an FnApiLogRecordHandler to the root logger that is closed but never removed, so later records keep going to a growing list of dead handlers.",
+            "fix": "Do not change the root logger level in loopback mode, and call logging.getLogger().removeHandler(fn_log_handler) before closing it."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 12597,
+        "cache_read_input_tokens": 243860,
+        "cache_creation_input_tokens": 100144,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 12597,
+            "cacheReadInputTokens": 243860,
+            "cacheCreationInputTokens": 100144,
+            "webSearchRequests": 0,
+            "costUSD": 1.101896,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4133,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 100144,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.101896,
+        "estimated_cost_usd": null,
+        "duration_s": 118.44
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:35:49.722281+00:00"
+}
