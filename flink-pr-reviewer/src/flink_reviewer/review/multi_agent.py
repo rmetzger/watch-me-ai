@@ -55,20 +55,24 @@ def run_multi_agent(
     effort: str,
     timeout_s: int,
     cache_dir: Path,
+    extra_specialists: dict[str, str] | None = None,  # name -> complete instructions
 ) -> AgentResult:
     started = time.monotonic()
     shared = (skill_dir / "shared.md").read_text(encoding="utf-8").strip()
     judge = (skill_dir / "judge.md").read_text(encoding="utf-8").strip()
-    specialists = sorted((skill_dir / "specialists").glob("*.md"))
+    specialists = {
+        path.stem: f"{shared}\n\n{path.read_text(encoding='utf-8').strip()}"
+        for path in sorted((skill_dir / "specialists").glob("*.md"))
+    }
     if not specialists:
         raise ValueError(f"no specialists in {skill_dir}")
+    specialists |= extra_specialists or {}
     stages = _Stages(backend, cache_dir)
 
-    def run_specialist(path: Path) -> AgentResult:
-        focus = path.read_text(encoding="utf-8").strip()
+    def run_specialist(instructions: str) -> AgentResult:
         return stages.run(
             AgentTask(
-                system_prompt=specialist_prompt(f"{shared}\n\n{focus}"),
+                system_prompt=specialist_prompt(instructions),
                 prompt=prompt,
                 workdir=workdir,
                 schema=SPECIALIST_SCHEMA,
@@ -79,9 +83,9 @@ def run_multi_agent(
         )
 
     with ThreadPoolExecutor(max_workers=len(specialists)) as pool:
-        reports = list(pool.map(run_specialist, specialists))
+        reports = list(pool.map(run_specialist, specialists.values()))
     candidates = format_candidates(
-        {path.stem: r.output for path, r in zip(specialists, reports, strict=True)}
+        {name: r.output for name, r in zip(specialists, reports, strict=True)}
     )
     final = stages.run(
         AgentTask(

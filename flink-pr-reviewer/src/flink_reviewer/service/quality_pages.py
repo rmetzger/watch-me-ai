@@ -247,6 +247,7 @@ def review_note(review: Review, score: Score | None) -> str:
         return (
             f"Reviewed with {link}our Flink review skill</a>. With this skill and model it caught "
             f"{score.count('caught')} of {score.size()} known bugs in our test."
+            + (" The test doesn't cover checks against the ticket." if review.meta.context else "")
         )
     if review.meta.skill == CUSTOM_SKILL:
         return (

@@ -24,10 +24,12 @@ from typing import Any, Literal
 from flink_reviewer import __version__
 from flink_reviewer.backends import AgentResult, AgentTask, Backend
 from flink_reviewer.config import Config, project_root
+from flink_reviewer.fetch.context import PrContext, load_context
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.review.diff import DiffFile, excerpt, parse_diff, render_numbered
 from flink_reviewer.review.multi_agent import run_multi_agent
 from flink_reviewer.review.schema import (
+    ContextRef,
     ModelOutput,
     Review,
     ReviewMeta,
@@ -38,6 +40,11 @@ from flink_reviewer.review.schema import (
 
 _JIRA_KEY = re.compile(r"\bFLINK-\d+\b")
 SKILL_MARKER = "{{SKILL}}"
+# Tags that structure the prompt. Tickets and FLIPs must not be able to close them.
+_PROMPT_TAG = re.compile(
+    r"<(?=/?(?:jira_ticket|flip|pr_metadata|pr_description|commits|changed_files|"
+    r"numbered_diff|specialist_reports)\b)"
+)
 
 
 class ReviewSkippedError(RuntimeError):
@@ -117,16 +124,25 @@ def _insert_skill(wrapper_file: Path, skill: str) -> str:
     return wrapper.replace(SKILL_MARKER, skill.strip())
 
 
-def run_reviewer(config: Config, prompt: str, workdir: Path, backend: Backend) -> AgentResult:
+def run_reviewer(
+    config: Config,
+    prompt: str,
+    workdir: Path,
+    backend: Backend,
+    context: PrContext | None = None,
+) -> AgentResult:
     """The model part of a review; the output matches ``ModelOutput``."""
     prompt_dir = config.paths.prompts_dir / config.review.prompt_set
     timeout_s = config.review.timeout_min * 60
+    # How to use the ticket and FLIP, only for reviews that have one.
+    has_context = bool(context and context.documents)
+    guide = f"\n{(prompt_dir / 'context.md').read_text()}" if has_context else ""
     if config.review.skill and skill_path(config).is_dir():
         return run_multi_agent(
             backend,
             skill_dir=skill_path(config),
             specialist_prompt=lambda skill: _insert_skill(prompt_dir / "specialist.md", skill),
-            judge_prompt=lambda skill: _insert_skill(prompt_dir / "skill.md", skill),
+            judge_prompt=lambda skill: _insert_skill(prompt_dir / "skill.md", skill) + guide,
             prompt=prompt,
             workdir=workdir,
             model=config.models.review,
@@ -134,10 +150,13 @@ def run_reviewer(config: Config, prompt: str, workdir: Path, backend: Backend) -
             effort=config.review.effort,
             timeout_s=timeout_s,
             cache_dir=config.paths.cache_dir / "review-stages",
+            extra_specialists=(
+                {"intent": (prompt_dir / "intent.md").read_text().strip()} if has_context else None
+            ),
         )
     return backend.run(
         AgentTask(
-            system_prompt=system_prompt(config, prompt_dir),
+            system_prompt=system_prompt(config, prompt_dir) + guide,
             prompt=prompt,
             workdir=workdir,
             schema=output_json_schema(),
@@ -148,7 +167,23 @@ def run_reviewer(config: Config, prompt: str, workdir: Path, backend: Backend) -
     )
 
 
-def build_prompt(snapshot: dict[str, Any], files: list[DiffFile], base_sha: str) -> str:
+def _context_blocks(context: PrContext) -> str:
+    tags = {"jira": "jira_ticket", "flip": "flip"}
+    blocks = [
+        f"<{tags[d.kind]}>\n{_PROMPT_TAG.sub('< ', d.text)}\n</{tags[d.kind]}>\n\n"
+        for d in context.documents
+    ]
+    if context.missing:
+        blocks.append(f"Could not be loaded: {', '.join(context.missing)}.\n\n")
+    return "".join(blocks)
+
+
+def build_prompt(
+    snapshot: dict[str, Any],
+    files: list[DiffFile],
+    base_sha: str,
+    context: PrContext | None = None,
+) -> str:
     pr = snapshot["pr"]
     jira = sorted(set(_JIRA_KEY.findall(pr["title"] + " " + pr["body"])))
     commits = "\n".join(
@@ -174,7 +209,7 @@ Labels: {", ".join(pr["labels"]) or "none"}
 {pr["body"].strip() or "(empty)"}
 </pr_description>
 
-<commits>
+{_context_blocks(context or PrContext())}<commits>
 {commits}
 </commits>
 
@@ -222,10 +257,15 @@ def review_pr(
         )
 
     prompt_dir = config.paths.prompts_dir / config.review.prompt_set
+    context = PrContext()
+    if config.review.ticket_context:
+        context = load_context(config.paths.data_dir, number)
     with review_lock(config.paths.cache_dir):
         worktree = mirror.checkout(head_sha, config.paths.cache_dir / "worktrees" / "review")
         started_at = datetime.now(UTC)
-        result = run_reviewer(config, build_prompt(snapshot, files, base_sha), worktree, backend)
+        result = run_reviewer(
+            config, build_prompt(snapshot, files, base_sha, context), worktree, backend, context
+        )
     output = ModelOutput.model_validate(result.output)
 
     anchors = {f.path: f.anchors for f in files}
@@ -261,6 +301,8 @@ def review_pr(
             effort=config.review.effort or "default",
             skill=config.review.skill,
             skill_hash=skill_hash(skill_path(config)) if config.review.skill else "",
+            context=[ContextRef(name=d.name, url=d.url) for d in context.documents],
+            context_missing=context.missing,
             created_at=started_at.isoformat(timespec="seconds"),
             duration_s=round(result.duration_s, 1),
             num_turns=result.num_turns,
