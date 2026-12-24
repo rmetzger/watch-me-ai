@@ -629,8 +629,13 @@ step is a variant measured against the smoke set.
       inserts the skill into `prompts/default/skill.md` and keeps the
       structured output; every review now has a risk rating; `post` previews
       the GitHub review and sends it only with `--yes`. First use:
-      apache/flink#30446 (reviewed; not posted yet, because the `gh` token
-      has no write access to apache/flink).
+      apache/flink#30446, posted 2026-12-24 as review 6500321770 (5 inline
+      comments; record in `data/prs/30446/posted-f3fc8143f3be.json`).
+- [x] Multi-agent reviews of 15 new PRs with Opus 5.6 at xhigh in every stage,
+      posted 2026-12-24: apache/flink #30430-#30432, #30434-#30436,
+      #30438-#30445 and #30447. No eval has scored this setup. They were made
+      before #28 landed, with a separate implementation that was not merged, so
+      `meta.usage` also has the usage per stage and the judge's decisions.
 - [x] The worker uses the evaluated setup by default: `custom-flink-review` on
       `claude-sonnet-5-6` (2026-12-24, D25). Two differences from the eval
       remain: the worker's model gets the diff in the prompt and has no `git`,
