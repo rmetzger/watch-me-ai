@@ -171,7 +171,8 @@ def test_queued_pr_shows_status_and_refreshes(app: WebApp, queue: Queue) -> None
 
 def test_queue_page_shows_worker_and_budget(app: WebApp, queue: Queue, config: Config) -> None:
     _, html, _ = get(app, "/queue")
-    assert "Worker: not running" in html and "Nothing submitted yet" in html
+    assert "Offline" in html and "Nothing has finished yet" in html
+    assert "No pull requests are waiting" in html
 
     queue.set_meta(HEARTBEAT_KEY, NOW.isoformat())
     queue.set_meta(STATE_KEY, "reviewing #42")
@@ -183,8 +184,10 @@ def test_queue_page_shows_worker_and_budget(app: WebApp, queue: Queue, config: C
     ledger.write_text(json.dumps({"kind": "review", "ts": NOW.isoformat()}) + "\n")
 
     _, html, _ = get(app, "/queue")
-    assert "Worker: reviewing #42" in html
+    assert "Reviewing #42." in html
     assert "Reviews started today: 1 of 100;" in html
+    assert "Last completed review: <span" in html
+    assert get(app, "/status")[1] == html
     assert "/pr/42/cccccccccccc" in html
     assert "secret-submitter" not in html  # submitters aren't public
     assert_safe(html)
@@ -196,6 +199,42 @@ def test_queue_page_shows_all_waiting_jobs(app: WebApp, queue: Queue) -> None:
 
     _, html, _ = get(app, "/queue")
     assert all(f">#{pr}</a>" in html for pr in range(1001, 1101))
+
+
+@pytest.mark.parametrize(
+    ("state", "label", "sentence"),
+    [
+        ("idle", "Running", "Ready for the next pull request."),
+        ("stopped", "Offline", "wait until it is back"),
+        (
+            "paused until 14:00 UTC (model usage limit reached)",
+            "Paused",
+            "Paused until 14:00 UTC (model usage limit reached).",
+        ),
+    ],
+)
+def test_status_page_system_state(app: WebApp, queue: Queue, state, label, sentence) -> None:
+    queue.set_meta(HEARTBEAT_KEY, NOW.isoformat())
+    queue.set_meta(STATE_KEY, state)
+
+    _, html, _ = get(app, "/status")
+    assert f">{label}</span>" in html and sentence in html
+
+
+def test_status_page_separates_running_and_waiting(app: WebApp, queue: Queue) -> None:
+    running, _ = queue.submit("apache/flink", 7, "x")
+    queue.submit("apache/flink", 42, "x")
+    queue.claim_next()
+    queue.describe(running.id, f"Running {EVIL}", "d" * 40)
+
+    _, html, _ = get(app, "/status")
+    in_review, _, rest = html.partition("<h2>Queue</h2>")
+    waiting, _, _ = rest.partition("<h2>Recently finished</h2>")
+    assert "#7</a>" in in_review and "Running &lt;script&gt;" in in_review
+    # The title of a waiting PR comes from its earlier review.
+    assert "<td>1</td>" in waiting and "#42</a>" in waiting and "Title &lt;script&gt;" in waiting
+    assert "#7</a>" not in waiting
+    assert_safe(html)
 
 
 def test_submit_form_requires_sign_in(app: WebApp, auth: FakeAuth) -> None:

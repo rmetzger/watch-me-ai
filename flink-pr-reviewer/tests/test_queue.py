@@ -114,3 +114,21 @@ def test_meta(queue: Queue) -> None:
     queue.set_meta("k", "1")
     queue.set_meta("k", "2")
     assert queue.get_meta("k") == "2"
+
+
+def test_stats(queue: Queue) -> None:
+    clock = queue._clock
+    assert queue.stats(timedelta(days=7)).median_s is None
+
+    for pr, status, minutes in ((1, "done", 1), (2, "done", 3), (3, "done", 5), (4, "failed", 60)):
+        job, _ = queue.submit("apache/flink", pr, "x")
+        queue.claim_next()
+        clock.now += timedelta(minutes=minutes)
+        queue.finish(job.id, status, "")
+        if pr == 1:
+            clock.now += timedelta(days=8)
+
+    stats = queue.stats(timedelta(days=7))
+    assert (stats.done, stats.failed) == (2, 1)
+    assert stats.median_s == pytest.approx(180, abs=2)
+    assert stats.last_done == queue.latest_for_pr("apache/flink", 3).finished_at

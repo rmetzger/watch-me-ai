@@ -711,8 +711,10 @@ step is a variant measured against the smoke set.
       (2026-12-24, D24; replaces the Cloudflare Access application)
 - [ ] Robert: GitHub OAuth app, its client ID and secret on the VM, and "Always
       Use HTTPS" (SETUP.md sections 6.2 and 6.3)
-- [ ] Decide on read access: public, or behind Cloudflare Access until the
-      community has seen it
+- [x] Read access: public (Robert, 2026-12-24, D26)
+- [x] Public pages (2026-12-24, D26): `/quality` with the skill and its eval
+      results, `/status` with the system state and the queue. Review pages say
+      whether the eval results apply to them.
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
       so they stay part of the public record
 

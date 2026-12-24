@@ -11,6 +11,7 @@ themselves with ``<meta http-equiv="refresh">``.
 from __future__ import annotations
 
 import html
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from itertools import groupby
 
@@ -18,7 +19,7 @@ from markdown_it import MarkdownIt
 
 from flink_reviewer.budget import BudgetStatus
 from flink_reviewer.review.schema import Review
-from flink_reviewer.service.queue import Job
+from flink_reviewer.service.queue import Job, QueueStats
 
 _md = MarkdownIt("commonmark", {"html": False}).enable("table")
 
@@ -74,6 +75,19 @@ h3 { font-size:1em; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
 .button, button { display:inline-block; background:var(--accent); color:var(--on-accent);
   border:0; border-radius:6px; padding:6px 14px; font:inherit; font-weight:600;
   text-decoration:none; cursor:pointer; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px;
+  margin:16px 0; }
+.tile { border:1px solid var(--line); border-radius:6px; padding:10px 14px; color:var(--muted);
+  font-size:.9em; }
+.tile strong { display:block; font-size:1.7em; line-height:1.3; color:var(--fg); }
+.tile.approve, .tile.comment, .tile.changes { border-left:4px solid; }
+.tile.approve { border-left-color:var(--approve); }
+.tile.comment { border-left-color:var(--comment); }
+.tile.changes { border-left-color:var(--changes); }
+.bar { display:block; width:100%; height:12px; }
+.bar .approve { fill:var(--approve); } .bar .comment { fill:var(--comment); }
+.bar .changes { fill:var(--changes); }
+.state { font-size:1.1em; }
 .table-wrap { overflow-x:auto; }
 table { border-collapse:collapse; width:100%; }
 th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
@@ -86,6 +100,7 @@ th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vert
 .sev-nit { color:var(--muted); }
 pre { background:var(--soft); padding:8px 12px; overflow-x:auto; border-radius:6px;
   font-size:.85em; }
+pre.wrap { white-space:pre-wrap; overflow-wrap:anywhere; padding:12px 16px; }
 pre.diff { margin:0; border-radius:0; border-bottom:1px solid var(--line); padding:0; }
 pre.diff span { display:block; padding:0 12px; white-space:pre; }
 .add { background:var(--add); } .del { background:var(--del); }
@@ -116,7 +131,8 @@ def page(title: str, body: str, *, refresh: bool = False) -> str:
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<nav><a class="brand" href="/">Flink PR reviews</a><a href="/queue">Queue</a>
+<nav><a class="brand" href="/">Flink PR reviews</a><a href="/status">Status</a>
+<a href="/quality">Quality</a>
 <a class="button" href="/submit">Submit a PR</a></nav>
 <main>
 <p class="note">{_e(DISCLAIMER)}</p>
@@ -146,7 +162,9 @@ def sign_in_page(title: str, message: str, url: str) -> str:
 # -- index -----------------------------------------------------------------
 
 
-def index_page(reviews: list[Review], active: list[Job], now: datetime) -> str:
+def index_page(
+    reviews: list[Review], active: list[Job], now: datetime, quality_note: str = ""
+) -> str:
     """Latest review per PR, newest first, plus the work in progress."""
     latest: dict[int, Review] = {}
     for r in sorted(reviews, key=lambda r: r.meta.created_at, reverse=True):
@@ -164,7 +182,11 @@ def index_page(reviews: list[Review], active: list[Job], now: datetime) -> str:
             f"<td class='hide-sm muted'>{cost}</td></tr>"
         )
     total = sum(r.meta.cost_usd_estimate or 0 for r in reviews)
-    parts = ["<h1>Flink PR reviews</h1>"]
+    parts = [
+        "<h1>Flink PR reviews</h1>",
+        "<p>An AI model reviews pull requests to Apache Flink and publishes the results here. "
+        f"{quality_note}</p>",
+    ]
     if active:
         items = "".join(
             f"<li><a href='{_pr_url(j.pr)}'>#{j.pr}</a> {_e(j.title or '')} · "
@@ -191,7 +213,12 @@ Estimated cost at API prices: ${total:.2f}.</p>"""
 
 
 def review_page(
-    review: Review, versions: list[Review], job: Job | None, position: int, now: datetime
+    review: Review,
+    versions: list[Review],
+    job: Job | None,
+    position: int,
+    now: datetime,
+    quality_note: str = "",
 ) -> str:
     """One review of a PR, with links to the other reviewed commits and the
     status of the PR's latest queue job if that's newer than the review."""
@@ -206,7 +233,7 @@ def review_page(
         banner = _job_banner(job, position, now)
     return page(
         f"#{review.pr}: {review.title}",
-        _review(review, versions, banner),
+        _review(review, versions, banner, quality_note),
         refresh=job is not None and job.active,
     )
 
@@ -241,7 +268,7 @@ def _job_banner(job: Job, position: int, now: datetime) -> str:
     )
 
 
-def _review(r: Review, versions: list[Review], banner: str) -> str:
+def _review(r: Review, versions: list[Review], banner: str, quality_note: str) -> str:
     label, css = _VERDICT[r.verdict]
     url = f"https://github.com/{r.repo}/pull/{r.pr}"
     parts = [
@@ -252,6 +279,8 @@ def _review(r: Review, versions: list[Review], banner: str) -> str:
         f"(base <code>{r.base_sha[:12]}</code>) · "
         f"<a href='/submit?pr={r.pr}'>request a new review</a></span></p>",
     ]
+    if quality_note:
+        parts.append(f"<p class='meta'>{quality_note}</p>")
     if r.risk:
         parts.append(f"<p><strong>Risk: {_e(r.risk)}.</strong> {_e(r.risk_reason)}</p>")
     if len(versions) > 1:
@@ -302,39 +331,123 @@ def _review(r: Review, versions: list[Review], banner: str) -> str:
     return "\n".join(parts)
 
 
-# -- queue -----------------------------------------------------------------
+# -- status ----------------------------------------------------------------
 
 
-def queue_page(jobs: list[Job], budget: BudgetStatus, worker_status: str, now: datetime) -> str:
+def _system_state(worker_status: str) -> tuple[str, str, str]:
+    """(label, css class, sentence) for the text from ``worker.worker_status``."""
+    if worker_status.startswith(("not running", "stopped")):
+        seen = worker_status.partition(" (")[2].rstrip(")")
+        return (
+            "Offline",
+            "changes",
+            f"The reviewer isn't running{f' ({seen})' if seen else ''}. "
+            "Queued pull requests wait until it is back.",
+        )
+    if worker_status.startswith("paused"):
+        return "Paused", "comment", f"{worker_status[0].upper()}{worker_status[1:]}."
+    if worker_status.startswith("reviewing"):
+        return "Running", "approve", f"{worker_status[0].upper()}{worker_status[1:]}."
+    return "Running", "approve", "Ready for the next pull request."
+
+
+def status_page(
+    jobs: list[Job],
+    stats: QueueStats,
+    budget: BudgetStatus,
+    worker_status: str,
+    titles: Mapping[int, str],
+    now: datetime,
+) -> str:
+    """``titles`` has titles of PRs reviewed before, for jobs without one yet."""
+    running = [j for j in jobs if j.status == "running"]
+    queued = [j for j in jobs if j.status == "queued"]
+    finished = [j for j in jobs if not j.active]
+
+    def title(j: Job) -> str:
+        known = j.title or titles.get(j.pr)
+        return _e(known) if known else "<span class='muted'>title not loaded yet</span>"
+
+    def waiting(j: Job) -> str:
+        return title(j) + (f"<br><span class='muted'>{_e(j.message)}</span>" if j.message else "")
+
+    def link(j: Job) -> str:
+        return f"<a href='{_pr_url(j.pr)}'>#{j.pr}</a>"
+
+    label, css, sentence = _system_state(worker_status)
+    typical = f"{max(round(stats.median_s / 60), 1)} min" if stats.median_s is not None else "-"
+    last = _when(stats.last_done, now) if stats.last_done else "none yet"
+    parts = [
+        "<h1>System status</h1>",
+        f"<p class='state'><span class='status {css}'>{label}</span> {_e(sentence)}</p>",
+        "<div class='tiles'>",
+        tile(str(len(running)), "in review"),
+        tile(str(len(queued)), "waiting"),
+        tile(typical, "typical review time"),
+        tile(str(stats.done), "reviewed in the last 7 days"),
+        tile(str(stats.failed), "failed in the last 7 days"),
+        "</div>",
+        f"<p class='muted'>Last completed review: {last}. Reviews started today: {budget.today} of "
+        f"{budget.max_per_day}; this month: {budget.month} of {budget.max_per_month} (UTC).</p>",
+    ]
+    if budget.exhausted:
+        parts.append(
+            f"<p class='banner'>No new reviews start until the limit resets: "
+            f"{_e(budget.exhausted)}.</p>"
+        )
+
+    parts.append("<h2>In review</h2>")
+    parts.append(
+        _table(
+            ("PR", "Title", "Started"),
+            [(link(j), title(j), _when(j.started_at, now)) for j in running],
+        )
+        if running
+        else "<p>No review is running.</p>"
+    )
+    parts.append("<h2>Queue</h2>")
+    parts.append(
+        _table(
+            ("Position", "PR", "Title", "Submitted"),
+            [
+                (str(n), link(j), waiting(j), _when(j.submitted_at, now))
+                for n, j in enumerate(queued, start=1)
+            ],
+        )
+        if queued
+        else "<p>No pull requests are waiting.</p>"
+    )
+    parts.append("<h2>Recently finished</h2>")
     rows = []
-    for j in jobs:
+    for j in finished:
         result = _e(j.message or "")
         if j.status == "done" and j.head_sha:
             result = f"<a href='/pr/{j.pr}/{_e(j.head_sha[:12])}'>{result or 'review'}</a>"
         rows.append(
-            f"<tr><td><a href='{_pr_url(j.pr)}'>#{j.pr}</a></td>"
-            f"<td>{_e(j.title or '')}</td>"
-            f"<td>{_status_badge(j)}</td>"
-            f"<td class='muted'>{_job_timing(j, now)}</td>"
-            f"<td>{result}</td></tr>"
+            (
+                link(j),
+                _e(j.title or titles.get(j.pr, "")),
+                _status_badge(j),
+                _when(j.finished_at, now),
+                result,
+            )
         )
-    paused = (
-        f"<p class='banner'>No new reviews start until the limit resets: "
-        f"{_e(budget.exhausted)}.</p>"
-        if budget.exhausted
-        else ""
+    parts.append(
+        _table(("PR", "Title", "Status", "Finished", "Result"), rows)
+        if rows
+        else "<p>Nothing has finished yet.</p>"
     )
-    body = f"""<h1>Review queue</h1>
-<p>Worker: {_e(worker_status)}. Reviews started today: {budget.today} of {budget.max_per_day};
-this month: {budget.month} of {budget.max_per_month} (UTC).</p>
-{paused}
-<div class="table-wrap"><table>
-<thead><tr><th>PR</th><th>Title</th><th>Status</th><th>When</th><th>Result</th></tr></thead>
-<tbody>
-{"".join(rows) or "<tr><td colspan='5'>Nothing submitted yet.</td></tr>"}
-</tbody>
-</table></div>"""
-    return page("Review queue", body, refresh=any(j.active for j in jobs))
+    return page("System status", "\n".join(parts), refresh=bool(running or queued))
+
+
+def _table(header: tuple[str, ...], rows: list[tuple[str, ...]]) -> str:
+    """``rows`` holds HTML."""
+    head = "".join(f"<th>{h}</th>" for h in header)
+    body = "".join(f"<tr>{''.join(f'<td>{cell}</td>' for cell in row)}</tr>" for row in rows)
+    return (
+        f"<div class='table-wrap'><table><thead><tr>{head}</tr></thead>"
+        f"<tbody>{body}</tbody></table></div>"
+    )
 
 
 # -- submit form -----------------------------------------------------------
@@ -433,3 +546,14 @@ def _counts(r: Review) -> str:
 
 def _e(value: str) -> str:
     return html.escape(value, quote=True)
+
+
+def tile(value: str, label: str, css: str = "") -> str:
+    return f"<div class='tile {css}'><strong>{_e(value)}</strong>{_e(label)}</div>"
+
+
+def markdown(text: str) -> str:
+    return _md.render(text)
+
+
+escape = _e

@@ -11,10 +11,11 @@ Each job has a public ``message`` (shown on the website) and a private
 from __future__ import annotations
 
 import sqlite3
+import statistics
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -81,6 +82,14 @@ class Job:
     @property
     def active(self) -> bool:
         return self.status in ("queued", "running")
+
+
+@dataclass(frozen=True)
+class QueueStats:
+    done: int  # in the asked period, like failed
+    failed: int
+    median_s: float | None  # run time of the last 50 completed reviews
+    last_done: str | None
 
 
 def _now() -> datetime:
@@ -159,6 +168,14 @@ class Queue:
                 (self._timestamp(), row["id"]),
             )
             return self._get(db, row["id"])
+
+    def describe(self, job_id: int, title: str, head_sha: str) -> None:
+        """Store what the worker learned about the PR, so that the website can show
+        it while the review runs."""
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE jobs SET title = ?, head_sha = ? WHERE id = ?", (title, head_sha, job_id)
+            )
 
     def finish(
         self,
@@ -246,6 +263,31 @@ class Queue:
                 (finished,),
             ).fetchall()
             return [Job.from_row(r) for r in rows]
+
+    def stats(self, period: timedelta) -> QueueStats:
+        since = (self._clock().astimezone(UTC) - period).isoformat(timespec="seconds")
+        with self._connect() as db:
+            counts = dict(
+                db.execute(
+                    "SELECT status, COUNT(*) FROM jobs WHERE finished_at >= ? "
+                    "AND status IN ('done', 'failed') GROUP BY status",
+                    (since,),
+                ).fetchall()
+            )
+            done = db.execute(
+                "SELECT started_at, finished_at FROM jobs WHERE status = 'done' "
+                "AND started_at IS NOT NULL ORDER BY finished_at DESC LIMIT 50"
+            ).fetchall()
+        times = [
+            (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+            for start, end in done
+        ]
+        return QueueStats(
+            done=counts.get("done", 0),
+            failed=counts.get("failed", 0),
+            median_s=statistics.median(times) if times else None,
+            last_done=done[0]["finished_at"] if done else None,
+        )
 
     def recent(self, limit: int = 50) -> list[Job]:
         with self._connect() as db:
