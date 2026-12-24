@@ -11,35 +11,50 @@ import logging
 import statistics
 import threading
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 from pydantic import ValidationError
 
+from flink_reviewer.config import Config
 from flink_reviewer.eval.models import (
     GroundTruth,
     SampleRunResult,
-    VariantConfig,
     load_eval_set,
     load_ground_truth,
     load_variant,
 )
+from flink_reviewer.review.pipeline import skill_hash
 from flink_reviewer.review.schema import Review
 
 log = logging.getLogger(__name__)
 
 CUSTOM_SKILL = "eval/skills/custom-flink-review.md"
+CUSTOM_SKILL_NAME = "custom-flink-review"  # as in the variants and eval results
 
 
 @dataclass(frozen=True)
 class Score:
-    """One variant's results over a complete eval set, one result per bug."""
+    """One variant's results over a complete eval set, one result per bug.
 
-    variant: VariantConfig
+    Skill name and model are the ones recorded in the results; the variant file
+    may have changed since.
+    """
+
+    name: str
+    skill: str
+    model: str
     eval_set: str
     run: str  # directory name under eval/runs/
-    current: bool  # made with the variant and skill as they are now
     results: tuple[SampleRunResult, ...]
+    # Only known while the variant and skill files are still what the run used:
+    skill_hash: str = ""
+    effort: str = ""
+
+    @property
+    def current(self) -> bool:
+        return bool(self.skill_hash)
 
     def count(self, verdict: str, split: str | None = None) -> int:
         return sum(
@@ -68,16 +83,33 @@ class Score:
         return next((r.judge.judge_model for r in self.results if r.judge), "")
 
     @property
-    def date(self) -> str:
-        return max(r.timestamp for r in self.results)[:10]
+    def finished(self) -> datetime:
+        return max(datetime.fromisoformat(r.timestamp) for r in self.results)
 
     def made(self, review: Review) -> bool:
-        """Whether a stored review used this skill and model."""
-        return review.meta.skill == self.variant.skill_path and self.uses(review.meta.model)
+        """Whether a stored review used exactly this skill text, model and effort."""
+        meta = review.meta
+        return (
+            self.current
+            and meta.skill_hash == self.skill_hash
+            and self.same_model(meta.model, meta.effort)
+        )
 
-    def uses(self, model: str) -> bool:
+    def matches(self, config: Config) -> bool:
+        """Whether new reviews with this config use exactly this setup."""
+        return (
+            self.current
+            and config.review.skill == CUSTOM_SKILL
+            and self.same_model(config.models.review, config.review.effort)
+        )
+
+    def same_model(self, model: str, effort: str) -> bool:
         # The backend reports every model a run used, joined with commas.
-        return self.variant.model in model.split(",")
+        return self.model in model.split(",") and _effort(effort) == self.effort
+
+
+def _effort(value: str | None) -> str:
+    return value or "default"
 
 
 @dataclass(frozen=True)
@@ -110,10 +142,8 @@ def load_quality(root: Path) -> Quality:
         by_run[run_dir.name] = _complete_scores(root, run_dir)
 
     # The biggest eval set wins, then the skill as it is now, then the newest run.
-    custom = [
-        s for scores in by_run.values() for s in scores if s.variant.skill_path == CUSTOM_SKILL
-    ]
-    headline = max(custom, key=lambda s: (s.size(), s.current, s.date), default=None)
+    custom = [s for scores in by_run.values() for s in scores if s.skill == CUSTOM_SKILL_NAME]
+    headline = max(custom, key=lambda s: (s.size(), s.current, s.finished), default=None)
     truth = {}
     for result in headline.results if headline else ():
         try:
@@ -122,11 +152,11 @@ def load_quality(root: Path) -> Quality:
             log.warning("no ground truth for %s: %s", result.sample_id, e)
 
     # The run that compares the most skills, the newest if there are several.
-    comparison: list[Score] = []
-    for scores in by_run.values():
-        skills = {s.variant.skill for s in scores}
-        if len(skills) > 1 and len(skills) >= len({s.variant.skill for s in comparison}):
-            comparison = scores
+    comparison: list[Score] = max(
+        (scores for scores in by_run.values() if len({s.skill for s in scores}) > 1),
+        key=lambda scores: (len({s.skill for s in scores}), max(s.finished for s in scores)),
+        default=[],
+    )
     comparison = sorted(comparison, key=lambda s: (-s.count("caught"), s.noise))
     return Quality(skill.read_text(encoding="utf-8"), headline, tuple(comparison), truth)
 
@@ -150,13 +180,25 @@ def _complete_scores(root: Path, run_dir: Path) -> list[Score]:
     scores = []
     for (name, variant_hash, eval_set), results in groups.items():
         try:
-            variant = load_variant(name, root=root)
             wanted = {s.id for s in load_eval_set(eval_set, root=root).samples}
-            current = variant.content_hash(root) == variant_hash
         except (OSError, ValueError) as e:
             log.warning("skipping eval results of %s in %s: %s", name, run_dir.name, e)
             continue
-        if wanted and wanted == results.keys():
-            ordered = tuple(results[key] for key in sorted(results, reverse=True))
-            scores.append(Score(variant, eval_set, run_dir.name, current, ordered))
+        if not wanted or wanted != results.keys():
+            continue
+        ordered = tuple(results[key] for key in sorted(results, reverse=True))
+        first = ordered[0]
+        score = Score(name, first.skill, first.model, eval_set, run_dir.name, ordered)
+        scores.append(_with_current_setup(score, variant_hash, root))
     return scores
+
+
+def _with_current_setup(score: Score, variant_hash: str, root: Path) -> Score:
+    try:
+        variant = load_variant(score.name, root=root)
+        if variant.content_hash(root) != variant_hash:
+            return score
+        used = skill_hash(variant.resolved_skill_path(root))
+    except (OSError, ValueError):  # the variant is gone; its results still count
+        return score
+    return replace(score, skill_hash=used, effort=_effort(variant.effort))

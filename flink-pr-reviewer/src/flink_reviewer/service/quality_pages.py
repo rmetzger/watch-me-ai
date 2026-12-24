@@ -41,9 +41,8 @@ def _headline(score: Score, config: Config) -> str:
     total = score.size()
     caught, partial, missed = (score.count(v) for v in _VERDICT)
     holdout = score.size("holdout")
-    model = escape(score.variant.model)
-    same = config.review.skill == score.variant.skill_path and score.uses(config.models.review)
-    if same:
+    model, day = escape(score.model), score.finished.date().isoformat()
+    if score.matches(config):
         usage = "New reviews on this site use the same skill and model."
     else:
         usage = (
@@ -52,7 +51,8 @@ def _headline(score: Score, config: Config) -> str:
         )
     if not score.current:
         usage += (
-            " The skill has changed since this run, so the text below is newer than the scores."
+            " The skill or its settings have changed since this run, so the text below may be newer "
+            "than the scores."
         )
     cost = f" and costs ${score.cost:.2f} at API prices" if score.cost is not None else ""
     held_out = (
@@ -71,7 +71,7 @@ whether its review points out that bug.</p>
 {tile(f"{score.noise:.1f}", "noise findings per review")}
 </div>
 {_bar(caught, partial, missed)}
-<p>Measured on {escape(score.date)} with <a href="#skill">our Flink review skill</a> on {model}.
+<p>Measured on {day} with <a href="#skill">our Flink review skill</a> on {model}.
 A review takes {score.seconds:.0f} seconds on average{cost}. {usage}</p>
 <h2>What the numbers don't show</h2>
 <ul>
@@ -107,7 +107,7 @@ def _bar(caught: int, partial: int, missed: int) -> str:
 
 def _comparison(scores: tuple[Score, ...]) -> str:
     rows = "".join(
-        f"<tr><td>{escape(s.variant.skill)}</td><td>{escape(s.variant.model)}</td>"
+        f"<tr><td>{escape(s.skill)}</td><td>{escape(s.model)}</td>"
         f"<td>{s.count('caught')}</td><td>{s.count('partial')}</td><td>{s.count('missed')}</td>"
         f"<td>{s.noise:.1f}</td>"
         f"<td>{f'${s.cost:.2f}' if s.cost is not None else 'not reported'}</td></tr>"
@@ -182,8 +182,8 @@ def review_note(review: Review, score: Score | None) -> str:
         )
     if review.meta.skill == CUSTOM_SKILL:
         return (
-            f"Reviewed with {link}our Flink review skill</a>, on a model we haven't tested "
-            "on the full set of bugs."
+            f"Reviewed with {link}our Flink review skill</a>, but not with the exact version, "
+            "model and effort we tested."
         )
     if review.meta.skill:
         return f"Reviewed with a skill that our {link}quality tests</a> don't cover."

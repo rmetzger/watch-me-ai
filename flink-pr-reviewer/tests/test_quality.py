@@ -7,8 +7,9 @@ from test_web import EVIL, assert_safe, make_review
 
 from flink_reviewer.config import Config, project_root
 from flink_reviewer.eval.models import SampleRunResult, load_variant
+from flink_reviewer.review.pipeline import skill_hash
 from flink_reviewer.service.auth import OpenAuth
-from flink_reviewer.service.quality import CUSTOM_SKILL, load_quality
+from flink_reviewer.service.quality import CUSTOM_SKILL, CUSTOM_SKILL_NAME, load_quality
 from flink_reviewer.service.quality_pages import review_note
 from flink_reviewer.service.queue import Queue
 from flink_reviewer.service.web import Request, ReviewStore, WebApp
@@ -54,9 +55,12 @@ def root(config: Config) -> Path:
         (root / "eval" / name).mkdir(parents=True)
     (root / CUSTOM_SKILL).write_text(f"Check checkpoints {EVIL}")
     (root / "eval/skills/other.md").write_text("Other skill")
-    for name, path in (("custom", CUSTOM_SKILL), ("other", "eval/skills/other.md")):
+    for name, skill, path in (
+        ("custom", CUSTOM_SKILL_NAME, CUSTOM_SKILL),
+        ("other", "other", "eval/skills/other.md"),
+    ):
         (root / f"eval/variants/{name}.toml").write_text(
-            f'name = "{name}"\nskill = "{name}"\nskill_path = "{path}"\nmodel = "model-1"\n'
+            f'name = "{name}"\nskill = "{skill}"\nskill_path = "{path}"\nmodel = "model-1"\n'
         )
     samples = "".join(
         f'[[samples]]\nid = "{b}"\nsubsystem = "runtime"\nintroducing_sha = "a"\nparent_sha = "b"\n'
@@ -137,7 +141,7 @@ def test_comparison_needs_two_skills(root: Path) -> None:
 
     for bug in BUGS:
         write_result(root, "run-1", "other", bug, "missed")
-    assert [s.variant.name for s in load_quality(root).comparison] == ["custom", "other"]
+    assert [s.name for s in load_quality(root).comparison] == ["custom", "other"]
 
 
 def test_pages_work_without_eval_results(app: WebApp, root: Path) -> None:
@@ -147,21 +151,61 @@ def test_pages_work_without_eval_results(app: WebApp, root: Path) -> None:
     assert get(app, "/")[0] == 200
 
 
+def test_newest_run_wins_on_the_same_day(root: Path) -> None:
+    for bug in BUGS:
+        write_result(
+            root, "run-2", "custom", bug, "caught", timestamp="2026-12-24T09:00:00+00:00"
+        )  # fmt: skip
+    assert load_quality(root).headline.run == "run-2"
+
+
+def test_scores_keep_the_recorded_model(root: Path) -> None:
+    variant = root / "eval/variants/custom.toml"
+    variant.write_text(variant.read_text().replace("model-1", "model-2"))
+    assert load_quality(root).headline.model == "model-1"
+
+    variant.unlink()
+    headline = load_quality(root).headline
+    assert headline.model == "model-1" and not headline.current
+
+
 def test_review_note_only_claims_the_tested_setup(root: Path) -> None:
-    score = load_quality(root).headline
     review = make_review("a", "2026-11-01T00:00:00+00:00")
+    tested = {
+        "skill": CUSTOM_SKILL,
+        "skill_hash": skill_hash(root / CUSTOM_SKILL),
+        "model": "model-1,helper",
+        "effort": "default",
+    }
 
-    def note(skill: str, model: str) -> str:
-        meta = review.meta.model_copy(update={"skill": skill, "model": model})
-        return review_note(review.model_copy(update={"meta": meta}), score)
+    def note(**changes) -> str:
+        meta = review.meta.model_copy(update={**tested, **changes})
+        return review_note(review.model_copy(update={"meta": meta}), load_quality(root).headline)
 
-    assert "caught 2 of 3 known bugs" in note(CUSTOM_SKILL, "model-1,helper")
-    assert "haven't tested" in note(CUSTOM_SKILL, "model-2")
-    assert "don't cover" in note("", "model-1")
+    assert "caught 2 of 3 known bugs" in note()
+    for changes in ({"model": "model-2"}, {"effort": "high"}, {"skill_hash": ""}):
+        assert "not with the exact version" in note(**changes)
+    assert "don't cover" in note(skill="", skill_hash="")
+
+    (root / CUSTOM_SKILL).write_text("Changed")
+    assert "not with the exact version" in note()
+
+
+def test_setup_match_needs_current_skill_model_and_effort(config: Config, root: Path) -> None:
+    def matches(skill: str = CUSTOM_SKILL, model: str = "model-1", effort: str = "") -> bool:
+        review = config.review.model_copy(update={"skill": skill, "effort": effort})
+        models = config.models.model_copy(update={"review": model})
+        changed = config.model_copy(update={"review": review, "models": models})
+        return load_quality(root).headline.matches(changed)
+
+    assert matches()
+    assert not matches(skill="") and not matches(model="") and not matches(effort="high")
+    (root / CUSTOM_SKILL).write_text("Changed")
+    assert not matches()
 
 
 def test_committed_eval_results_load() -> None:
     quality = load_quality(Path(__file__).resolve().parents[1])
 
     assert quality.headline is not None and quality.headline.size() == 100
-    assert len({s.variant.skill for s in quality.comparison}) == 3
+    assert len({s.skill for s in quality.comparison}) == 3

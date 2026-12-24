@@ -9,7 +9,7 @@ from flink_reviewer.backends import AgentResult, AgentTask
 from flink_reviewer.config import Config
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.render.markdown import render
-from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr, variant_hash
+from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr, skill_hash, variant_hash
 
 
 class FakeBackend:
@@ -183,4 +183,5 @@ def test_skill_is_inserted_into_the_skill_prompt(config: Config, upstream) -> No
 
     assert backend.tasks[0].system_prompt == "before\nCheck checkpoints.\nafter"
     assert review.meta.skill == "skills/flink.md"
+    assert review.meta.skill_hash == skill_hash(home / "skills" / "flink.md")
     assert review.meta.variant_hash != plain_hash
