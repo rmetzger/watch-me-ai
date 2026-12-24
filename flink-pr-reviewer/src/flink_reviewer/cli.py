@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -11,13 +12,18 @@ from typing import Annotated
 import typer
 
 from flink_reviewer import __version__
-from flink_reviewer.config import Config, load_config
+from flink_reviewer.config import Config, load_config, project_root
 
 app = typer.Typer(
     help="Agentic reviewer for Apache Flink pull requests.",
     no_args_is_help=True,
     add_completion=False,
 )
+eval_app = typer.Typer(
+    help="Evaluate review skills and models on historical Apache Flink bugs.",
+    no_args_is_help=True,
+)
+app.add_typer(eval_app, name="eval")
 
 ConfigOption = Annotated[
     Path | None,
@@ -261,3 +267,146 @@ def _pr_numbers(values: list[str], cfg: Config) -> list[int]:
 
 def _setup_logging() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+
+@eval_app.command("list-sets")
+def eval_list_sets() -> None:
+    """List available eval sets under eval/sets/."""
+    from flink_reviewer.eval.models import list_eval_sets
+
+    for name in list_eval_sets(root=project_root()):
+        typer.echo(name)
+
+
+@eval_app.command("list-variants")
+def eval_list_variants() -> None:
+    """List available variants under eval/variants/."""
+    from flink_reviewer.eval.models import list_variants, load_variant
+
+    root = project_root()
+    for name in list_variants(root=root):
+        v = load_variant(name, root=root)
+        typer.echo(f"{v.name}\t{v.skill}\t{v.model}\t{v.content_hash(root)}")
+
+
+@eval_app.command("run")
+def eval_run(
+    eval_set: Annotated[
+        str, typer.Option("--set", help="Eval set name (in eval/sets/) or TOML path.")
+    ] = "bugs_10",
+    variant: Annotated[
+        list[str] | None,
+        typer.Option("--variant", "-v", help="Variant name or TOML path (repeatable)."),
+    ] = None,
+    repo: Annotated[
+        Path | None,
+        typer.Option("--repo", help="Path to local apache/flink git checkout (or FLINK_REPO)."),
+    ] = None,
+    run_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--run-dir", help="Output directory for results (defaults to eval/runs/<ts>)."
+        ),
+    ] = None,
+    judge_model: Annotated[
+        str, typer.Option("--judge-model", help="Pinned model ID for scoring reviews.")
+    ] = "claude-sonnet-5-6",
+    repeat: Annotated[
+        int, typer.Option("--repeat", min=1, help="Repeats per (variant, sample).")
+    ] = 1,
+    split: Annotated[
+        str | None, typer.Option("--split", help="Optional split filter: dev or holdout.")
+    ] = None,
+    sample: Annotated[
+        list[str] | None, typer.Option("--sample", help="Optional sample ID filter (repeatable).")
+    ] = None,
+    skip_judge: Annotated[
+        bool, typer.Option("--skip-judge", help="Collect reviews and cost without scoring.")
+    ] = False,
+    no_cache: Annotated[
+        bool, typer.Option("--no-cache", help="Re-run even if matching cached result exists.")
+    ] = False,
+    concurrency: Annotated[
+        int, typer.Option("--concurrency", min=1, help="Parallel variants per sample.")
+    ] = 1,
+    config: ConfigOption = None,
+) -> None:
+    """Run one or more variants across an eval set and write report.md."""
+    from flink_reviewer.eval.backends import AgyEvalBackend, ClaudeCodeEvalBackend
+    from flink_reviewer.eval.models import list_variants, load_eval_set, load_variant
+    from flink_reviewer.eval.runner import run_eval
+
+    root = project_root()
+    cfg = load_config(config, root=root)
+    repo_path = repo or (Path(os.environ["FLINK_REPO"]) if os.environ.get("FLINK_REPO") else None)
+    if repo_path is None:
+        raise typer.BadParameter("Pass --repo /path/to/flink or set FLINK_REPO.")
+
+    loaded_set = load_eval_set(eval_set, root=root)
+    variant_names = variant or list_variants(root=root)
+    if not variant_names:
+        raise typer.BadParameter("No variants found.")
+    loaded_variants = [load_variant(name, root=root) for name in variant_names]
+
+    out_dir = run_dir or (
+        root / "eval" / "runs" / f"{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{loaded_set.name}"
+    )
+    claude_backend = ClaudeCodeEvalBackend(binary=cfg.backend.claude_code_bin)
+    backends = {
+        "claude-code": claude_backend,
+        "agy": AgyEvalBackend(),
+    }
+
+    sample_count = len(loaded_set.samples)
+    if split is not None:
+        sample_count = sum(1 for s in loaded_set.samples if s.split == split)
+    if sample:
+        sample_ids = set(sample)
+        sample_count = sum(
+            1
+            for s in loaded_set.samples
+            if (split is None or s.split == split) and s.id in sample_ids
+        )
+    typer.echo(
+        f"Running {len(loaded_variants)} variant(s) x {sample_count} sample(s) "
+        f"(repeat={repeat}) -> {out_dir}"
+    )
+    results = run_eval(
+        root=root,
+        repo=repo_path,
+        eval_set=loaded_set,
+        variants=loaded_variants,
+        backends=backends,
+        judge_backend=claude_backend,
+        run_dir=out_dir,
+        judge_model=judge_model,
+        repeat=repeat,
+        skip_judge=skip_judge,
+        split=split,
+        sample_ids=set(sample) if sample else None,
+        cache_dir=cfg.paths.cache_dir,
+        ledger_path=cfg.paths.runs_dir / "ledger.jsonl",
+        use_cache=not no_cache,
+        concurrency=concurrency,
+    )
+    typer.echo(f"Completed {len(results)} result(s). Report: {out_dir / 'report.md'}")
+
+
+@eval_app.command("report")
+def eval_report(
+    run_dir: Annotated[
+        Path, typer.Argument(help="Path to an eval run directory.", exists=True, file_okay=False)
+    ],
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Optional output Markdown path.")
+    ] = None,
+) -> None:
+    """Render a comparison Markdown report from an existing eval run directory."""
+    from flink_reviewer.eval.report import load_run_results, render_report
+
+    md = render_report(load_run_results(run_dir), title=f"Eval: {run_dir.name}")
+    if out is not None:
+        out.write_text(md, encoding="utf-8")
+        typer.echo(f"Wrote {out}")
+    else:
+        typer.echo(md)

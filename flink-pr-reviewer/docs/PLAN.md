@@ -584,13 +584,29 @@ step is a variant measured against the smoke set.
 - [x] Evaluate how to improve review quality (issue #2): ReviewBench, Apache
       Magpie, Cursor pstack and Bugbot, Sashiko, Mason's review-prompts,
       Anthropic's code-review plugin, industry papers
+- [x] Eval harness v1 for historical escaped bugs (`src/flink_reviewer/eval/`,
+      `eval/sets/bugs_10.toml`, isolated `eval/truth/*.json`, 3 review skills,
+      9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
+      `gemini-helium-high`, pinned `claude-sonnet-5-6` judge, hash-based
+      caching, `runs/ledger.jsonl`, `flink-reviewer eval`). Baseline run on
+      `bugs_10` (`eval/runs/20261223-bugs_10/report.md`, `repeat=1`, 90/90
+      valid results, Claude spend `$36.66` reviews + `$3.15` judge):
+      - `custom-flink-sonnet-5-6`: 80.0% recall (8C/2P/0M, 4/4 holdout), 0.6 noise/rev, `$0.371`/rev, 77.6s
+      - `custom-flink-opus-5-6`: 80.0% recall (8C/2P/0M, 4/4 holdout), 0.4 noise/rev, `$0.917`/rev, 95.3s
+      - `mattpocock-sonnet-5-6`: 70.0% recall (7C/3P/0M, 3/4 holdout), 4.9 noise/rev, `$0.516`/rev, 107.6s
+      - `mattpocock-opus-5-6`: 70.0% recall (7C/2P/1M, 3/4 holdout), 4.4 noise/rev, `$0.908`/rev, 79.6s
+      - `claude-review-opus-5-6`: 60.0% recall (6C/2P/2M, 2/4 holdout), 0.6 noise/rev, `$0.658`/rev, 52.4s
+      - `claude-review-gemini-helium-high`: 60.0% recall (6C/3P/1M, 2/4 holdout), 0.9 noise/rev, 888k tok, 292.9s
+      - `custom-flink-gemini-helium-high`: 50.0% recall (5C/3P/2M, 2/4 holdout), 1.3 noise/rev, 1.23M tok, 146.3s
+      - `claude-review-sonnet-5-6`: 40.0% recall (4C/1P/5M, 1/4 holdout), 0.4 noise/rev, `$0.296`/rev, 54.5s
+      - `mattpocock-gemini-helium-high`: 40.0% recall (4C/3P/3M, 1/4 holdout), 13.2 noise/rev, 516k tok, 205.9s
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`
-- [ ] Eval harness (section 4.4, R1): three sets (committer comments at first
-      revision; escaped bugs mined via git blame from fix commits; clean
-      PRs), ReviewBench-style judge and matcher, grounded/augmented metrics by
-      severity, F0.5, 3 runs per variant, `LEADERBOARD.md`
+- [ ] Full eval harness (section 4.4, R1): expand beyond `bugs_10` to three sets
+      (committer comments at first revision; larger escaped-bug set; clean PRs),
+      ReviewBench-style matcher, grounded/augmented metrics by severity, F0.5,
+      3 runs per variant, `LEADERBOARD.md`
 - [ ] Labelling helper on the review site (`useful` / `wrong` / `noise`);
       Robert labels about 50 findings to measure judge agreement
 - [ ] Baseline: pipeline v1 on the smoke set

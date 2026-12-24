@@ -1,0 +1,60 @@
+# Evaluation Pipeline
+
+Compares review skills and Claude models on 10 real Apache Flink bug-introducing
+commits, measuring **recall**, **noise**, **wall time**, and **cost per review**.
+
+## Contents
+
+- `sets/bugs_10.toml` — 10 verified bug-introducing commits and their parent SHAs.
+  Contains **no ground truth**.
+- `truth/<FLINK-ID>.json` — bug descriptions, fix commits, and bug JIRAs. Loaded
+  **only** by the judge, never by the reviewer.
+- `skills/` — vendored review skill prompts:
+  - `claude-code-review.md` (official `claude-plugins-official` `code-review` command)
+  - `mattpocock-code-review/SKILL.md` (MIT-licensed `mattpocock/skills@688f28b1`)
+  - `custom-flink-review.md` (general Apache Flink v0 baseline — iterate here)
+- `variants/*.toml` — 9 variants (`3 skills × {claude-opus-5-6, claude-sonnet-5-6, gemini-helium-high}`).
+- `runs/` — output directories (`<variant>/<sample>.r<repeat>.json` + `report.md`).
+
+## Usage
+
+```bash
+cd flink-pr-reviewer
+
+# List sets and variants (with content hashes)
+uv run flink-reviewer eval list-sets
+uv run flink-reviewer eval list-variants
+
+# Smoke test one bug with one variant (uses local Flink checkout via detached worktree)
+uv run flink-reviewer eval run \
+  --set bugs_10 \
+  --repo /path/to/flink \
+  --sample FLINK-41599 \
+  --variant custom-flink-sonnet-5-6
+
+# Compare all 9 variants across all 10 bugs (results cached per variant hash)
+uv run flink-reviewer eval run \
+  --set bugs_10 \
+  --repo /path/to/flink \
+  --judge-model claude-sonnet-5-6 \
+  --repeat 1
+
+# Re-render report from an existing run directory
+uv run flink-reviewer eval report eval/runs/<run-dir>
+```
+
+## Notes on cost & fairness
+
+- Cost comes from Claude Code CLI's `total_cost_usd` in `--output-format json`.
+  To also estimate cost from token counts (e.g., for custom API rates), create
+  `eval/pricing.toml` with `[models."<model-id>"]` entries (`input_per_1m`,
+  `output_per_1m`, `cache_read_per_1m`, `cache_write_per_1m`).
+- The upstream `claude-code-review.md` prompt internally references
+  `haiku`/`sonnet`/`opus` sub-agents. Inspect `model_usage` in each run JSON
+  for the actual per-model breakdown.
+- Each review runs in a fresh detached `git worktree` with read-only tools
+  (`Read`, `Glob`, `Grep`, `Task`, `Agent`, read-only `git` commands) and
+  `Edit`/`Write`/`WebFetch`/`WebSearch` disallowed.
+- `FLINK-41442`..`FLINK-41863` are `holdout` (2025–2026); the other 6 are `dev`.
+  Use `--split dev` when iterating on `custom-flink-review.md` to avoid
+  overfitting to the holdout bugs.
