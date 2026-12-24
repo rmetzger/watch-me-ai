@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import logging
 import re
 import secrets
@@ -41,6 +42,11 @@ CALLBACK_PATH = "/auth/github/callback"
 
 SESSION_S = 7 * 24 * 3600
 _FLOW_S = 600
+# Anyone can call the callback with made-up codes, and each one costs a request
+# from the daily github.com budget. Cap the failures per client address, so one
+# client can't use the budget up and lock everybody out.
+_MAX_FAILURES = 5
+_FAILURE_WINDOW_S = 3600
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
 
 
@@ -78,6 +84,7 @@ class GitHubLogin:
         self._http: Any = None
         self._http_lock = threading.Lock()  # HttpClient isn't thread-safe
         self._clock = clock
+        self._failures: dict[str, list[float]] = {}  # client -> times, guarded by _http_lock
 
     # -- who is it ---------------------------------------------------------
 
@@ -129,7 +136,7 @@ class GitHubLogin:
         code = query.get("code")
         if not code:
             raise AuthError("GitHub did not complete the sign-in. Try again.")
-        login = self._fetch_login(code, flow["verifier"])
+        login = self._fetch_login(code, flow["verifier"], _client(headers))
         log.info("%s signed in", login)
         session = self._write_cookie("session", self._session_key, {"login": login}, SESSION_S)
         return session, flow["pr"]
@@ -140,9 +147,13 @@ class GitHubLogin:
     def clear_session(self) -> str:
         return self._cookie("session", "", 0)
 
-    def _fetch_login(self, code: str, verifier: str) -> str:
+    def _fetch_login(self, code: str, verifier: str, client: str) -> str:
         try:
             with self._http_lock:
+                failures = self._recent_failures(client)
+                if len(failures) >= _MAX_FAILURES:
+                    raise AuthError("Too many failed sign-ins. Try again in an hour.", 429)
+                failures.append(self._clock())  # taken back once GitHub accepts the code
                 if self._http is None:
                     self._http = self._http_factory()
                 answer = self._http.post_json(
@@ -161,6 +172,7 @@ class GitHubLogin:
                     # GitHub reports a bad code or secret in the body of a 200.
                     log.warning("GitHub refused the sign-in: %s", answer.get("error"))
                     raise AuthError("GitHub refused the sign-in. Try again.", 502)
+                failures.pop()
                 user = self._http.get_json(
                     USER_URL,
                     headers={
@@ -178,6 +190,12 @@ class GitHubLogin:
         except Exception as e:  # network, request budget, unexpected answer: fail closed
             log.warning("GitHub sign-in failed: %s: %s", type(e).__name__, e)
             raise AuthError("Could not reach GitHub to sign in. Try again later.", 503) from e
+
+    def _recent_failures(self, client: str) -> list[float]:
+        oldest = self._clock() - _FAILURE_WINDOW_S
+        recent = {c: [t for t in times if t > oldest] for c, times in self._failures.items()}
+        self._failures = {c: times for c, times in recent.items() if times}
+        return self._failures.setdefault(client, [])
 
     # -- signed cookies ----------------------------------------------------
 
@@ -218,3 +236,15 @@ class GitHubLogin:
                 return None
             return claims if claims["expires"] > self._clock() else None
         return None
+
+
+def _client(headers: Mapping[str, str]) -> str:
+    """The visitor's address as Cloudflare reports it. IPv6 is cut to the /64
+    network, because one visitor usually has a whole one."""
+    try:
+        address = ipaddress.ip_address(headers.get("cf-connecting-ip", ""))
+    except ValueError:
+        return ""
+    if address.version == 6:
+        return str(ipaddress.ip_network((address, 64), strict=False))
+    return str(address)

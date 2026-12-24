@@ -181,7 +181,7 @@ def test_each_sign_in_asks_github_who_it_is(app: WebApp, config: Config) -> None
         browser.sign_in(login)
         assert login in browser.get("/submit").body.decode()
     cached = [p.read_text() for p in config.paths.cache_dir.rglob("*.json")]
-    assert not any("alice" in text or "token-" in text for text in cached)
+    assert not any(s in text for text in cached for s in ("alice", "mallory", "token-"))
 
 
 def test_sign_out(browser: Browser) -> None:
@@ -231,6 +231,30 @@ def test_failed_sign_ins(browser: Browser, query: dict, status: int, text: str) 
     assert response.status == status and text in response.body.decode()
     assert "<script" not in response.body.decode()
     assert browser.cookies == {}
+
+
+def test_failed_sign_ins_are_capped_per_client(
+    browser: Browser, github: FakeGitHub, clock: Clock
+) -> None:
+    def sign_in(code: str, ip: str) -> int:
+        target = f"/auth/github/callback?{urlencode({'code': code, 'state': state})}"
+        return browser.request("GET", target, cf_connecting_ip=ip).status
+
+    for i in range(5):
+        state = browser.start()["state"]
+        assert sign_in("bad", f"2001:db8::{i}") == 502
+    asked = len(github.requests)
+
+    state = browser.start()["state"]
+    assert sign_in("alice", "2001:db8::99") == 429  # same /64
+    assert len(github.requests) == asked
+    for _ in range(6):  # another client; successes don't count
+        state = browser.start()["state"]
+        assert sign_in("alice", "203.0.113.7") == 303
+
+    clock.now += 3600
+    state = browser.start()["state"]
+    assert sign_in("alice", "2001:db8::99") == 303
 
 
 def test_forged_and_swapped_cookies(
