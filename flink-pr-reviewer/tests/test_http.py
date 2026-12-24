@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -133,3 +134,23 @@ def test_errors_carry_the_server_message(tmp_path: Path) -> None:
     server = FakeServer([httpx.Response(403, json={"message": "token lifetime too long"})])
     with pytest.raises(HttpError, match="token lifetime too long"):
         make_client(tmp_path, server).get_json(URL)
+
+
+def test_post_sends_json_and_counts_against_the_budget(tmp_path: Path) -> None:
+    server = FakeServer([httpx.Response(200, json={"id": 1}), httpx.Response(200, json={"id": 2})])
+    client = make_client(tmp_path, server)
+
+    assert client.post_json(URL + "/reviews", {"event": "COMMENT"}).body == {"id": 1}
+    assert client.post_json(URL + "/reviews", {"event": "COMMENT"}).body == {"id": 2}
+
+    assert [r.method for r in server.requests] == ["POST", "POST"]
+    assert json.loads(server.requests[0].content) == {"event": "COMMENT"}
+    assert "if-none-match" not in server.requests[1].headers
+    assert client.requests_today() == {"api.github.com": 2}
+
+
+def test_post_errors_carry_the_server_message(tmp_path: Path) -> None:
+    server = FakeServer([httpx.Response(422, json={"message": "line must be part of the diff"})])
+    with pytest.raises(HttpError, match="line must be part of the diff") as e:
+        make_client(tmp_path, server).post_json(URL + "/reviews", {})
+    assert e.value.status == 422

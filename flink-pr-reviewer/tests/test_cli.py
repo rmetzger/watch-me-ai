@@ -30,5 +30,6 @@ def test_config_prints_effective_config_as_json() -> None:
         "fair_use",
         "web",
         "worker",
+        "post",
         "paths",
     }

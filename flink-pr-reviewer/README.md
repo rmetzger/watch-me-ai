@@ -4,7 +4,7 @@ An AI-assisted reviewer for pull requests to [Apache Flink](https://github.com/a
 
 _Work in progress._ See [docs/PLAN.md](docs/PLAN.md) for the plan and current status.
 
-Reviews are shown on our own website, never posted to GitHub: submit a PR
+Reviews are shown on our own website, not posted to GitHub: submit a PR
 through the form, then read the comments and verdict there. Running it on the
 VM: [deploy/vm/SETUP.md](deploy/vm/SETUP.md), section 6. Locally:
 
@@ -15,3 +15,17 @@ uv run flink-reviewer worker   # reviews queued PRs, one at a time
 
 For local use, set `[web] submit_auth = "open"` in `config/local.toml`; by
 default the submit form needs Cloudflare Access.
+
+One-off review with an eval skill, posted to the PR by hand (D22). `post`
+without `--yes` only prints what it would send:
+
+```bash
+uv run flink-reviewer fetch 30446
+uv run flink-reviewer review 30446 --skill eval/skills/custom-flink-review.md --model claude-opus-5-6
+uv run flink-reviewer post 30446          # preview
+uv run flink-reviewer post 30446 --yes    # post as a COMMENT review
+```
+
+`post` uses `GITHUB_TOKEN`, else the token `gh` is logged in with. It needs
+pull-request write access to apache/flink; a fine-grained token limited to
+your own repositories gets a 403.

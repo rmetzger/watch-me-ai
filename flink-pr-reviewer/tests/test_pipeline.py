@@ -9,7 +9,7 @@ from flink_reviewer.backends import AgentResult, AgentTask
 from flink_reviewer.config import Config
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.render.markdown import render
-from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr
+from flink_reviewer.review.pipeline import ReviewSkippedError, review_pr, variant_hash
 
 
 class FakeBackend:
@@ -24,6 +24,8 @@ class FakeBackend:
             output={
                 "summary": "Changes `a` to long.",
                 "verdict": "REQUEST_CHANGES",
+                "risk": "medium",
+                "risk_reason": "Changes a field type.",
                 "comments": [
                     {
                         "path": "A.java",
@@ -81,6 +83,7 @@ def test_review_end_to_end(config: Config, upstream) -> None:
     assert task.system_prompt == "system prompt"
     assert (task.workdir / "A.java").read_text().startswith("class A {\n    long a;")
     assert review.verdict == "REQUEST_CHANGES"
+    assert (review.risk, review.meta.skill) == ("medium", "")
     assert [c.line for c in review.comments] == [2]
     assert "+    long a;" in review.comments[0].excerpt
     assert [(c.line, c.reason) for c in review.unanchored] == [(99, "line not in diff")]
@@ -92,6 +95,7 @@ def test_review_end_to_end(config: Config, upstream) -> None:
 
     md = render(review)
     assert "Changes needed before merge" in md and "Breaks callers." in md
+    assert "**Risk:** medium. Changes a field type." in md
 
     with pytest.raises(ReviewSkippedError, match="already reviewed"):
         review_pr(config, snapshot, mirror, backend)
@@ -145,3 +149,38 @@ def test_release_branch_pr_is_diffed_against_its_own_base(config: Config, upstre
     assert "B.txt" in prompt and "caf\ufffd" in prompt
     assert "Release.java" not in prompt and "Later.java" not in prompt
     assert mirror.has_commit(release_tip)
+
+
+def test_skill_is_inserted_into_the_skill_prompt(config: Config, upstream) -> None:
+    repo, base, head = upstream
+    home = config.paths.prompts_dir.parent
+    (config.paths.prompts_dir / "default" / "skill.md").write_text("before\n{{SKILL}}\nafter")
+    (home / "skills").mkdir()
+    (home / "skills" / "flink.md").write_text("Check checkpoints.\n")
+    plain_hash = variant_hash(config, config.paths.prompts_dir / "default")
+    config = config.model_copy(
+        update={"review": config.review.model_copy(update={"skill": "skills/flink.md"})}
+    )
+    mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
+    mirror.ensure()
+    snapshot = {
+        "repo": "apache/flink",
+        "pr": {
+            "number": 5,
+            "title": "[FLINK-1] change",
+            "body": "",
+            "author": "alice",
+            "labels": [],
+            "base_ref": "master",
+            "base_sha": base,
+            "head_sha": head,
+        },
+        "commits": [{"sha": head, "message": "[FLINK-1] change"}],
+    }
+    backend = FakeBackend()
+
+    review, _ = review_pr(config, snapshot, mirror, backend)
+
+    assert backend.tasks[0].system_prompt == "before\nCheck checkpoints.\nafter"
+    assert review.meta.skill == "skills/flink.md"
+    assert review.meta.variant_hash != plain_hash

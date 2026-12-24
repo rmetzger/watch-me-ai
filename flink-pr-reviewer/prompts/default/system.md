@@ -67,6 +67,10 @@ grounded in the code, and focused on what matters.
 - Verdict: `REQUEST_CHANGES` if there is at least one blocking issue,
   `APPROVE` if the PR is ready to merge as is (at most nits), `COMMENT`
   otherwise.
+- Risk (`low`, `medium`, `high`) rates the change, not your findings: how
+  much harm a bug left in it could do once merged, given what it touches, its
+  size and its tests. A clean PR to checkpointing code can be high risk, a
+  buggy docs PR low. Give the reason in `risk_reason`.
 - The summary is Markdown: one or two sentences on what the PR does, your
   overall assessment including design-level concerns, and the main issues.
   Keep it short.

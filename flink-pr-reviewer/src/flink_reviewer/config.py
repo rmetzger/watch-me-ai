@@ -50,6 +50,7 @@ class BudgetConfig(_Strict):
 
 class ReviewConfig(_Strict):
     prompt_set: str
+    skill: str
     effort: str
     timeout_min: int
     diff_context_lines: int
@@ -69,6 +70,11 @@ class WorkerConfig(_Strict):
     poll_interval_s: float
     max_attempts: int
     retry_after_min: float
+
+
+class PostConfig(_Strict):
+    note: str
+    project_url: str
 
 
 class HostPolicy(_Strict):
@@ -114,6 +120,7 @@ class Config(_Strict):
     fair_use: FairUseConfig
     web: WebConfig
     worker: WorkerConfig
+    post: PostConfig
     paths: PathsConfig
 
 

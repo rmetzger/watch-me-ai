@@ -240,6 +240,8 @@ def _review(r: Review, versions: list[Review], banner: str) -> str:
         f"(base <code>{r.base_sha[:12]}</code>) · "
         f"<a href='/submit?pr={r.pr}'>request a new review</a></span></p>",
     ]
+    if r.risk:
+        parts.append(f"<p><strong>Risk: {_e(r.risk)}.</strong> {_e(r.risk_reason)}</p>")
     if len(versions) > 1:
         links = " · ".join(
             f"<code>{v.head_sha[:12]}</code>"
@@ -280,7 +282,9 @@ def _review(r: Review, versions: list[Review], banner: str) -> str:
     cost = f" · ~${m.cost_usd_estimate:.2f} at API prices" if m.cost_usd_estimate else ""
     parts.append(
         f"<p class='meta'>variant {_e(m.variant_hash)} · {_e(m.backend)} · {_e(m.model)} · "
-        f"effort {_e(m.effort)} · {m.duration_s:.0f}s · {m.num_turns or '?'} turns{cost} · "
+        f"effort {_e(m.effort)} · "
+        + (f"skill {_e(m.skill)} · " if m.skill else "")
+        + f"{m.duration_s:.0f}s · {m.num_turns or '?'} turns{cost} · "
         f"{_e(m.created_at)}</p>"
     )
     return "\n".join(parts)

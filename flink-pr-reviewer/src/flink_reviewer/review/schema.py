@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 Verdict = Literal["APPROVE", "COMMENT", "REQUEST_CHANGES"]
+Risk = Literal["low", "medium", "high"]
 Severity = Literal["blocking", "suggestion", "nit", "question"]
 Side = Literal["RIGHT", "LEFT"]
 Category = Literal[
@@ -47,6 +48,17 @@ class ModelOutput(_Strict):
         "main concerns. Do not repeat every inline comment."
     )
     verdict: Verdict
+    risk: Risk = Field(
+        description="How much harm a bug left in this change could do once merged, judged "
+        "from what it touches, its size and its tests, independent of the verdict. low: docs, "
+        "tests, build, or small local changes whose failure would be obvious and harmless. "
+        "medium: runtime or user-visible behavior in a contained area; a bug would hurt some "
+        "jobs but not corrupt state or break compatibility. high: state, checkpointing, "
+        "serialization, networking, scheduling, public API or concurrency in core paths, or "
+        "a large change that is hard to verify; a bug could lose or corrupt data, break "
+        "compatibility or affect many jobs."
+    )
+    risk_reason: str = Field(description="One or two sentences: why this risk level.")
     comments: list[ModelComment]
 
 
@@ -64,6 +76,7 @@ class ReviewMeta(_Strict):
     backend: str
     model: str
     effort: str
+    skill: str = ""  # review.skill, if the review used one
     created_at: str
     duration_s: float
     num_turns: int | None = None
@@ -79,6 +92,8 @@ class Review(_Strict):
     base_sha: str
     head_sha: str
     verdict: Verdict
+    risk: Risk | None = None  # reviews stored before the field existed have none
+    risk_reason: str = ""
     summary: str
     comments: list[StoredComment]
     unanchored: list[UnanchoredComment] = Field(default_factory=list)

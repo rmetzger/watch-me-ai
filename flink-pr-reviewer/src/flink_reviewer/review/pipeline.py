@@ -13,14 +13,14 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from flink_reviewer import __version__
 from flink_reviewer.backends import AgentTask, Backend
-from flink_reviewer.config import Config
+from flink_reviewer.config import Config, project_root
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.review.diff import DiffFile, excerpt, parse_diff, render_numbered
 from flink_reviewer.review.schema import (
@@ -33,6 +33,7 @@ from flink_reviewer.review.schema import (
 )
 
 _JIRA_KEY = re.compile(r"\bFLINK-\d+\b")
+SKILL_MARKER = "{{SKILL}}"
 
 
 class ReviewSkippedError(RuntimeError):
@@ -45,11 +46,10 @@ class ReviewSkippedError(RuntimeError):
 
 
 @contextmanager
-def review_lock(cache_dir: Path) -> Iterator[None]:
-    """One review at a time per cache directory: reviews share one worktree, so
-    the worker and a manual `flink-reviewer review` must not overlap."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    with (cache_dir / "review.lock").open("w") as lock:
+def file_lock(path: Path) -> Iterator[None]:
+    """Exclusive lock between processes on this machine while the block runs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield
@@ -57,12 +57,19 @@ def review_lock(cache_dir: Path) -> Iterator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def review_lock(cache_dir: Path) -> AbstractContextManager[None]:
+    """One review at a time per cache directory: reviews share one worktree, so
+    the worker and a manual `flink-reviewer review` must not overlap."""
+    return file_lock(cache_dir / "review.lock")
+
+
 def review_path(config: Config, number: int, head_sha: str) -> Path:
     return config.paths.reviews_dir / str(number) / f"{head_sha[:12]}.json"
 
 
 def variant_hash(config: Config, prompt_dir: Path) -> str:
-    """Identity of the reviewer setup: backend, models, review settings, prompts."""
+    """Identity of the reviewer setup: backend, models, review settings, prompts,
+    and the skill file if one is set."""
     digest = hashlib.sha256()
     digest.update(config.backend.model_dump_json().encode())
     digest.update(config.models.model_dump_json().encode())
@@ -70,7 +77,25 @@ def variant_hash(config: Config, prompt_dir: Path) -> str:
     for path in sorted(prompt_dir.rglob("*.md")):
         digest.update(path.relative_to(prompt_dir).as_posix().encode())
         digest.update(path.read_bytes())
+    if config.review.skill:
+        digest.update(skill_path(config).read_bytes())
     return digest.hexdigest()[:16]
+
+
+def skill_path(config: Config) -> Path:
+    """``review.skill`` is relative to the flink-pr-reviewer/ directory, like the
+    other repo paths, so the variant hash is the same on every machine."""
+    return project_root() / config.review.skill
+
+
+def system_prompt(config: Config, prompt_dir: Path) -> str:
+    """``system.md`` of the prompt set, or ``skill.md`` with the skill inserted."""
+    if not config.review.skill:
+        return (prompt_dir / "system.md").read_text()
+    wrapper = (prompt_dir / "skill.md").read_text()
+    if SKILL_MARKER not in wrapper:
+        raise ValueError(f"{prompt_dir / 'skill.md'} has no {SKILL_MARKER} marker")
+    return wrapper.replace(SKILL_MARKER, skill_path(config).read_text().strip())
 
 
 def build_prompt(snapshot: dict[str, Any], files: list[DiffFile], base_sha: str) -> str:
@@ -150,7 +175,7 @@ def review_pr(
     with review_lock(config.paths.cache_dir):
         worktree = mirror.checkout(head_sha, config.paths.cache_dir / "worktrees" / "review")
         task = AgentTask(
-            system_prompt=(prompt_dir / "system.md").read_text(),
+            system_prompt=system_prompt(config, prompt_dir),
             prompt=build_prompt(snapshot, files, base_sha),
             workdir=worktree,
             schema=output_json_schema(),
@@ -182,6 +207,8 @@ def review_pr(
         base_sha=base_sha,
         head_sha=head_sha,
         verdict=output.verdict,
+        risk=output.risk,
+        risk_reason=output.risk_reason,
         summary=output.summary,
         comments=comments,
         unanchored=unanchored,
@@ -191,6 +218,7 @@ def review_pr(
             backend=backend.name,
             model=result.model,
             effort=config.review.effort or "default",
+            skill=config.review.skill,
             created_at=started_at.isoformat(timespec="seconds"),
             duration_s=round(result.duration_s, 1),
             num_turns=result.num_turns,
@@ -226,7 +254,9 @@ def append_ledger(config: Config, review: Review, *, changed_lines: int) -> None
         "cost_usd_estimate": review.meta.cost_usd_estimate,
         "duration_s": review.meta.duration_s,
         "num_turns": review.meta.num_turns,
+        "skill": review.meta.skill,
         "verdict": review.verdict,
+        "risk": review.risk,
         "comments": len(review.comments),
         "unanchored": len(review.unanchored),
     }

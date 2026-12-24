@@ -51,6 +51,9 @@ class GitHubClient:
     def get(self, path: str) -> Any:
         return self._http.get_json(f"{API}{path}", headers=self._headers).body
 
+    def post(self, path: str, body: Any) -> Any:
+        return self._http.post_json(f"{API}{path}", body, headers=self._headers).body
+
     def get_all(self, path: str) -> list[Any]:
         """All pages of a list endpoint (100 items per page)."""
         items: list[Any] = []

@@ -30,6 +30,8 @@ where this project should stand out.
 Like [Sashiko](https://github.com/sashiko-dev/sashiko), reviews live on our own
 website (`reviews.rmetzger.de`): people submit a Flink PR through a form, and
 read the comments and verdict there.
+The one exception (D22, 2026-12-24): Robert can post a single stored review
+by hand with `flink-reviewer post`, as a `COMMENT` review from his account.
 
 ### Principles
 
@@ -48,7 +50,8 @@ read the comments and verdict there.
 
 ### Non-goals (for now)
 
-- Posting to GitHub, on `apache/flink` or elsewhere (UI-based only, D15).
+- Automatic posting to GitHub, on `apache/flink` or elsewhere (UI-based
+  only, D15; one-off manual posts are D22).
 - Auto-fixing PRs or pushing code.
 - Reviewing repos other than `apache/flink` (keep the design open for
   `flink-connector-*`, `flink-kubernetes-operator` and so on).
@@ -184,6 +187,7 @@ posted (D15):
 {
   "pr": 27000, "head_sha": "66ab32e9…", "base_sha": "…",
   "verdict": "REQUEST_CHANGES",             // APPROVE | COMMENT | REQUEST_CHANGES
+  "risk": "medium", "risk_reason": "…",     // low | medium | high (D22); rates the change, not the findings
   "summary": "markdown…",
   "comments": [
     { "path": "flink-runtime/src/main/java/…/Foo.java",
@@ -620,6 +624,13 @@ step is a variant measured against the smoke set.
 - [ ] Finish 100-bug run with `custom-flink-opus-5-6` (`eval/runs/20261224-bugs_100-opus/`,
       18/100 cached at 72.2% recall / 0.4 noise / `$0.878`/rev; resume command and
       `dev`-split failure analysis for skill iteration in `eval/HANDOFF.md`)
+- [x] One-off reviews with an eval skill (2026-12-24, D22):
+      `review --skill eval/skills/custom-flink-review.md --model claude-opus-5-6`
+      inserts the skill into `prompts/default/skill.md` and keeps the
+      structured output; every review now has a risk rating; `post` previews
+      the GitHub review and sends it only with `--yes`. First use:
+      apache/flink#30446 (reviewed; not posted yet, because the `gh` token
+      has no write access to apache/flink).
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`
@@ -717,8 +728,8 @@ step is a variant measured against the smoke set.
       link to the website
 - [ ] Open the submit form to Flink committers, and to PR authors for their
       own PRs
-- ~~Bot account and `post` command~~: dropped, the system is UI-based only
-  (D15)
+- ~~Bot account~~: dropped, the system is UI-based only (D15). A manual
+  `post` command for one-off reviews exists since D22.
 
 ### Phase 6 — Model independence
 - [ ] Second backend, chosen by whatever access is actually available then;
