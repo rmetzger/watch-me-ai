@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-34353",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "20450485b20cb213b96318b0c3275e42c0300e15",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two ways mini-batch can produce wrong join results, plus a rarer data-loss case. The planner wiring itself is small. The failures are in `MiniBatchStreamingJoinOperator` and its bundles, which already existed but which this commit makes reachable from SQL and the Table API. I traced these by reading the code; I couldn't run anything because shell access was denied.\n\n## BLOCKING\n\n**1. Outer joins with a non-equi condition emit wrong null-padded rows**\n`MiniBatchStreamingJoinOperator.processElementWithSuppress` (lines 182-219), with `StreamingJoinOperator.processElement` (lines 234, 260, 310)\n\nA `-U`/`+U` pair in one bundle is processed with `isSuppress=true`. That skips the `+I[null+other]` on the retract and the `-D[null+other]` on the accumulate. This is only safe if the old and new rows match the same rows on the other side, which a non-equi condition doesn't guarantee.\n\nTake `A LEFT JOIN B ON a.k = b.k AND a.v > b.v`, where B has a unique key and one row of B is updated:\n- **Old B matched, new B doesn't:** the retract lowers A's match count to 0 without emitting `(a, null)`. The accumulate matches nothing, so A's row disappears from the result.\n- **Old B didn't match, new B does:** the accumulate sees a count of 0 but skips `-D(a, null)`. The result then contains both `(a, null)` and `(a, b)`.\n\nThis affects LEFT, RIGHT and FULL joins.\n\n**Fix:** turn suppression off when there is a non-equi condition, or decide on null padding only after comparing what the old and new rows match. Add ITCases with updating inputs for both directions.\n\n**2. Deletes are lost for upsert inputs**\n`JoinKeyContainsUniqueKeyBundle.foldRecord` (lines 87-95) and `InputSideHasUniqueKeyBundle.foldRecord` (lines 96-107)\n\nAny accumulate followed by a retract cancels both. That assumes the accumulate was new, but the join can receive input without `UPDATE_BEFORE` (`FlinkChangelogModeInferenceProgram`, lines 524-540: parent wants only-after and the input's upsert key contains the join key).\n\n- State holds `k → v1`.\n- One bundle receives `+U(k, v2)` and then `-D(k, v2)`.\n- Both are dropped. State keeps `v1`, and no delete is ever sent downstream.\n\n**Fix:** if the folded accumulate is `+U`, keep the `-D` and drop only the `+U`. Cancel both only when the earlier record is a true `+I`.\n\n## MAJOR\n\n**3. A hash collision can cancel the wrong row when there is no unique key**\n`InputSideHasNoUniqueKeyBundle.foldRecord` (lines 92-110)\n\nRecords are grouped by `record.hashCode()`, and any entry of the opposite kind in that group is removed without checking equality. If `x` and `y` collide, `+I(x)` followed by `-D(y)` removes both. `x` is then never added and `y` is never retracted.\n\n**Fix:** require the two rows to be equal, ignoring `RowKind`, before folding.\n\n**4. Mini-batch settings aren't saved in the compiled plan for joins**\n`StreamExecJoin`, `@ExecNodeMetadata` (lines 71-76)\n\nThe node now reads `table.exec.mini-batch.enabled` and `.size`, but doesn't list them in `consumedOptions` as `StreamExecGroupAggregate` does. A plan compiled with mini-batch on and restored in a session with default config will silently use the non-mini-batch operator, or the reverse.\n\n**Fix:** add both keys to `consumedOptions` and update the compiled-plan test resources as needed.\n\n## MINOR\n\n**5. SEMI and ANTI joins claim to use mini-batch**\n`StreamPhysicalJoin.explainTerms`\n\n`miniBatch=[true]` is added for every join type, but `StreamExecJoin` still builds `StreamingSemiAntiJoinOperator` for SEMI and ANTI. Add the item only for INNER, LEFT, RIGHT and FULL.\n\n**6. The invalid-size error no longer names the option**\n`MinibatchUtil.createMiniBatchTrigger` and `createMiniBatchCoTrigger`\n\nThe removed `AggregateUtil` helper reported that `table.exec.mini-batch.size` must be greater than 0. Users now get only `maxCount must be greater than 0`. This is easy to hit: the default size is `-1`, and a join-only job with mini-batch enabled and no size used to run. Restore the check in `miniBatchSize()`.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 11659,
+    "cache_read_input_tokens": 355930,
+    "cache_creation_input_tokens": 70870,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 11659,
+        "cacheReadInputTokens": 355930,
+        "cacheCreationInputTokens": 70870,
+        "webSearchRequests": 0,
+        "costUSD": 0.43569099999999994,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6099,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 70870,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.43569099999999994,
+    "estimated_cost_usd": null,
+    "duration_s": 77.278
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "Users now get only `maxCount must be greater than 0`. This is easy to hit: the default size is `-1`, and a join-only job with mini-batch enabled and no size used to run. Restore the check in `miniBatchSize()`.",
+    "reasoning": "Finding 6 identifies the ground-truth root cause. `MinibatchUtil.miniBatchSize()` no longer validates that `table.exec.mini-batch.size` is greater than 0, so enabling mini-batch without setting a size (default -1) gives an unclear error that doesn't name the option. The proposed fix, restoring the check in `miniBatchSize()`, matches the actual fix. The review rates it only MINOR, but the identification is clear.\n\nThe review raises six distinct findings. Only finding 5, a cosmetic mislabel in the explain output for SEMI and ANTI joins, is counted as likely noise. The others describe concrete behavioural concerns, which were not verified here.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 661,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2837,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 661,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2837,
+          "webSearchRequests": 0,
+          "costUSD": 0.018240100000000002,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 176,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2837,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.018240100000000002,
+      "estimated_cost_usd": null,
+      "duration_s": 4.702
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "0679f644373e",
+  "scoring_hash": "1776451c0d83",
+  "timestamp": "2026-12-24T11:39:21.169997+00:00"
+}

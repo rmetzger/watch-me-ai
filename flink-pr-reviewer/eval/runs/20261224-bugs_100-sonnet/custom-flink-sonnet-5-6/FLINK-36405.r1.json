@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36405",
+  "subsystem": "hive",
+  "split": "dev",
+  "introducing_sha": "e4c15aa8e67c28419914fefd9dab83f1e93df2ac",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two blocking problems: as written, `obtainDelegationTokens()` should fail on a real Kerberized metastore. This comes from reading the code and relying on my knowledge of Hadoop and Hive internals. I ran no tests, and a permission denial stopped me from inspecting the Hive and Hadoop jars.\n\nAll provider references below are to `flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/security/token/HiveServer2DelegationTokenProvider.java`.\n\n### BLOCKING\n\n**1. The new token identifier is never registered, so decoding it fails** (`obtainDelegationTokens`, at `hive2Token.decodeIdentifier()`)\n- **Mechanism:** Hadoop's `Token.decodeIdentifier()` finds the identifier class by token kind, using `ServiceLoader<TokenIdentifier>`. The commit registers the provider and receiver, but adds no `META-INF/services/org.apache.hadoop.security.token.TokenIdentifier` entry for `HiveServer2DelegationTokenIdentifier`. The only such file in the repository is the test one in `flink-runtime`.\n- **Result:** if no other class claims `HIVE_DELEGATION_TOKEN`, the call returns `null` and `getTokenRenewalInterval` throws an NPE at `tokenIdentifier.getKind()`. If Hive's own identifier is registered for that kind, the assignment throws `ClassCastException`. Either way, no token is obtained.\n- **Why tests miss it:** they construct the identifier directly and never decode a real token.\n- **Fix:** deserialize `hive2Token.getIdentifier()` straight into a `HiveServer2DelegationTokenIdentifier` with `readFields`. This avoids a clash with any Hive registration for the same kind. Add a test that round-trips an encoded token.\n\n**2. The renewer is the metastore's principal, but Flink does the renewing** (`obtainDelegationTokens` → `getNewExpiration`)\n- **Mechanism:** the token is requested with `renewer = hive.metastore.kerberos.principal`. Flink then calls `renewDelegationToken` on it while logged in as its own principal. The metastore only lets the named renewer renew a token.\n- **Result:** unless Flink runs as the Hive service user (or the setting happens to name Flink's user), renewal is rejected with an access control error. `getNewExpiration` rethrows it, so obtaining tokens fails every time. If the setting is empty, the renewer is empty and renewal fails too.\n- **Comparison:** `HadoopFSDelegationTokenProvider.getTokenRenewalInterval` avoids exactly this by requesting a separate token with the logged-in user as renewer.\n- **Fix:** do the same here. Request a second token with the current user as renewer and use it only to measure the interval.\n\n### MAJOR\n\n**3. An unsecured metastore on a Kerberos cluster breaks token handling for every service** (`delegationTokensRequired`)\n- **Mechanism:** the method returns `true` whenever Hadoop uses Kerberos, `hive.metastore.uris` is set and login is possible. It never checks `hive.metastore.sasl.enabled`. A metastore without SASL cannot issue delegation tokens.\n- **Result:** `DefaultDelegationTokenManager.obtainDelegationTokensAndGetNextRenewal` turns any provider's exception into a failure of the whole round. HDFS and HBase tokens are then not distributed either, and the manager keeps retrying.\n- **Comparison:** `HBaseDelegationTokenProvider` checks `hbase.security.authentication` before claiming it needs tokens.\n- **Fix:** return `false` unless `hive.metastore.sasl.enabled` is true, and update the positive test's `hive-site.xml` to match.\n\n### MINOR\n\n**4. A test leaves global Hive configuration changed** (`HiveServer2DelegationTokenProviderITCase.delegationTokensRequiredShouldReturnTrueWhenAllConditionsIsRight`)\n- **Mechanism:** `HiveConf.setHiveSiteLocation(resource)` is static and never restored. `@AfterAll` resets only `UserGroupInformation`.\n- **Result:** later tests in the same JVM can pick up `thrift://localhost:9083`. That includes the \"metastore URIs is empty\" test if it runs afterwards.\n- **Fix:** save `HiveConf.getHiveSiteLocation()` beforehand and restore it in a `finally` block.\n\nMoving `getIssueDate` into `HadoopUserUtils` keeps its behavior unchanged.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 8531,
+    "cache_read_input_tokens": 233860,
+    "cache_creation_input_tokens": 54024,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 8531,
+        "cacheReadInputTokens": 233860,
+        "cacheCreationInputTokens": 54024,
+        "webSearchRequests": 0,
+        "costUSD": 0.324812,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 4300,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 54024,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.324812,
+    "estimated_cost_usd": null,
+    "duration_s": 54.15
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.9,
+    "matched_excerpt": "The token is requested with `renewer = hive.metastore.kerberos.principal`. Flink then calls `renewDelegationToken` on it while logged in as its own principal. The metastore only lets the named renewer renew a token.",
+    "reasoning": "The ground-truth fix stops passing the configured `hive.metastore.kerberos.principal` to `getDelegationToken` and uses the current user's name for both arguments. Finding 2 identifies this root cause: the metastore principal is used as renewer while Flink, logged in as a different user, does the renewing. It says this makes token obtaining fail on Kerberos clusters, including when the setting is empty. It suggests using the current user as renewer, though through a second token used only to measure the interval. It does not discuss the owner argument, but the core failure mechanism matches.\n\nThere are four distinct findings. Only the test global-state leak (finding 4) is counted as minor noise relative to real production defects. The others are concrete, reasoned concerns, although they were not verified by running anything.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 942,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2761,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 942,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2761,
+          "webSearchRequests": 0,
+          "costUSD": 0.0207461,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 440,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2761,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0207461,
+      "estimated_cost_usd": null,
+      "duration_s": 7.014
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "82a5f0605c38",
+  "scoring_hash": "3defc45201dd",
+  "timestamp": "2026-12-24T11:40:26.250787+00:00"
+}

@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36423",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "cfbd41ecaa16edad5e460572eea6b5cf660af99d",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two blocking problems and several others. This comes from reading the source only; I didn't run tests or reproduce any failure.\n\n## BLOCKING\n\n**1. An exception in the user function can kill the whole TaskManager (non-keyed path)**\n`MapPartitionIterator.java`, constructor; `MapPartitionOperator.open()`\n\n- **Mechanism:** If `mapPartition` throws, the operator rethrows it on the UDF thread. The task is submitted with `execute()`, and `ExecutorThreadFactory` defaults to `FatalExitExceptionHandler`, so the exception exits the JVM. An ordinary user bug then takes down every task on that TaskManager, instead of failing one job.\n- **Also:** `udfFinished` is never set and nothing is signalled, so a task thread waiting in `addRecord()` or `close()` gets no wake-up.\n- **Fix:** Catch `Throwable` around `udf.accept(this)` and store it. Set the finished flag and signal both conditions in a `finally`. Rethrow the stored failure on the task thread from `addRecord()` and `close()`.\n\n**2. The UDF thread writes to `output` while the task thread is also using it**\n`MapPartitionOperator.open()` / `processElement()`\n\n- **Mechanism:** `out.collect()` runs on `TaskUDFExecutor`, and `Output` and the record writer are not thread-safe. The task thread can write to the same output at the same time, for example checkpoint barriers, watermarks or latency markers. A user function that emits per record in a streaming job with checkpointing can therefore corrupt the serialized stream. `outputOnlyAfterEndOfStream` makes the output partition blocking, but I saw nothing that stops checkpoints or confines emission to the end of input.\n- **Checkpoint state:** Records in `cacheQueue`, or already consumed by the UDF, are not snapshotted. After restoring from a checkpoint they would be lost.\n- **Fix:** Pass emissions back to the task thread (mailbox), or buffer the input in managed or spillable state and run the UDF on the task thread in `endInput()`. Unless recovery is handled, also reject or disable checkpointing for this operator.\n\n## MAJOR\n\n**3. A `RichMapPartitionFunction` is never initialized on the keyed path**\n`KeyedPartitionWindowedStream.mapPartition()`\n\n- **Mechanism:** The function is wrapped in an anonymous `WindowFunction`, which is not a `RichFunction`. The window operator therefore never calls `setRuntimeContext`, `open` or `close` on the user's function. A function that sets up a client in `open()` hits a NullPointerException, and one that calls `getRuntimeContext()` fails. The non-keyed path handles all of these, so the two implementations behave differently.\n- **Fix:** Use a `RichWindowFunction` wrapper that forwards the runtime context, `open` and `close`, and add an IT case with a rich function.\n\n**4. The UDF thread leaks on cancellation or failover**\n`MapPartitionOperator` (no `close()` override)\n\n- **Mechanism:** `iterator.close()` is only called from `endInput()`. If the task is cancelled or fails first, the UDF thread stays parked in `cacheNotEmpty.await()` and the executor is never shut down. This adds a thread, plus its user classloader, on every restart. `super.close()` can also close the user function while that thread is still using it.\n- **Fix:** Add an abort path in `close()`, before `super.close()`, that interrupts the thread (`shutdownNow`) and waits for it to stop. It must not feed a normal end of input to the UDF, or a partial partition would be emitted as a result.\n\n## MINOR\n\n**5. The iterator breaks the `Iterator` contract**\n`MapPartitionIterator.next()`, `close()`\n\n- `next()` returns `null` after the input is exhausted instead of throwing `NoSuchElementException`.\n- `next()` and `waitUDFFinished()` call `await()` once, without re-checking the condition. A spurious wake-up can return a `null` record, or let `close()` return before the UDF finishes.\n- **Fix:** Wait in `while` loops and throw `NoSuchElementException`.\n\n**6. The `Iterable` can only be traversed once on the non-keyed path**\n`MapPartitionOperator.open()`\n\n- `() -> iterator` returns the same consumed iterator every time. A function that loops over `values` twice (say, count then process) silently sees nothing the second time, while the keyed path allows it.\n- **Fix:** Throw on a second `iterator()` call, or document the single-pass limit on `PartitionWindowedStream.mapPartition`.\n\n**7. Part of `testClose` doesn't test what it appears to**\n`MapPartitionIteratorTest.testClose()`\n\n- The second case chains onto `mockedTaskThread1`, which has already completed, rather than `mockedTaskThread2`.\n- The `isNotCompleted()` checks in this test class can also pass just because the async thread hasn't run yet.\n- **Fix:** Use `mockedTaskThread2`, and add cases for a throwing UDF and for cancellation.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 7535,
+    "cache_read_input_tokens": 220216,
+    "cache_creation_input_tokens": 48877,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 7535,
+        "cacheReadInputTokens": 220216,
+        "cacheCreationInputTokens": 48877,
+        "webSearchRequests": 0,
+        "costUSD": 0.2928996,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 2833,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 48877,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.2928996,
+    "estimated_cost_usd": null,
+    "duration_s": 45.275
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "The function is wrapped in an anonymous `WindowFunction`, which is not a `RichFunction`. The window operator therefore never calls `setRuntimeContext`, `open` or `close` on the user's function.",
+    "reasoning": "Finding 3 identifies the exact root cause in KeyedPartitionWindowedStream.mapPartition(): the anonymous non-rich WindowFunction wrapper means a RichMapPartitionFunction's open is never invoked. It also proposes the matching fix, a RichWindowFunction wrapper that forwards the lifecycle calls.\n\nThere are seven distinct findings. Findings 1–4 and 6 describe plausible behavioral defects. Finding 5 (Iterator contract and spurious wake-ups) and finding 7 (test quality) are minor. Of these, only finding 5 is treated as borderline pedantic. Finding 7 points to a concrete test mistake. The noise count is therefore 1. These other findings were not verified against the source.",
+    "total_findings": 7,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 498,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2884,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 498,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2884,
+          "webSearchRequests": 0,
+          "costUSD": 0.0167981,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2884,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0167981,
+      "estimated_cost_usd": null,
+      "duration_s": 3.928
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "5c5d9fba95b5",
+  "scoring_hash": "9ea331f0bf29",
+  "timestamp": "2026-12-24T11:38:05.033270+00:00"
+}

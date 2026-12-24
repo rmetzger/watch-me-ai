@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-30878",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "fd4f918bbaa6f3fb1876dc90d9528d190b98a2f7",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two problems, both caused by the new callback running `onLeaderInformationChange` while holding the service lock. I traced them by reading the code and didn't run any tests or reproduce them.\n\n### BLOCKING: lock-order inversion can deadlock leader election\n\n**Location:** `DefaultMultipleComponentLeaderElectionService.sendLeaderInformationChange` (around lines 250–257)\n\nCall the multi-component service's monitor **A** and each `DefaultLeaderElectionService`'s monitor **B**.\n\n- **New path, A → B:** the `leadershipOperationExecutor` thread takes A in the new lambda. It then calls `DefaultLeaderElectionService.onLeaderInformationChange`, which does `synchronized (lock)` on B.\n- **Existing path, B → A:** `DefaultLeaderElectionService.confirmLeadership` takes B and calls `hasLeadership(leaderSessionID)`. That calls `leaderElectionDriver.hasLeadership()`, then `MultipleComponentLeaderElectionDriverAdapter.hasLeadership()`, then `DefaultMultipleComponentLeaderElectionService.hasLeadership(componentId)`, which does `synchronized (lock)` on A.\n\n**Failure:** a component (Dispatcher, ResourceManager, JobMaster runner or REST endpoint) confirms leadership from its own thread while a leader-information change for it is being delivered. Each thread holds the lock the other needs, so both block forever. All components share the single executor thread, so later grant, revoke and change notifications stall too. `close()` and any other caller that needs A also hang.\n\nThis is likely to line up in practice, because confirming leadership writes to the external store, and that write can itself trigger a change notification.\n\n**Suggested fix:** don't hold A while calling into the handler. Because grant, revoke and information-change callbacks are already serialized on the single-threaded executor, you can read the state under the lock and invoke the handler outside it:\n\n```java\nleadershipOperationExecutor.execute(\n        () -> {\n            final boolean shouldNotify;\n            synchronized (lock) {\n                shouldNotify = running && multipleComponentLeaderElectionDriver.hasLeadership();\n            }\n            if (shouldNotify) {\n                leaderElectionEventHandler.onLeaderInformationChange(leaderInformation);\n            }\n        });\n```\n\nLeadership can still be lost between the check and the call. If the handler must never act on stale leadership, that guarantee needs a mechanism that doesn't hold A across the callback.\n\n### MAJOR: `close()` can stall for 10 seconds and drop queued callbacks\n\n**Location:** `close()` together with the same lambda\n\n`close()` holds A while calling `ExecutorUtils.gracefulShutdown(10L, TimeUnit.SECONDS, leadershipOperationExecutor)`. The new lambda needs A before it can even check `running`.\n\n**Failure:** if an information-change task is queued or has started but hasn't taken A when `close()` acquires it, the task blocks on A while `close()` waits for that task to finish. The wait lasts the full 10 seconds, then `shutdownNow()` discards everything queued behind the task, which can include an `onRevokeLeadership` callback. The interrupt doesn't release a thread waiting to enter `synchronized`.\n\n**Suggested fix:** set `running = false` inside the lock, then shut down the executor and close the driver after releasing it. Narrowing the lambda's lock scope, as above, is not enough to fix this, because the lambda still takes A.\n\n### Test coverage\nThe test service uses `Executors.newDirectExecutorService()`, so callbacks run inline on the calling thread. The new tests check the \"not leader\" guard, but they can't catch the queued-revocation race the commit describes, the deadlock or the shutdown stall. A test with a manually triggered executor would cover the race: queue a change, revoke leadership, then run the queued tasks.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 4566,
+    "cache_read_input_tokens": 154771,
+    "cache_creation_input_tokens": 23894,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 4566,
+        "cacheReadInputTokens": 154771,
+        "cacheCreationInputTokens": 23894,
+        "webSearchRequests": 0,
+        "costUSD": 0.15673309999999996,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1598,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 23894,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.15673309999999996,
+    "estimated_cost_usd": null,
+    "duration_s": 33.29
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.93,
+    "matched_excerpt": "The `leadershipOperationExecutor` thread takes A in the new lambda. It then calls `DefaultLeaderElectionService.onLeaderInformationChange`, which does `synchronized (lock)` on B. ... Each thread holds the lock the other needs, so both block forever.",
+    "reasoning": "The ground truth is a deadlock introduced by FLINK-30474, where leader information changes are propagated only while leadership is held, coordinated through the election lock. The review's blocking finding identifies exactly this: the new callback calls onLeaderInformationChange while holding the multi-component service lock, creating a lock-order inversion with confirmLeadership, which takes the component lock and then calls hasLeadership. The ground truth mentions blocking on a CompletableFuture with election locks, and the review does not mention a future. It still identifies the root cause, which is holding the service lock across the callback in the newly added path, and the resulting deadlock.\n\nThere are two distinct actionable findings plus a test coverage note. The close() stall is a plausible, concrete consequence of the same lock and is not noise. The test coverage note is a secondary remark and is not counted as a finding.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 551,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2452,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 551,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2452,
+          "webSearchRequests": 0,
+          "costUSD": 0.015600099999999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2452,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.015600099999999999,
+      "estimated_cost_usd": null,
+      "duration_s": 3.961
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "f5c3dd0e3015",
+  "scoring_hash": "678dc7caa396",
+  "timestamp": "2026-12-24T11:28:03.758481+00:00"
+}

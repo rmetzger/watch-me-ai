@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-38770",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "64cbcd2d4b360f03f7964edece6f3211d184fb06",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found seven issues. The first three silently drop settings or break submission, so I'd fix them before merging. All of this comes from reading the source: shell access was denied, so I haven't run or reproduced anything.\n\n## BLOCKING\n\n**1. Parallelism overrides are ignored for `StreamGraph` submissions**\n`Dispatcher.internalSubmitJob` (`Dispatcher.java:588`), `PipelineExecutorUtils.getStreamGraph`\n\n- **Failure:** `applyParallelismOverrides` only runs when the plan is a `JobGraph`. The session, embedded and local executors now submit a `StreamGraph`, and the `JobGraph` is built later in the scheduler factories, where overrides are never applied. The old client path also copied `pipeline.jobvertex-parallelism-overrides` into the job configuration (`FlinkPipelineTranslationUtil.getJobGraph`), and `getStreamGraph` doesn't.\n- **Effect:** Overrides from both the cluster and the client configuration have no effect, with no error or log. `PerJobMiniClusterFactory` still sizes slots for them.\n- **Fix:** Copy the option into the `StreamGraph` job configuration on the client. Apply the merged overrides after the `JobGraph` is generated.\n\n**2. `JobStatusHook`s from user jars break deserialization**\n`StreamGraph.jobStatusHooks`\n\n- **Failure:** The list is serialized as plain Java objects, not held in `UserDefinedObjectsHolder`. `JobSubmitHandler` and execution plan store recovery deserialize the `StreamGraph` before any user class loader exists.\n- **Effect:** A hook class that exists only in the user jar, as connector commit/abort hooks often do, causes `ClassNotFoundException` on REST submission or HA recovery.\n- **Fix:** Make the field transient and carry it as a `SerializedValue` in the holder, restored in `deserialize`.\n\n## MAJOR\n\n**3. A state backend or checkpoint storage set on the `StreamGraph` is lost in transit**\n`StreamGraph.getCheckpointingSettings` / `serializeUserDefinedInstances`\n\n- **Failure:** `stateBackend` and `checkpointStorage` are now `transient`. For streaming jobs, `checkpointingSettings` is only built lazily, and nothing on the client submission path builds it. The first call happens on the cluster (`JobMasterServiceLeadershipRunnerFactory:129`), after both fields have become `null`.\n- **Effect:** `streamGraph.setStateBackend(x)` followed by `execute(streamGraph)` silently runs with the cluster default. The added `createJobCheckpointingSettings()` call in `DataStreamStateTTLTestProgram` works around exactly this, but other callers won't know to do it.\n- **Related:** The batch path builds the settings in `StreamGraphGenerator:403`, before any nodes exist. Later changes to the checkpoint config or backend are ignored there.\n- **Fix:** Build the settings in `serializeUserDefinedInstances()`, so they reflect the final graph.\n\n**4. `nodeToHeadOperatorCache` now gets serialized, including user operator factories**\n`StreamGraph.java:168`\n\n- **Failure:** `transient` was removed from this map. Its values are `StreamOperatorFactory` instances, which bypasses the new `transient` on `StreamNode.operatorFactory`. The map is filled during `JobGraph` generation.\n- **Effect:** If a `JobGraph` was generated from the graph before submission (for example `getJobGraph()` for inspection, then `execute(streamGraph)`), the cluster can fail with `ClassNotFoundException`.\n- **Fix:** Keep the map `transient` and re-initialize it in `readObject` or lazily. It's only a cache.\n\n**5. `LocalExecutor` no longer uses the merged configuration**\n`LocalExecutor.execute` (`LocalExecutor.java:97`)\n\n- **Failure:** The old code built the job from `effectiveConfig`. The new code passes only the per-call `configuration` to `getStreamGraph`.\n- **Effect:** A fixed job ID, jars, classpaths, heartbeat settings or savepoint restore settings present only in the executor's own configuration are dropped. Savepoint settings are overwritten with \"none\".\n- **Fix:** Pass `effectiveConfig`.\n\n## MINOR\n\n**6. Resubmitting the same `StreamGraph` reuses its job ID**\n`StreamGraph` constructor, `StreamingJobGraphGenerator.createJobGraph`\n\n- **Failure:** The ID used to be random for each generated `JobGraph`. It's now fixed when the `StreamGraph` is built.\n- **Effect:** Calling `execute(streamGraph)` twice on a session cluster is likely to be rejected as a duplicate job. The `ClientTest` change works around the same collision.\n- **Fix:** Assign a new ID per submission unless one was set explicitly, or document the new behavior.\n\n**7. `isEmpty()` is always `false` after deserialization**\n`StreamGraph.isEmpty`\n\n- **Failure:** The `isEmpty` field defaults to `false` and is only ever assigned `false`. Once `streamNodes` is `null` after transport, an empty graph passes the \"job is empty\" check in `JobMasterServiceLeadershipRunnerFactory:68`.\n- **Fix:** Initialize the field to `true`.",
+  "review_usage": {
+    "input_tokens": 18,
+    "output_tokens": 16086,
+    "cache_read_input_tokens": 827370,
+    "cache_creation_input_tokens": 108028,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 18,
+        "outputTokens": 16086,
+        "cacheReadInputTokens": 827370,
+        "cacheCreationInputTokens": 108028,
+        "webSearchRequests": 0,
+        "costUSD": 0.675745,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 7791,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 108028,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.675745,
+    "estimated_cost_usd": null,
+    "duration_s": 98.535
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`applyParallelismOverrides` only runs when the plan is a `JobGraph`. The session, embedded and local executors now submit a `StreamGraph`, and the `JobGraph` is built later in the scheduler factories, where overrides are never applied.",
+    "reasoning": "Finding #1 states the ground-truth root cause exactly. The Dispatcher applies pipeline.jobvertex-parallelism-overrides only to JobGraph submissions, so StreamGraph submissions silently ignore them. The review also gives a fix: apply the overrides after JobGraph generation.\n\nThe review raises seven findings. The other six describe concrete mechanisms: user-jar hook deserialization, a lost state backend, a serialized operator cache, LocalExecutor config, job ID reuse, and isEmpty. None is stylistic. I count two as likely noise or low-value: #4, which needs an unusual sequence (generating a JobGraph before submitting the same StreamGraph), and #6, which is a speculative behavior change that may be intentional. This is a judgment from the text only, without checking the code.",
+    "total_findings": 7,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 529,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2978,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 529,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2978,
+          "webSearchRequests": 0,
+          "costUSD": 0.0174841,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2978,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0174841,
+      "estimated_cost_usd": null,
+      "duration_s": 4.169
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "cee0441cc113",
+  "scoring_hash": "8b55feebbee8",
+  "timestamp": "2026-12-24T11:27:46.275847+00:00"
+}

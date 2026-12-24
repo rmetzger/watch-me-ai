@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-30561",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "1ec4acd2c993409092ddcb7121e2c9647bb4a086",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found one major issue and a few minor ones. This comes from reading the code only; I didn't build or run any tests.\n\n## MAJOR\n\n**1. A stream closed twice can delete a cache file and leave a dead entry in the cache**\n`ChangelogStreamHandleReaderWithCache.wrapStream()` → `close()`\n\n`close()` releases a reference every time it's called, and the existing caller can call it twice:\n\n1. `StateChangelogHandleStreamHandleReader.advance()` calls `current.close()` and then `changeIterator.read(...)` for the next handle.\n2. If that `read` throws (for example, a transient DFS error while downloading the next file), `current` still points to the closed iterator.\n3. The try-with-resources in `ChangelogBackendRestoreOperation.readBackendHandle` closes it again.\n\nIf no other reader holds the file, the count goes 2 → 1 on the first close and 1 → 0 on the second. `RefCountedFile.release()` then deletes the file, but `computeIfPresent` returns `value`, so the entry stays in the map.\n\nEvery later `openAndSeek` for that path retains the dead entry and fails with `FileNotFoundException`. The view is cached per job, so restarts on the same TaskManager keep failing until the job's resources are released. A passing DFS error can become a repeating restore failure. If other readers do hold the file, the count is just too low, and the file can be evicted while still in use.\n\n**Fix:** make `close()` idempotent with a `closed` flag, so each stream releases exactly once.\n\n## MINOR\n\n**2. References and temp files leak on failure paths**\n`ChangelogStreamHandleReaderWithCache.openAndSeek()` / `downloadToCacheFile()`, `StateChangeFormat.read()`\n- If opening or seeking the local file throws after `retain()`, the reference is never released.\n- `StateChangeFormat.read` calls `input.readInt()` while constructing the iterator. If that throws, nobody closes the stream, so the file can't be evicted.\n- If a download fails partway, the temp file stays on disk. It was never added to the map, so `close()` won't delete it.\n\n**Fix:** close the stream (which releases the reference) on any exception after it's acquired, and delete the temp file when a download fails.\n\n**3. Old cleanup timers evict recently used files**\n`wrapStream()` / `cleanCacheFile()`\n\nEach time the count returns to 1, a new delayed task is scheduled and earlier ones aren't cancelled. With a 10-minute timeout, a file released at t=0 and reused and released at t=9 is deleted at t=10, not t=19. It then has to be downloaded again, and the option no longer means \"maximum idle time\".\n\n**Fix:** keep the `ScheduledFuture` per entry and cancel it on reuse, or check a last-released timestamp in `cleanCacheFile`.\n\n**4. The state processor API can now hit an NPE**\n`SavepointTaskStateManager.getStateChangelogStorageView()` returns `null`, and `readBackendHandle` immediately calls `.createReader()` on it. Before this change, the reader came from `StateChangelogStorageLoader`. Reading a checkpoint with non-materialized changelog handles through `ChangelogStateBackend` would now fail. This is a narrow path.\n\n**Fix:** load the view through `StateChangelogStorageLoader.loadFromStateHandle`, as `TestTaskStateManager` does, and arrange for it to be closed.\n\n**5. Shutdown race can leak a view**\n`TaskExecutorStateChangelogStoragesManager.stateChangelogStorageViewForJob()`\n\n`closed` is `@GuardedBy(\"lock\")` but is checked before the lock is taken. `shutdown()` can run between the check and the `synchronized` block. The new view, with its scheduler thread and cache files, would then never be closed.\n\n**Fix:** move the check inside the `synchronized` block, as `stateChangelogStorageForJob` does.\n\n**6. Downloads run inside `ConcurrentHashMap.compute`**\n`getRefCountedFile()`\n\nA remote download and decompression can take a long time while holding a map bin lock. Opens or closes of other files that land in the same bin will stall behind it.\n\n**Fix:** store a per-path future or holder in the map and download outside `compute`.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 10902,
+    "cache_read_input_tokens": 452441,
+    "cache_creation_input_tokens": 64518,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 10902,
+        "cacheReadInputTokens": 452441,
+        "cacheCreationInputTokens": 64518,
+        "webSearchRequests": 0,
+        "costUSD": 0.4123641,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5146,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 64518,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4123641,
+    "estimated_cost_usd": null,
+    "duration_s": 72.215
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "`close()` releases a reference every time it's called, and the existing caller can call it twice... `RefCountedFile.release()` then deletes the file, but `computeIfPresent` returns `value`, so the entry stays in the map... Every later `openAndSeek` for that path ... fails with `FileNotFoundException`.",
+    "reasoning": "Finding 1 identifies the exact root cause: the cached stream's close() is not idempotent, so a double close releases the reference count twice. This deletes the local cache file too early and leads to FileNotFoundException. The proposed fix, a `closed` flag, matches the real fix.\n\nThe review raises six distinct findings. Findings 2 to 6 are mostly plausible, concrete concerns: leaks on failure paths, stale cleanup timers, the state processor NPE, the shutdown race and downloads inside compute. The one about downloading inside ConcurrentHashMap.compute is a performance design concern and is counted as the only likely noise. None of these were verified against the code.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 500,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2567,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 500,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2567,
+          "webSearchRequests": 0,
+          "costUSD": 0.015550099999999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2567,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.015550099999999999,
+      "estimated_cost_usd": null,
+      "duration_s": 3.704
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "623d5c6a6bd7",
+  "scoring_hash": "74638194645a",
+  "timestamp": "2026-12-24T11:48:20.635719+00:00"
+}

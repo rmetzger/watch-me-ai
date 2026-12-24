@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-31393",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "d118b0471afea7d66cce502658a3dcf59ddfceb2",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `d118b047` (FLINK-27907)\n\nI found one blocking issue, three major ones and two minor ones. This is from reading the code only; I ran no tests. I saw no result partition or subpartition view in the hybrid package yet, so these would surface once the scheduler is wired in.\n\n### BLOCKING\n\n**1. The default buffer request timeout is 5 ms**\n`HybridShuffleConfiguration.java:26`\n\n- **Failure:** `BatchShuffleReadBufferPool.requestBuffers()` waits about 2 s and returns an empty list if the shared pool is still exhausted. By then the 5 ms deadline in `allocateBuffers()` has normally passed. If this scheduler holds no buffers (`numRequestedBuffers <= 0`), it throws `TimeoutException` and fails every reader. So about 2 s of ordinary contention from other partitions fails the downstream tasks.\n- **Fix:** Use `Duration.ofMinutes(5)`, matching `SortMergeResultPartitionReadScheduler.DEFAULT_BUFFER_REQUEST_TIMEOUT`.\n\n### MAJOR\n\n**2. A runtime exception while reading wedges the scheduler for good**\n`HsResultPartitionReadScheduler.java:317` (`readData`), `:141-146` (`run`)\n\n- **Failure:** `readData` catches only `IOException`. An unchecked exception, such as a `checkState` failure in the reader or an error thrown by `notifyDataAvailableFromDisk()`, escapes `run()`. `releaseBuffers` and `endCurrentRoundOfReading` are then skipped:\n  - the unused pool buffers leak;\n  - `isRunning` stays `true`, so no further read is ever scheduled;\n  - failed readers are never removed, so `releaseFuture` never completes and the file channel stays open.\n- **Fix:** Catch `Throwable` in `readData`, as the sort-merge scheduler does. Also release buffers and end the round in `finally` blocks, so that exceptions from `prepareForScheduling` or the priority queue are covered too.\n\n**3. Reader equality by `subpartitionId` silently drops a second reader**\n`HsSubpartitionFileReaderImpl.java:81-95`, `HsResultPartitionReadScheduler.java:163`\n\n- **Failure:** `allReaders` and `failedReaders` are `HashSet`s. If a second reader is registered for a subpartition whose first reader is still in the set (a re-consumption after downstream failover, or a second consumer), `allReaders.add` returns `false`. The caller still gets the new reader, but it is never scheduled, so its consumer hangs. If the old reader has failed, its removal leaves nothing registered for that subpartition.\n- **Fix:** Remove the `equals`/`hashCode` overrides and use identity, as `SortMergeSubpartitionReader` does. If logical equality is wanted, include a consumer ID in it.\n\n**4. Rounds that read nothing are rescheduled immediately, causing a busy loop**\n`HsResultPartitionReadScheduler.java:335-342` (`endCurrentRoundOfReading`)\n\n- **Failure:** `readBuffers` returns without reading when the next buffer isn't readable on disk yet, or when the reader has reached its read-ahead limit of 5. Both are normal states while data is still in memory or the consumer is slow. `tryRead` returns 0, and `mayTriggerReading()` resubmits at once because `allReaders` is non-empty and the buffer count is unchanged. The loop spins on the shared I/O executor, repeatedly taking a full request of buffers (up to 8 MB) from the TM-wide pool and returning it.\n- **Fix:** When a round reads 0 buffers, don't resubmit immediately. Retry after a delay, or wait for an event such as consumption progress or newly spilled data, and keep `release()` able to finish cleanup meanwhile.\n\n### MINOR\n\n**5. `release()` calls out to readers and views while holding the scheduler lock**\n`HsResultPartitionReadScheduler.java:174-190`\n\n- **Risk:** `reader.fail()` takes the reader's monitor and calls `operations.notifyDataAvailableFromDisk()`, all under `lock`. If the future view takes its own lock there, and also recycles buffers (which needs `lock`) while holding it, the two can deadlock. This depends on a view implementation that doesn't exist yet.\n- **Fix:** Copy the readers under the lock and fail them outside it, as `SortMergeResultPartitionReadScheduler.release()` does.\n\n**6. The scheduler tests pass configuration arguments in the wrong order**\n`HsResultPartitionReadSchedulerTest.java:95` and `:227`\n\n- **Failure:** `createConfiguration(numSubpartitions, numBuffersPerRequest, ...)` is called with `(bufferPool.getNumBuffersPerRequest(), NUM_SUBPARTITIONS)`. The tests therefore run with a buffer limit of 20, where the intended values would give 10.\n- **Fix:** Swap the two arguments.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 8793,
+    "cache_read_input_tokens": 241499,
+    "cache_creation_input_tokens": 70015,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8793,
+        "cacheReadInputTokens": 241499,
+        "cacheCreationInputTokens": 70015,
+        "webSearchRequests": 0,
+        "costUSD": 0.3921559,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5878,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 70015,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.3921559,
+    "estimated_cost_usd": null,
+    "duration_s": 55.319
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The default buffer request timeout is 5 ms ... Fix: Use `Duration.ofMinutes(5)`, matching `SortMergeResultPartitionReadScheduler.DEFAULT_BUFFER_REQUEST_TIMEOUT`.",
+    "reasoning": "Finding 1 identifies the exact bug: the default buffer request timeout is 5 ms instead of 5 minutes. It explains how this causes spurious TimeoutExceptions and proposes the same fix as the ground truth. It cites HybridShuffleConfiguration.java.\n\nThere are six findings. Findings 2 (runtime exception handling), 3 (equality and HashSet), 4 (busy loop) and 6 (swapped test arguments) are concrete and plausible. Finding 5 is a speculative deadlock that depends on a view implementation that does not exist yet, so I count it as likely noise.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 467,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2899,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 467,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2899,
+          "webSearchRequests": 0,
+          "costUSD": 0.0165481,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2899,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0165481,
+      "estimated_cost_usd": null,
+      "duration_s": 3.387
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "e1825ef3aac2",
+  "scoring_hash": "ccc22600885f",
+  "timestamp": "2026-12-24T11:47:22.219184+00:00"
+}
