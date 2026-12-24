@@ -1,8 +1,8 @@
 # Flink PR Reviewer — Plan
 
-Status: **Phase 3: review website live at `reviews.rmetzger.de` (submit
-form waiting for Cloudflare Access); phases 1 and 2 in progress** · Last
-updated: 2026-11-24
+Status: **Phase 3: review website live at `reviews.rmetzger.de`, worker
+reviewing batches of PRs (submit form waiting for Cloudflare Access); phases
+1 and 2 in progress** · Last updated: 2026-11-24
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -329,6 +329,12 @@ come only from environment variables.
   dependency bumps, docs-only changes (optionally a cheaper "docs" path).
 - Daily and monthly caps on the number of reviews (`[budget]`). The worker
   pauses when they're used up; waiting PRs start when the limit resets.
+  **Raised (2026-11-24, D21):** 100 per day, 3000 per month, diffs up to
+  30,000 changed lines.
+- A model usage limit or a GitHub rate limit doesn't fail the review. The
+  job goes back to the front of the queue and the worker pauses for 30
+  minutes, or until the reset time GitHub sent if that is later. The pause is
+  stored in the queue database and survives a worker restart.
 - **Decided (2026-11-24, Q7):** quality work may raise the usage per review
   (verifier, specialist passes, repeated runs).
 - Every run appends to `runs/ledger.jsonl`: tokens in/out, cache hits, model,
@@ -666,11 +672,14 @@ step is a variant measured against the smoke set.
         6.4, "Without systemd"). The systemd units are installed in
         `~/.config/systemd/user`.
       - The submit form refuses until Access is configured.
-- [ ] Robert (SETUP.md section 6):
-      - `sudo loginctl enable-linger claude` as `ops`, then switch to the
-        systemd services;
-      - Access application for `/submit`, with its AUD tag and the team
-        domain in `~/reviewer/flink-pr-reviewer/config/local.toml`.
+- [x] Lingering enabled (Robert); web and worker run as systemd user
+      services since 2026-11-24.
+- [x] First batches through the queue (2026-11-24): the 10, then the 100 most
+      recently updated open PRs, queued with `flink-reviewer submit`.
+      - The first batch found two bugs: backports were diffed against
+        `master`, and non-UTF-8 bytes crashed the worker (fixed in #13).
+- [ ] Robert: Access application for `/submit` (GitHub login), with its AUD
+      tag and the team domain in `~/reviewer/flink-pr-reviewer/config/local.toml`
 - [ ] Decide on read access: public, or behind Cloudflare Access until the
       community has seen it
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),

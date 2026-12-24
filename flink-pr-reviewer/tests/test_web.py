@@ -183,10 +183,18 @@ def test_queue_page_shows_worker_and_budget(app: WebApp, queue: Queue, config: C
 
     _, html, _ = get(app, "/queue")
     assert "Worker: reviewing #42" in html
-    assert "Reviews started today: 1 of 10" in html
+    assert "Reviews started today: 1 of 100;" in html
     assert "/pr/42/cccccccccccc" in html
     assert "secret-submitter" not in html  # submitters aren't public
     assert_safe(html)
+
+
+def test_queue_page_shows_all_waiting_jobs(app: WebApp, queue: Queue) -> None:
+    for pr in range(1001, 1101):
+        queue.submit("apache/flink", pr, "x")
+
+    _, html, _ = get(app, "/queue")
+    assert all(f">#{pr}</a>" in html for pr in range(1001, 1101))
 
 
 def test_submit_form_requires_sign_in(app: WebApp, auth: FakeAuth) -> None:

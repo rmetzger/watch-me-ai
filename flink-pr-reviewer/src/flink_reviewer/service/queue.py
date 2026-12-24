@@ -180,6 +180,20 @@ class Queue:
             )
             return self._get(db, job_id)
 
+    def requeue(self, job_id: int, message: str, meta: dict[str, str] | None = None) -> Job:
+        """Put a running job back at its place in the queue (it keeps its id, so
+        it runs next). Doesn't count as an attempt. ``meta`` is stored in the
+        same transaction."""
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE jobs SET status = 'queued', started_at = NULL, message = ?, "
+                "attempts = MAX(attempts - 1, 0) WHERE id = ?",
+                (message, job_id),
+            )
+            for key, value in (meta or {}).items():
+                self._put_meta(db, key, value)
+            return self._get(db, job_id)
+
     def recover(self, max_attempts: int) -> int:
         """After a worker restart: requeue interrupted jobs, or fail them if they
         were interrupted too often. Returns the number of jobs touched."""
@@ -219,6 +233,20 @@ class Queue:
             ).fetchall()
             return [Job.from_row(r) for r in rows]
 
+    def overview(self, finished: int = 50) -> list[Job]:
+        """All active jobs (running first, then in queue order), followed by the
+        newest ``finished`` completed ones."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE status IN ('running', 'queued') OR id IN ("
+                "SELECT id FROM jobs WHERE status NOT IN ('running', 'queued') "
+                "ORDER BY id DESC LIMIT ?) "
+                "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
+                "CASE status WHEN 'queued' THEN id ELSE -id END",
+                (finished,),
+            ).fetchall()
+            return [Job.from_row(r) for r in rows]
+
     def recent(self, limit: int = 50) -> list[Job]:
         with self._connect() as db:
             rows = db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -238,11 +266,7 @@ class Queue:
 
     def set_meta(self, key: str, value: str) -> None:
         with self._transaction() as db:
-            db.execute(
-                "INSERT INTO meta (key, value) VALUES (?, ?) "
-                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+            self._put_meta(db, key, value)
 
     def get_meta(self, key: str) -> str | None:
         with self._connect() as db:
@@ -274,6 +298,14 @@ class Queue:
                 db.execute("ROLLBACK")
                 raise
             db.execute("COMMIT")
+
+    @staticmethod
+    def _put_meta(db: sqlite3.Connection, key: str, value: str) -> None:
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
 
     @staticmethod
     def _get(db: sqlite3.Connection, job_id: int | None) -> Job:

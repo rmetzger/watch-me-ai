@@ -11,6 +11,10 @@ class BackendError(RuntimeError):
     pass
 
 
+class UsageLimitError(BackendError):
+    """The provider refused the run for now (usage limit, rate limit, overload)."""
+
+
 @dataclass(frozen=True)
 class AgentTask:
     """Run an agent read-only in ``workdir`` and return output matching ``schema``."""

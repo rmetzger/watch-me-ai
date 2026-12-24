@@ -6,19 +6,23 @@ PR's current head commit, and store ``reviews/<pr>/<sha>.json`` and ``.md``
 plus a ledger entry, exactly like `flink-reviewer fetch` and `review`.
 
 When the daily or monthly review budget is used up, the worker pauses and
-waiting jobs start once the limit resets. A heartbeat in the queue database
-tells the website whether the worker is running.
+waiting jobs start once the limit resets. When the model's usage limit or
+GitHub's rate limit is hit, the job goes back to the front of the queue and
+the worker pauses for ``worker.retry_after_min``, or longer if GitHub asks for
+it. The pause is stored in the queue database, so it survives a restart. A
+heartbeat there tells the website whether the worker is running.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import signal
 import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from flink_reviewer.budget import BudgetStatus
@@ -34,6 +38,7 @@ log = logging.getLogger(__name__)
 
 HEARTBEAT_KEY = "worker_heartbeat"
 STATE_KEY = "worker_state"
+PAUSE_KEY = "worker_pause"  # JSON: until, reason
 HEARTBEAT_S = 30
 OFFLINE_AFTER_S = 120
 
@@ -46,11 +51,13 @@ _VERDICT_TEXT = {
 
 @dataclass(frozen=True)
 class Outcome:
-    status: Literal["done", "skipped", "failed"]
+    # "retry": a temporary limit; the job is queued again and the worker pauses.
+    status: Literal["done", "skipped", "failed", "retry"]
     message: str  # shown on the website
     detail: str | None = None  # private: logs and `flink-reviewer queue`
     head_sha: str | None = None
     title: str | None = None
+    retry_at: datetime | None = None  # with "retry": not before this time
 
 
 Process = Callable[["Job"], Outcome]
@@ -60,7 +67,7 @@ def run_job(
     config: Config, job: Job, github: GitHubClient, mirror: Mirror, backend: Backend
 ) -> Outcome:
     """Fetch and review one PR. Expected failures become an Outcome."""
-    from flink_reviewer.backends import BackendError
+    from flink_reviewer.backends import BackendError, UsageLimitError
     from flink_reviewer.fetch.github import fetch_pr_snapshot
     from flink_reviewer.fetch.http import BudgetExceededError, HttpError, RateLimitedError
     from flink_reviewer.fetch.mirror import GitError
@@ -74,8 +81,15 @@ def run_job(
         if e.status == 404:
             return Outcome("failed", f"{job.repo}#{job.pr} doesn't exist.", detail=str(e))
         return Outcome("failed", f"GitHub request failed (HTTP {e.status}).", detail=str(e))
-    except (RateLimitedError, BudgetExceededError) as e:
-        return Outcome("failed", "GitHub request limit reached. Try again later.", detail=str(e))
+    except RateLimitedError as e:
+        return Outcome(
+            "retry",
+            "Waiting: GitHub request limit reached.",
+            detail=str(e),
+            retry_at=e.retry_at,
+        )
+    except BudgetExceededError as e:
+        return Outcome("retry", "Waiting: GitHub request limit reached.", detail=str(e))
     except GitError as e:
         return Outcome("failed", "Updating the Flink git mirror failed.", detail=str(e))
 
@@ -87,6 +101,8 @@ def run_job(
         )
     except ReviewSkippedError as e:
         return Outcome("skipped", str(e), **found)
+    except UsageLimitError as e:
+        return Outcome("retry", "Waiting: model usage limit reached.", detail=str(e), **found)
     except BackendError as e:
         return Outcome("failed", "The review run failed.", detail=str(e), **found)
     except GitError as e:
@@ -133,6 +149,7 @@ class Worker:
         *,
         max_attempts: int,
         poll_interval_s: float,
+        retry_after: timedelta = timedelta(minutes=30),
         clock: Callable[[], datetime] = _now,
     ) -> None:
         self._queue = queue
@@ -140,10 +157,13 @@ class Worker:
         self._budget = budget
         self._max_attempts = max_attempts
         self._poll_interval_s = poll_interval_s
+        self._retry_after = retry_after
         self._clock = clock
 
     def step(self) -> bool:
         """Run at most one job. Returns True if a job ran."""
+        if self._limit_pause():
+            return False
         paused = self._budget().exhausted
         if paused:
             self._set_state(f"paused, {paused}")
@@ -160,6 +180,16 @@ class Worker:
             outcome = Outcome(
                 "failed", "Unexpected error in the worker.", detail=traceback.format_exc()
             )
+        if outcome.status == "retry":
+            until = self._clock() + self._retry_after
+            if outcome.retry_at:
+                until = max(until, outcome.retry_at)
+            reason = outcome.message.removeprefix("Waiting: ").rstrip(".")
+            pause = json.dumps({"until": until.isoformat(), "reason": reason})
+            self._queue.requeue(job.id, outcome.message, {PAUSE_KEY: pause})
+            log.warning("job %s: #%s back in the queue: %s", job.id, job.pr, outcome.detail)
+            self._limit_pause()
+            return True
         self._queue.finish(
             job.id,
             outcome.status,
@@ -172,6 +202,18 @@ class Worker:
         if outcome.detail:
             log.warning("job %s: details: %s", job.id, outcome.detail)
         self._set_state("idle")
+        return True
+
+    def _limit_pause(self) -> bool:
+        """Whether a usage or rate limit pause is running; if so, show it."""
+        stored = self._queue.get_meta(PAUSE_KEY)
+        if not stored:
+            return False
+        pause = json.loads(stored)
+        until = datetime.fromisoformat(pause["until"])
+        if self._clock() >= until:
+            return False
+        self._set_state(f"paused until {until.astimezone(UTC):%H:%M} UTC ({pause['reason']})")
         return True
 
     def run(self, stop: threading.Event) -> None:
@@ -231,6 +273,7 @@ def run_worker(config: Config) -> None:
         lambda: review_budget(ledger, config.budget, _now()),
         max_attempts=config.worker.max_attempts,
         poll_interval_s=config.worker.poll_interval_s,
+        retry_after=timedelta(minutes=config.worker.retry_after_min),
     )
     log.info("worker started; queue %s", config.paths.state_dir)
     worker.run(stop)
