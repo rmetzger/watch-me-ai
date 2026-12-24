@@ -27,7 +27,7 @@ from flink_reviewer.eval.models import (
     UsageRecord,
     VariantConfig,
 )
-from flink_reviewer.eval.multi_agent import MultiAgentReviewer
+from flink_reviewer.eval.multi_agent import VERIFY_DIR, MultiAgentReviewer
 from flink_reviewer.eval.pricing import estimate_cost_usd, load_pricing
 from flink_reviewer.eval.report import load_run_results, render_report
 from flink_reviewer.git_worktree import CommitInfo, isolated_checkout, read_commit_info
@@ -72,6 +72,16 @@ def build_review_prompt(sample: EvalSample, commit: CommitInfo, skill_text: str)
 def build_commit_prompt(sample: EvalSample, commit: CommitInfo) -> str:
     """Harness rules, commit message and diff, without a skill (multi-agent stages add theirs)."""
     return build_review_prompt(sample, commit, "The instructions follow after the diff.")
+
+
+def build_commit_brief(sample: EvalSample, commit: CommitInfo) -> str:
+    """The commit prompt without the diff, for agents that need only a small part of it."""
+    prompt = build_review_prompt(sample, commit, "The instructions follow below.")
+    head = prompt[: prompt.rindex("## Diff (`git diff parent..HEAD`)\n")]
+    return (
+        f"{head}The diff is not included. Read the parts you need with "
+        f"`git diff {commit.parent_sha}..HEAD -- <file>`.\n"
+    )
 
 
 def review_input_identity(
@@ -245,6 +255,8 @@ def run_eval(
         copy = Path(snapshot.name) / v_hash / source.name
         if source.is_dir():
             shutil.copytree(source, copy, dirs_exist_ok=True)
+            if v.verify_path is not None:
+                shutil.copytree(root / v.verify_path, copy / VERIFY_DIR, dirs_exist_ok=True)
         else:
             copy.parent.mkdir(exist_ok=True)
             shutil.copyfile(source, copy)
@@ -309,6 +321,7 @@ def run_eval(
                         _backend_for(variant), root / ".cache" / "eval-stages"
                     ).review(
                         commit_prompt=review_prompt,
+                        commit_brief=build_commit_brief(sample, commit),
                         skill_dir=skill_path,
                         variant=variant,
                         workdir=checkout_dir,

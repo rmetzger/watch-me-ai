@@ -1,0 +1,817 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-16796",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "45ec36e0737e3403b63f3ef7c55b61da5e38d870",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] SQL LATERAL TABLE with a Python UDTF loses its input columns because only RexInputRef operands are collected\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonCorrelate.scala:70`\n\n- **Failure:** Trigger: `SELECT * FROM T, LATERAL TABLE(pyFunc(c)) AS F(x)` on either planner. The scan call is `pyFunc($cor0.c)`, whose operand is a RexFieldAccess, not a RexInputRef. The Python correlate rules pass the scan through unchanged. createPythonFunctionInfo registers the operand as input offset 0, but extractPythonTableFunctionInfo then does `.collect { case inputRef: RexInputRef => inputRef.getIndex }`, which silently discards it, so udtfInputOffsets is empty. The operator sends an empty row to the Python worker while the function info references offset 0, and the query fails at runtime. The legacy planner has the same code in flink-table-planner/.../plan/nodes/CommonPythonCorrelate.scala:63.\n- **Fix:** In both CommonPythonCorrelate traits, also map correlation-variable field accesses to their input index (`case fac: RexFieldAccess => fac.getField.getIndex`), or rewrite `$cor.x` operands to RexInputRef before extraction. Throw a clear exception for any other node type instead of dropping it via `collect`. Add SQL LATERAL TABLE tests for both planners.\n\n## 2. [BLOCKING] The correlate `condition` is ignored by all Python correlate nodes, so filtered rows are emitted\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamExecPythonCorrelate.scala:74`\n\n- **Failure:** Trigger: a non-Python predicate on the output of a Python table function that is pushed into the right side of the correlate, e.g. `... LATERAL TABLE(pyFunc(a)) AS F(x) WHERE x > 1`. SplitPythonConditionFromCorrelateRule deliberately leaves non-Python filters there, and the physical rules store the merged calc's predicate in the node's `condition`. translateToPlanInternal of StreamExecPythonCorrelate and BatchExecPythonCorrelate (line 74), and translateToPlan of DataStreamPythonCorrelate (lines 74-113), never apply it or pass it on, and the Python operators do no filtering. Rows that fail the predicate are silently emitted, giving wrong results.\n- **Fix:** Apply `condition` during translation: evaluate it on the UDTF result inside the operator, before the join and the LEFT JOIN null-padding decision. Alternatively, keep the filter out of the Python correlate by planning it as a separate Calc where semantics allow (INNER join). Until it is supported, throw a TableException when `condition` is defined rather than ignoring it. Add tests with a filter on the UDTF output for all three nodes.\n\n## 3. [MAJOR] Python UDTF with a non-Python expression argument fails translation with MatchError or ClassCastException\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonBase.scala:53`\n\n- **Failure:** Trigger: a Python table function called with a non-Python expression, e.g. `pyUdtf(a + 1)`, `pyUdtf(CAST(a AS BIGINT))` or `pyUdtf(javaUdf(a))`. createPythonFunctionInfo treats every RexCall operand as a chained Python function and recurses. A built-in operator matches neither ScalarSqlFunction nor TableSqlFunction in the default-less match at line 84, which throws scala.MatchError. A Java scalar function throws ClassCastException on `func.asInstanceOf[PythonFunction]` at line 76. The Python split rules only rewrite FlinkLogicalCalc or correlate conditions, never table function arguments, so these expressions do reach this code. An ordinary query cannot be translated and the error is obscure. The legacy planner has the same problem in flink-table-planner/.../plan/nodes/CommonPythonBase.scala:51 and :82.\n- **Fix:** Add a rule that extracts non-Python call arguments of a Python table function into a Calc below the correlate's left input, so the UDTF only sees input references, literals or Python calls. Also add a default case, and a check that the function is a PythonFunction, in both CommonPythonBase traits that throw a descriptive TableException.\n\n## 4. [MAJOR] BatchExecPythonCorrelate does not set the managed memory weight for the Python worker\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonCorrelate.scala:74`\n\n- **Failure:** Trigger: a blink batch job with a Python table function alongside operators that declare managed memory. translateToPlanInternal returns the result of createPythonOneInputTransformation directly, without calling ExecNode.setManagedMemoryWeight with the Python worker memory as BatchExecPythonCalc does (BatchExecPythonCalc.scala:63). The operator keeps the default weight of 1 against the KiB-scale weights of other operators, so its managed memory fraction is close to zero. reserveMemoryForPythonWorker in AbstractPythonFunctionOperator then skips the reservation with only a stability warning. The Python worker's memory is unaccounted for, which risks exceeding the container's memory.\n- **Fix:** Assign the transformation to a val and call `ExecNode.setManagedMemoryWeight(ret, getPythonWorkerMemory(planner.getTableConfig.getConfiguration))` before returning it, as BatchExecPythonCalc does. Move getPythonWorkerMemory from BatchExecPythonCalc into a shared trait such as CommonPythonBase so both nodes use it.\n\n## 5. [MAJOR] Legacy Python table function operator builds the wrong forwarded-input serializer and fails with object reuse enabled\n`flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/PythonTableFunctionOperator.java:81`\n\n- **Failure:** Trigger: a legacy planner streaming job with a Python table function and object reuse enabled. open() builds `new RowTypeInfo(TypeConversions.fromDataTypeToLegacyInfo(fromLogicalToDataType(inputType)))`. The varargs constructor receives one TypeInformation for the whole input row, so the result is a row with a single nested-row field instead of one field per column. With object reuse on, bufferInput (line 121) copies the first element with this serializer and throws 'Row arity of from does not match serializers', or ClassCastException for a single-column input, and the job fails. The operator already existed, but this commit's DataStreamPythonCorrelate makes it reachable from a query.\n- **Fix:** Use the converted row type directly, e.g. `new CRowTypeInfo((RowTypeInfo) TypeConversions.fromDataTypeToLegacyInfo(TypeConversions.fromLogicalToDataType(inputType)))`, or pass one TypeInformation per input field to RowTypeInfo. Add an operator test with object reuse enabled.\n\n## 6. [MAJOR] LEFT JOIN null-padded rows carry the stale accumulate/retract flag of the previous output\n`flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java:164`\n\n- **Failure:** Trigger: a streaming LEFT JOIN LATERAL with a Python table function over a retracting input, where the function returns no rows for a record whose accumulate/retract flag differs from that of the previously emitted row. emitResults calls `reuseJoinedRow.setHeader(input.getHeader())` only in the non-finish branch (line 155). The null-padding branch collects `reuseJoinedRow.replace(input, udtfResult)` without setting the header, and JoinedRow.replace does not touch it. The legacy PythonTableFunctionOperator has the same bug: `cRowWrapper.setChange(input.change())` is called only at line 103, not before the padded collect at line 110. A retraction can be emitted as an insert or the reverse, silently corrupting downstream results. The new correlate nodes pass the LEFT join type through and make this reachable.\n- **Fix:** Set the flag for both branches: call `reuseJoinedRow.setHeader(input.getHeader())` in BaseRowPythonTableFunctionOperator and `cRowWrapper.setChange(input.change())` in PythonTableFunctionOperator before the `if (!isFinishResult)` check. Add LEFT JOIN tests that mix accumulate and retract inputs with empty UDTF results.",
+  "review_usage": {
+    "input_tokens": 90,
+    "output_tokens": 66000,
+    "cache_read_input_tokens": 2685002,
+    "cache_creation_input_tokens": 438560,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 58,
+        "outputTokens": 40204,
+        "cacheReadInputTokens": 2005158,
+        "cacheCreationInputTokens": 251704,
+        "webSearchRequests": 0,
+        "costUSD": 1.6094878000000001,
+        "thinkingTokens": 15675,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 251704
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 32,
+        "outputTokens": 25796,
+        "cacheReadInputTokens": 679844,
+        "cacheCreationInputTokens": 186856,
+        "webSearchRequests": 0,
+        "costUSD": 2.1468648,
+        "thinkingTokens": 5364,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 186856
+      }
+    },
+    "reported_cost_usd": 3.7563526,
+    "estimated_cost_usd": null,
+    "duration_s": 326.155
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "extractPythonTableFunctionInfo then does `.collect { case inputRef: RexInputRef => inputRef.getIndex }`, which silently discards it, so udtfInputOffsets is empty.",
+    "reasoning": "Finding 1 identifies the exact root cause. The RexInputRef-only collect in CommonPythonCorrelate.extractPythonTableFunctionInfo silently drops the RexFieldAccess operands that SQL LATERAL TABLE produces on the correlation variable. createPythonFunctionInfo still assigns those operands offsets, so the Python worker receives no input columns. The finding also notes that both the Blink and legacy planners are affected, and proposes handling RexFieldAccess.\n\nThe other five findings are concrete, distinct claims with specific triggers and mechanisms: the ignored correlate condition, non-Python expression arguments, the missing managed memory weight, the wrong serializer under object reuse, and the stale retract flag on null-padded rows. They have not been verified here, but none is stylistic or clearly speculative, so none is counted as noise.",
+    "total_findings": 6,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 531,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4313,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 531,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4313,
+          "webSearchRequests": 0,
+          "costUSD": 0.0228441,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4313,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0228441,
+      "estimated_cost_usd": null,
+      "duration_s": 3.889
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "5f4bed2f1fee",
+  "scoring_hash": "65f8ae1b0f4d",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "planner-blink CommonPythonBase.loadClass / convertLiteralToPython",
+            "checked": "Moved unchanged from CommonPythonCalc; same context classloader and reflective method."
+          },
+          {
+            "location": "planner-blink CommonPythonBase.createPythonFunctionInfo (both overloads)",
+            "checked": "Compared with the removed scalar code; checked operand kinds reaching it from correlate (RexFieldAccess, Java calls) and the operator match."
+          },
+          {
+            "location": "planner-blink CommonPythonCalc",
+            "checked": "Only delegates to the base trait; PythonCalc path is equivalent."
+          },
+          {
+            "location": "planner-blink CommonPythonCorrelate.getPythonTableFunctionOperator",
+            "checked": "Constructor signature and argument order match BaseRowPythonTableFunctionOperator; read that operator's open, buffer and emit."
+          },
+          {
+            "location": "planner-blink CommonPythonCorrelate.extractPythonTableFunctionInfo",
+            "checked": "Operand forms in SQL plans ($cor0.x) and Table API plans ($n) against the RexInputRef-only collect."
+          },
+          {
+            "location": "planner-blink CommonPythonCorrelate.createPythonOneInputTransformation / companion",
+            "checked": "Row types, operator class name and parallelism; compared with the PythonCalc and Java Correlate exec nodes."
+          },
+          {
+            "location": "BatchExecPythonCorrelate.translateToPlanInternal",
+            "checked": "Use of condition and projectProgram, and managed memory against BatchExecPythonCalc; the rule passes a null projectProgram."
+          },
+          {
+            "location": "StreamExecPythonCorrelate.translateToPlanInternal",
+            "checked": "Use of condition, and singleton parallelism against StreamExecCorrelate and StreamExecPythonCalc."
+          },
+          {
+            "location": "planner (legacy) CommonPythonBase",
+            "checked": "Same refactoring as blink, using getScalarFunction and getTableFunction."
+          },
+          {
+            "location": "planner (legacy) CommonPythonCalc",
+            "checked": "Delegates to the base trait; equivalent for scalar calls."
+          },
+          {
+            "location": "planner (legacy) CommonPythonCorrelate",
+            "checked": "Constructor order matches PythonTableFunctionOperator; same offset extraction issue as blink."
+          },
+          {
+            "location": "DataStreamPythonCorrelate.translateToPlan",
+            "checked": "Compared with DataStreamCorrelate and DataStreamPythonCalc: condition, types, config, parallelism; read the operator it instantiates."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "UDTF arguments that are correlate field accesses ($cor0.x) are dropped from the input offsets",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonCorrelate.scala",
+            "line": 68,
+            "trigger": "SQL query on either planner: SELECT ... FROM t, LATERAL TABLE(pyFunc(c)) AS T(x). The scan call is pyFunc($cor0.c), a RexFieldAccess.",
+            "wrong_behavior": "createPythonFunctionInfo assigns offset 0 to the field access, but `collect { case inputRef: RexInputRef }` discards it. udtfInputOffsets is empty, so the UDTF input row has no fields while the function info references offset 0. The Python worker fails or gets wrong input.",
+            "evidence": "CommonPythonCorrelate.scala:66-70 (legacy CommonPythonCorrelate.scala:60-63); CommonPythonBase.scala:63-71 puts any non-call, non-literal node into inputNodes. SQL plans show the form: SplitPythonConditionFromCorrelateRuleTest.xml:30,41 `func($cor0.c)`, DagOptimizationTest.xml:651 `Correlate(invocation=[split($cor0.c)]`. Table API plans use $0/$1 (CorrelateTest.xml:219), so only that path works. ExprCodeGenerator.visitFieldAccess handles this form for Java correlates.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Correlate condition is silently dropped by all three Python correlate nodes",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamExecPythonCorrelate.scala",
+            "line": 74,
+            "trigger": "A non-Python filter on the UDTF output that is pushed into the right-side Calc, e.g. join_lateral(\"split(words) as (word)\", \"id = word\") or a predicate such as x > 1 on the UDTF column.",
+            "wrong_behavior": "The physical rules store the predicate in `condition`, but translation never passes or applies it, so rows that should be filtered are emitted.",
+            "evidence": "StreamExecPythonCorrelate.scala:70-80 and BatchExecPythonCorrelate.scala:70-80 never reference `condition`; DataStreamPythonCorrelate.translateToPlan never does either. The rules populate it (StreamExecPythonCorrelateRule.java convertToCorrelate, BatchExecPythonCorrelateRule.java, DataStreamPythonCorrelateRule.java). DataStreamCorrelate applies it through generateCollector(..., condition, ...). SplitPythonConditionFromCorrelateRule only moves Python predicates, so Java predicates stay.",
+            "confidence": 0.88
+          },
+          {
+            "title": "Java expressions in Python UDTF arguments crash translation",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonBase.scala",
+            "line": 84,
+            "trigger": "join_lateral(\"pyFunc(a + 1, b)\") or pyFunc(javaUdf(a)).",
+            "wrong_behavior": "The operand is a RexCall treated as a chained Python function. A built-in operator throws scala.MatchError; a Java ScalarSqlFunction throws ClassCastException on the PythonFunction cast.",
+            "evidence": "CommonPythonBase.scala:51-56 recurses on every RexCall; lines 84-89 match only ScalarSqlFunction and TableSqlFunction. No rule splits Java calls out of correlate UDTF arguments (only SplitPythonConditionFromCorrelateRule, for conditions).",
+            "confidence": 0.6
+          },
+          {
+            "title": "Batch Python correlate does not declare managed memory for the Python worker",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonCorrelate.scala",
+            "line": 74,
+            "trigger": "Any batch job on the blink planner using a Python UDTF.",
+            "wrong_behavior": "The transformation gets no managed memory weight, so the operator's managed memory fraction gives it too little. reserveMemoryForPythonWorker logs a warning and skips the reservation, leaving Python worker memory unaccounted (risk of container overuse or kill).",
+            "evidence": "BatchExecPythonCalc.scala:63-64 calls ExecNode.setManagedMemoryWeight(ret, getPythonWorkerMemory(...)); BatchExecPythonCorrelate.scala:70-80 does not. AbstractPythonFunctionOperator.java:272-291 reserves from getManagedMemoryFraction().",
+            "confidence": 0.75
+          },
+          {
+            "title": "Newly wired legacy table-function operator builds a wrong forwarded-input serializer (object reuse)",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/PythonTableFunctionOperator.java",
+            "line": 80,
+            "trigger": "Legacy planner, Python UDTF, execution config with object reuse enabled.",
+            "wrong_behavior": "The serializer is for a row with one field of the whole input row type. bufferInput's copy() of the real input row fails with an arity mismatch, or a ClassCastException when there is a single column.",
+            "evidence": "PythonTableFunctionOperator.java:80-83 does new RowTypeInfo(fromDataTypeToLegacyInfo(fromLogicalToDataType(inputType))); line 121 copies the input. The scalar sibling AbstractRowPythonScalarFunctionOperator.java:70-77 builds one TypeInformation per field. The operator becomes reachable through DataStreamPythonCorrelate in this commit.",
+            "confidence": 0.8
+          },
+          {
+            "title": "LEFT join null-padded rows lose the input's change flag or header",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+            "line": 164,
+            "trigger": "Left outer lateral join on a retracting stream where the UDTF returns no rows for a retraction record.",
+            "wrong_behavior": "The null-padded output keeps the previous record's header (blink) or change flag (legacy), so a retraction can be emitted as an accumulate, or the reverse.",
+            "evidence": "BaseRowPythonTableFunctionOperator.java:159-165 calls no reuseJoinedRow.setHeader, unlike line 155. PythonTableFunctionOperator.java:105-111 calls no cRowWrapper.setChange, unlike line 103. Reachable through the exec nodes added here.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Table-function emitResults loses the current input when its results span several calls",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+            "line": 143,
+            "trigger": "Some results of an input, but not its finish marker, are queued when emitResults runs from processElement (results arrive asynchronously); the rest arrive later.",
+            "wrong_behavior": "`input` is a local variable, so the next call polls the following input. Later results are joined to the wrong row and subsequent rows are misaligned. The legacy operator has the same code.",
+            "evidence": "BaseRowPythonTableFunctionOperator.java:143-149 and PythonTableFunctionOperator.java:89-95; AbstractStatelessFunctionOperator.processElement calls emitResults after each element. Open step: I did not read the Beam runner to confirm that results can arrive before the bundle finishes.",
+            "confidence": 0.55
+          },
+          {
+            "title": "StreamExecPythonCorrelate does not pin parallelism to 1 for singleton input",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamExecPythonCorrelate.scala",
+            "line": 74,
+            "trigger": "A Python UDTF correlate whose input is a singleton exchange.",
+            "wrong_behavior": "The operator takes the input transformation's parallelism and leaves max parallelism unset, unlike the sibling nodes, so it may not run with parallelism 1.",
+            "evidence": "StreamExecCorrelate.scala:93-95 and StreamExecPythonCalc.scala:62-64 set parallelism and max parallelism to 1 when inputsContainSingleton(); the new node does not.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 28,
+        "output_tokens": 17911,
+        "cache_read_input_tokens": 1171057,
+        "cache_creation_input_tokens": 108498,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 28,
+            "outputTokens": 17911,
+            "cacheReadInputTokens": 1171057,
+            "cacheCreationInputTokens": 108498,
+            "webSearchRequests": 0,
+            "costUSD": 0.7302637000000002,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6844,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 108498,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7302637000000002,
+        "estimated_cost_usd": null,
+        "duration_s": 114.866
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "blink CommonPythonBase.loadClass / convertLiteralToPython",
+            "checked": "Runs at plan translation on the client thread; the lazy val is per node; no lifecycle or resource issue."
+          },
+          {
+            "location": "blink CommonPythonBase.createPythonFunctionInfo (both overloads)",
+            "checked": "Builds a fresh PythonFunctionInfo per call with no shared state or runtime behavior over time."
+          },
+          {
+            "location": "blink CommonPythonCalc extractPythonScalarFunctionInfos / removed helpers",
+            "checked": "Code moved to the trait base; still plan-time only, with a new input map per translation."
+          },
+          {
+            "location": "blink CommonPythonCorrelate.getPythonTableFunctionOperator / extractPythonTableFunctionInfo",
+            "checked": "Constructor signature matches BaseRowPythonTableFunctionOperator; traced the operator's open, buffer, emit, bundle, watermark, checkpoint and dispose paths that this newly makes reachable (see concerns)."
+          },
+          {
+            "location": "blink CommonPythonCorrelate.createPythonOneInputTransformation / object",
+            "checked": "Input parallelism is preserved; the operator buffers input by copy and drains it before checkpoint barriers."
+          },
+          {
+            "location": "BatchExecPythonCorrelate.translateToPlanInternal",
+            "checked": "Bounded input is flushed by endInput or close through invokeFinishBundle; emission goes through the same emitResults (see concerns)."
+          },
+          {
+            "location": "StreamExecPythonCorrelate.translateToPlanInternal",
+            "checked": "Retraction headers, watermark hold and checkpoint flush traced through the operator (see concerns)."
+          },
+          {
+            "location": "legacy CommonPythonBase",
+            "checked": "Plan-time only, same as the blink copy."
+          },
+          {
+            "location": "legacy CommonPythonCalc",
+            "checked": "Refactor to the base trait; no runtime state."
+          },
+          {
+            "location": "legacy CommonPythonCorrelate.getPythonTableFunctionOperator / extractPythonTableFunctionInfo / object",
+            "checked": "Constructor signature matches PythonTableFunctionOperator; traced its open, bufferInput and emitResults (see concerns)."
+          },
+          {
+            "location": "DataStreamPythonCorrelate.translateToPlan",
+            "checked": "Parallelism is preserved for acc/retract ordering; the newly reachable operator has buffering, row-kind and copy defects (see concerns)."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "UDTF operators lose or mis-pair input rows when results are only partly available at emitResults",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+            "line": 135,
+            "trigger": "processElement calls emitResults() after every element, while the Beam receiver thread adds results to userDefinedFunctionResultQueue asynchronously. A call can therefore drain the queue in the middle of a bundle. Case (a): it sees only some of row1's results, without the finish marker. Case (b): it consumes row1's finish marker before any row2 result has arrived.",
+            "wrong_behavior": "The current input is a local variable that has already been removed from forwardedInputQueue. In (a), the next call polls row2 and joins row1's remaining results with row2. In (b), `input = forwardedInputQueue.poll()` removes row2, which is discarded at loop exit, so row2's results are joined to row3. lastIsFinishResult also resets to true on each call, so in a LEFT join a finish marker that opens a call emits a spurious null-padded row. The result is silently wrong or missing output, in both planners (PythonTableFunctionOperator.emitResults has the same code). This commit makes these operators reachable from SQL.",
+            "evidence": "BaseRowPythonTableFunctionOperator.java emitResults: `BaseRow input = null; boolean lastIsFinishResult = true;` are locals, and `input = forwardedInputQueue.poll()` follows each finish marker. PythonTableFunctionOperator.emitResults is the same. AbstractStatelessFunctionOperator.java:127-130 calls emitResults per element. AbstractStatelessFunctionOperator.java:135-138 has the receiver put results from another thread. Wired in by blink CommonPythonCorrelate.getPythonTableFunctionOperator and legacy DataStreamPythonCorrelate.translateToPlan.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Legacy Python UDTF crashes with object reuse enabled: the forwarded-input serializer has the wrong row type",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/PythonTableFunctionOperator.java",
+            "line": 80,
+            "trigger": "Legacy planner stream job that uses a Python table function with ExecutionConfig.enableObjectReuse(), and an input with any number of columns other than one (one column also fails, on a type cast).",
+            "wrong_behavior": "open() builds `new RowTypeInfo(fromDataTypeToLegacyInfo(fromLogicalToDataType(inputType)))`, a one-field row whose only field is the whole input row type. On the first element, bufferInput's copy throws RuntimeException 'Row arity of from does not match serializers.' (ClassCastException for one column), and the job fails on every restart.",
+            "evidence": "PythonTableFunctionOperator.java:80-83 and 120-122. TypeConversions.java:48-50 returns a single TypeInformation (a RowTypeInfo), so the varargs constructor gets one field. RowSerializer.java:85-87 throws on an arity mismatch. The scalar sibling AbstractRowPythonScalarFunctionOperator.java:70-77 builds the field types individually. Newly reachable through DataStreamPythonCorrelate.translateToPlan.",
+            "confidence": 0.9
+          },
+          {
+            "title": "LEFT join null-padded rows from a Python UDTF take the previous row's accumulate/retract flag",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+            "line": 160,
+            "trigger": "Streaming LEFT JOIN LATERAL TABLE(python_udtf(...)) over a retracting input. A retract row for which the UDTF returns nothing follows an accumulate row, or the reverse.",
+            "wrong_behavior": "The null-padding branch never sets the header (blink) or the change flag (legacy). The output keeps the flag of the previously emitted row, so a retraction can go out as an accumulate, or an insert as a retraction, and downstream aggregates and sinks become wrong.",
+            "evidence": "BaseRowPythonTableFunctionOperator.emitResults calls reuseJoinedRow.setHeader only in the `!isFinishResult` branch. PythonTableFunctionOperator.emitResults calls cRowWrapper.setChange only in that branch. StreamRecordCRowWrappingCollector reuses a single CRow (AbstractStatelessFunctionOperator.java:195-217). Newly reachable through the StreamExec and DataStream Python correlate nodes.",
+            "confidence": 0.9
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 9829,
+        "cache_read_input_tokens": 362938,
+        "cache_creation_input_tokens": 62458,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 9829,
+            "cacheReadInputTokens": 362938,
+            "cacheCreationInputTokens": 62458,
+            "webSearchRequests": 0,
+            "costUSD": 0.3844438,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3902,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 62458,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3844438,
+        "estimated_cost_usd": null,
+        "duration_s": 64.678
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "blink CommonPythonBase.loadClass / convertLiteralToPython",
+            "checked": "Moved unchanged; the reflective signature matches PythonBridgeUtils.convertLiteralToPython."
+          },
+          {
+            "location": "blink CommonPythonBase.createPythonFunctionInfo (private, with func)",
+            "checked": "Traced operand kinds: RexInputRef and literal work; a non-Python RexCall reaches recursion with no matching case; a RexFieldAccess on $cor0 falls into the generic RexNode branch."
+          },
+          {
+            "location": "blink CommonPythonBase.createPythonFunctionInfo (dispatch)",
+            "checked": "ScalarSqlFunction and TableSqlFunction.udtf accessors are correct; there is no default case."
+          },
+          {
+            "location": "blink CommonPythonCalc.extractPythonScalarFunctionInfos and removed helpers",
+            "checked": "Same logic as the removed code. Calc splitting keeps arguments Python-only, so behaviour is unchanged for Calc."
+          },
+          {
+            "location": "blink CommonPythonCorrelate.getPythonTableFunctionOperator",
+            "checked": "Constructor parameter types and order match BaseRowPythonTableFunctionOperator."
+          },
+          {
+            "location": "blink CommonPythonCorrelate.extractPythonTableFunctionInfo",
+            "checked": "Offsets collect only RexInputRef; field accesses on the correlate variable are dropped."
+          },
+          {
+            "location": "blink CommonPythonCorrelate.createPythonOneInputTransformation and companion",
+            "checked": "Row types, join type and parallelism are passed correctly; the class name is correct. Only scan.getCall is used, with no condition."
+          },
+          {
+            "location": "BatchExecPythonCorrelate.translateToPlanInternal",
+            "checked": "The condition field is never applied. A null projectProgram is tolerated by the base class's match."
+          },
+          {
+            "location": "StreamExecPythonCorrelate.translateToPlanInternal",
+            "checked": "The condition field is never applied; the rule does pass it in."
+          },
+          {
+            "location": "legacy CommonPythonBase",
+            "checked": "Same as the blink version, using getScalarFunction and getTableFunction."
+          },
+          {
+            "location": "legacy CommonPythonCalc",
+            "checked": "Refactor only; same calls."
+          },
+          {
+            "location": "legacy CommonPythonCorrelate (operator construction, offset extraction, companion)",
+            "checked": "Constructor signature and class name match PythonTableFunctionOperator; offset extraction has the same RexInputRef-only filter."
+          },
+          {
+            "location": "DataStreamPythonCorrelate.translateToPlan",
+            "checked": "Row type conversion, op name and parallelism checked; condition is ignored. Traced the newly reachable operator's emit path."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Filter on the table function output is silently dropped (blink batch and stream)",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonCorrelate.scala",
+            "line": 82,
+            "trigger": "A non-Python predicate on the UDTF output that gets pushed into the right side of the correlate, e.g. SELECT a, x FROM T, LATERAL TABLE(pyFunc(a, b)) AS F(x) WHERE x > 1, or the Table API equivalent.",
+            "wrong_behavior": "The job runs and emits rows that fail the predicate. EXPLAIN still shows condition=[...].",
+            "evidence": "StreamExecPythonCorrelateRule.java:114-129 and BatchExecPythonCorrelateRule.java:108-120 put the calc condition into the node. StreamExecPythonCorrelate.scala:72-80 and BatchExecPythonCorrelate.scala:72-80 never pass `condition`, and createPythonOneInputTransformation (CommonPythonCorrelate.scala:73-101) has no parameter for it. The operator has no filtering.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Legacy planner Python correlate also ignores the condition",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/plan/nodes/datastream/DataStreamPythonCorrelate.scala",
+            "line": 93,
+            "trigger": "Legacy streaming planner with a non-Python filter on the Python UDTF output, pushed into the correlate.",
+            "wrong_behavior": "Rows that should be filtered out are emitted.",
+            "evidence": "DataStreamPythonCorrelateRule.java passes `condition` (around line 121). DataStreamPythonCorrelate.scala:74-113 never uses it apart from copy and explain. PythonTableFunctionOperator does no filtering.",
+            "confidence": 0.92
+          },
+          {
+            "title": "UDTF argument offsets are empty when arguments are correlate-variable field accesses (SQL LATERAL TABLE)",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonCorrelate.scala",
+            "line": 68,
+            "trigger": "A SQL query such as SELECT * FROM T, LATERAL TABLE(pyFunc(a, b)). The scan call is pyFunc($cor0.a, $cor0.b).",
+            "wrong_behavior": "The RexFieldAccess operands are assigned input offsets 0 and 1 in PythonFunctionInfo, but `collect { case RexInputRef }` drops them, so udtfInputOffsets is empty. The operator projects an empty row to Python, which then reads offsets 0 and 1, so the job fails at runtime. The legacy version at CommonPythonCorrelate.scala:63 has the same filter.",
+            "evidence": "CommonPythonBase.scala:63-72 handles any RexNode as an input. CommonPythonCorrelate.scala:66-68 keeps only RexInputRef. The blink plan XMLs show physical Correlate invocations of the form split($cor0.c) for SQL (e.g. batch/sql/UnnestTest.xml:37, SubplanReuseTest.xml:430). Table API plans use $2, which explains why Table API works. Open step: not executed, and I found no Python-specific rewrite of $cor to an input ref.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Non-Python expression as a UDTF argument crashes translation",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonBase.scala",
+            "line": 84,
+            "trigger": "pyUdtf(a + 1), pyUdtf(CAST(a AS BIGINT)) or pyUdtf(javaScalarUdf(a)) in a lateral join.",
+            "wrong_behavior": "A RexCall operand recurses into createPythonFunctionInfo. A built-in operator matches no case and throws scala.MatchError; a Java ScalarSqlFunction fails with ClassCastException at asInstanceOf[PythonFunction]. The legacy CommonPythonBase has the same behaviour.",
+            "evidence": "CommonPythonBase.scala:52-55 recurses on every RexCall, and lines 83-89 have no default. PythonCalcSplitRuleBase only matches FlinkLogicalCalc (PythonCalcSplitRule.scala:40-41), so nothing extracts Java expressions out of a correlate's table function call.",
+            "confidence": 0.8
+          },
+          {
+            "title": "LEFT JOIN null-padded row does not take the input's header or change flag (retractions corrupted)",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+            "line": 164,
+            "trigger": "Streaming LEFT JOIN LATERAL on a Python UDTF over a retracting input (e.g. after a GROUP BY), where the UDTF returns no rows for a retract record.",
+            "wrong_behavior": "The padded row keeps the header of the previously emitted row (or the default accumulate header), so a retraction can be emitted as an insert or the reverse. The legacy operator does the same: PythonTableFunctionOperator.java:110 collects without cRowWrapper.setChange(input.change()). This commit is what makes these operators reachable from a plan.",
+            "evidence": "BaseRowPythonTableFunctionOperator.java:155 calls setHeader only in the non-finish branch; lines 159-165 do not. PythonTableFunctionOperator.java:103 calls setChange only in the non-finish branch.",
+            "confidence": 0.82
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "A null projectProgram passed by the Python correlate rules causes an NPE in the base node",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecCorrelateBase.scala",
+            "line": 94,
+            "reason": "The only use found in the batch base is `projectProgram match` with a fallback case, and null takes the fallback; line 61 only forwards it to copy."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 12464,
+        "cache_read_input_tokens": 471163,
+        "cache_creation_input_tokens": 80748,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 12464,
+            "cacheReadInputTokens": 471163,
+            "cacheCreationInputTokens": 80748,
+            "webSearchRequests": 0,
+            "costUSD": 0.49478030000000006,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4929,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 80748,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.49478030000000006,
+        "estimated_cost_usd": null,
+        "duration_s": 81.777
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C3"
+            ],
+            "claim": "Trigger: a SQL lateral join with a Python table function, e.g. SELECT * FROM T, LATERAL TABLE(pyFunc(c)) AS F(x), on either planner. The scan call is pyFunc($cor0.c), whose operand is a RexFieldAccess. CommonPythonBase.createPythonFunctionInfo gives that operand input offset 0, but extractPythonTableFunctionInfo in both CommonPythonCorrelate traits then collects only RexInputRef nodes, so udtfInputOffsets is empty. Wrong behavior: the operator sends an empty row to Python while the function info references offset 0, so SQL LATERAL TABLE with a Python UDTF fails at runtime.",
+            "reason": "The filter on RexInputRef is visible in both traits. Physical plan XMLs show $cor0.x operands remain in the scan call for SQL, and the Python correlate rules pass the scan through unchanged. No Python-specific rewrite exists in the rule sets.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "statements-C1",
+              "statements-C2"
+            ],
+            "claim": "Trigger: a non-Python predicate on the output of a Python table function that is pushed into the right side of the correlate, e.g. ... LATERAL TABLE(pyFunc(a)) AS F(x) WHERE x > 1. The physical rules store it in the node's `condition`, but translateToPlanInternal of StreamExecPythonCorrelate and BatchExecPythonCorrelate, and translateToPlan of DataStreamPythonCorrelate, never apply it or pass it on. Wrong behavior: rows that fail the filter are silently emitted.",
+            "reason": "The rules set `condition` from the merged calc. None of the three translation methods uses it and the operators do no filtering. Test plans show such conditions absorbed into the correlate, and SplitPythonConditionFromCorrelateRule deliberately leaves the non-Python filters below it.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C4"
+            ],
+            "claim": "Trigger: a Python table function called with a non-Python expression as argument, e.g. pyUdtf(a + 1), pyUdtf(CAST(a AS BIGINT)) or pyUdtf(javaUdf(a)). CommonPythonBase.createPythonFunctionInfo (both planners) treats every RexCall operand as a chained Python function. Wrong behavior: a built-in operator matches no case and throws scala.MatchError, and a Java scalar function throws ClassCastException on the cast to PythonFunction, so an ordinary query cannot be translated and the error is obscure.",
+            "reason": "The recursion and the match without a default are in the changed code. Existing plans show expressions such as SUBSTRING($2, 2) and CAST($cor0.rowtime) staying inside the correlate's table function call. The Python split rules only rewrite FlinkLogicalCalc, or correlate conditions, never table function arguments.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4"
+            ],
+            "claim": "Trigger: a blink batch job with a Python table function alongside operators that declare managed memory. BatchExecPythonCorrelate.translateToPlanInternal returns the transformation without calling ExecNode.setManagedMemoryWeight with the Python worker memory, unlike BatchExecPythonCalc. Wrong behavior: the operator keeps the default weight of 1 (against KiB-scale weights of others), its managed memory fraction is close to zero, and reserveMemoryForPythonWorker skips the reservation. The Python worker's memory is then unaccounted for, which risks exceeding the container's memory.",
+            "reason": "The sibling BatchExecPythonCalc sets the weight and the new node does not. The default weight is 1, the fraction is computed from relative weights, and AbstractPythonFunctionOperator skips the reservation with a stability warning when the fraction is too small.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C2"
+            ],
+            "claim": "Trigger: a legacy planner streaming job with a Python table function and object reuse enabled. PythonTableFunctionOperator.open builds the forwarded-input serializer as new RowTypeInfo(<whole input row type>), a row with a single nested-row field, instead of one field type per column. Wrong behavior: bufferInput's copy of the first element throws 'Row arity of from does not match serializers' (or ClassCastException for a single-column input), and the job fails. DataStreamPythonCorrelate now makes this operator reachable from a query.",
+            "reason": "The varargs RowTypeInfo constructor receives one TypeInformation, RowSerializer.copy throws on an arity mismatch, and bufferInput copies whenever object reuse is enabled. This commit is what wires the operator into the planner.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C3",
+              "statements-C5"
+            ],
+            "claim": "Trigger: a streaming LEFT JOIN LATERAL with a Python table function over a retracting input, where the function returns no rows for a record whose accumulate/retract flag differs from that of the previously emitted row. The null-padding branch of emitResults in BaseRowPythonTableFunctionOperator does not call reuseJoinedRow.setHeader, and in PythonTableFunctionOperator it does not call cRowWrapper.setChange. Wrong behavior: the padded row carries the stale flag of the previous output, so a retraction can be emitted as an insert or the reverse, which silently corrupts downstream results. The new correlate nodes make these operators reachable.",
+            "reason": "Both operators set the flag only in the non-finish branch and reuse one JoinedRow or CRow. JoinedRow.replace does not touch the header. The new nodes pass the LEFT join type through.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C1"
+            ],
+            "claim": "Trigger: emitResults runs from processElement in the middle of a bundle while only part of the Python results has been queued by the result receiver. In BaseRowPythonTableFunctionOperator and PythonTableFunctionOperator, the current input row and lastIsFinishResult are local variables of emitResults, and a finish marker immediately polls the next input from forwardedInputQueue. If the result queue then runs empty, the polled input is lost when the method returns. Wrong behavior: later results are joined to the wrong input row, rows are lost, or a LEFT join emits spurious null-padded rows. The new correlate nodes make these operators reachable from queries.",
+            "reason": "The local state, the eager poll and the emitResults call per element are confirmed in the code. What remains open is when the Beam runner and Python worker deliver results relative to the end of the bundle, which depends on library code that has not been read.",
+            "route": "verify",
+            "question": "Can the Beam result receiver add table function results to userDefinedFunctionResultQueue before finishBundle() returns, so that an emitResults() call from processElement sees only part of the results for the buffered inputs?"
+          },
+          {
+            "ids": [
+              "contracts-C8"
+            ],
+            "claim": "Trigger: a Python correlate in the blink stream planner whose input is a singleton exchange. StreamExecPythonCorrelate does not set parallelism and max parallelism to 1 as its sibling nodes do. Claimed wrong behavior: the operator may not run with parallelism 1.",
+            "reason": "StreamExecExchange sets parallelism 1 on the singleton transformation, and createPythonOneInputTransformation takes over inputTransform.getParallelism, so the operator does run with parallelism 1. The missing max parallelism has no effect on results for this operator, which keeps no keyed state.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "claim": "A null projectProgram passed by the Python correlate rules would cause a NullPointerException in the correlate base nodes.",
+            "reason": "The dismissal holds. BatchExecCorrelateBase only matches on projectProgram with a fallback case that also accepts null, and the other uses only forward it to copy. The stream base only forwards it as well.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 11858,
+        "cache_read_input_tokens": 275381,
+        "cache_creation_input_tokens": 91549,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 11858,
+            "cacheReadInputTokens": 275381,
+            "cacheCreationInputTokens": 91549,
+            "webSearchRequests": 0,
+            "costUSD": 1.0246681999999998,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2861,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 91549,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0246681999999998,
+        "estimated_cost_usd": null,
+        "duration_s": 88.665
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": false,
+        "severity": "MAJOR",
+        "title": "Python table function operators lose the current input row when emitResults sees only part of a bundle's results",
+        "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+        "line": 143,
+        "proof": "The operator logic is faulty. BaseRowPythonTableFunctionOperator.java:142-170 and PythonTableFunctionOperator.java:88-116 declare `input = null` and `lastIsFinishResult = true` as locals of emitResults(). They poll the next input right after a finish marker (BaseRow :152 and :165, legacy :98 and :111). When userDefinedFunctionResultQueue.poll() returns null, the method returns and drops the polled row. The next call polls another one.\n\nResults can arrive before finishBundle(). AbstractStatelessFunctionOperator.processElement (:127-131) calls emitResults() after every element. The receiver in the same class (createPythonFunctionRunner) only does `userDefinedFunctionResultQueue.put(input)`, with the comment \"do not block the result receiver thread\". AbstractPythonFunctionOperator.java:208-214 states that communication with the SDK harness is asynchronous and that items may still be pending during a bundle. On the Python side, the scalar operation calls output_stream.maybe_flush() after each element (operations.py:58), so output can be sent before the bundle ends. The Beam 2.19 sources were not available locally. From general knowledge, not checked here, its size-based flush threshold is about 10 MB, so an early flush would need large output within one bundle (default 1000 elements, PythonOptions.java:36). No lock or guard in the operators makes emitResults() wait for complete results. The unit tests miss this because PassThroughPythonTableFunctionRunner delivers all results inside finishBundle() (:73-89).\n\nWhy it is not worth reporting on this commit: the claim that the new nodes make this reachable from queries does not hold end to end. The planner nodes do instantiate the operators (blink CommonPythonCorrelate.scala:46-61, DataStreamPythonCorrelate.scala:93-110). However, the runner sends the URN \"flink:transform:table_function:v1\" (AbstractPythonTableFunctionRunner.java:49), and the Python worker registers only SCALAR_FUNCTION_URN (pyflink/fn_execution/operations.py:29 and :165-166). coders.py has no handling for TABLE_FUNCTION_ROW, and pyflink has no Python UDTF definition. The worker therefore cannot produce table function results at this commit, and a query should fail instead of returning misaligned rows. Neither operator file is changed by the commit, so the defect existed before in the same form.",
+        "failure": "If the result receiver has queued only part of a bundle's results when processElement calls emitResults(), the loop ends while holding an input row already removed from forwardedInputQueue. That row exists only in a local variable, so the next call joins the remaining results to the following input row. lastIsFinishResult also resets to true, so a LEFT join can emit a spurious null-padded row. At this commit the Python worker has no table function transform, so this takes effect only once that support is added.",
+        "fix": "Keep the current input and lastIsFinishResult in transient operator fields in both table function operators, and poll the next input only when its first result arrives (set input to null after a finish marker).",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 8392,
+        "cache_read_input_tokens": 262015,
+        "cache_creation_input_tokens": 69294,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 8392,
+            "cacheReadInputTokens": 262015,
+            "cacheCreationInputTokens": 69294,
+            "webSearchRequests": 0,
+            "costUSD": 0.774643,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2360,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 69294,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.774643,
+        "estimated_cost_usd": null,
+        "duration_s": 82.455
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "SQL LATERAL TABLE with a Python UDTF loses its input columns because only RexInputRef operands are collected",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonCorrelate.scala",
+            "line": 70,
+            "failure": "Trigger: `SELECT * FROM T, LATERAL TABLE(pyFunc(c)) AS F(x)` on either planner. The scan call is `pyFunc($cor0.c)`, whose operand is a RexFieldAccess, not a RexInputRef. The Python correlate rules pass the scan through unchanged. createPythonFunctionInfo registers the operand as input offset 0, but extractPythonTableFunctionInfo then does `.collect { case inputRef: RexInputRef => inputRef.getIndex }`, which silently discards it, so udtfInputOffsets is empty. The operator sends an empty row to the Python worker while the function info references offset 0, and the query fails at runtime. The legacy planner has the same code in flink-table-planner/.../plan/nodes/CommonPythonCorrelate.scala:63.",
+            "fix": "In both CommonPythonCorrelate traits, also map correlation-variable field accesses to their input index (`case fac: RexFieldAccess => fac.getField.getIndex`), or rewrite `$cor.x` operands to RexInputRef before extraction. Throw a clear exception for any other node type instead of dropping it via `collect`. Add SQL LATERAL TABLE tests for both planners."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "The correlate `condition` is ignored by all Python correlate nodes, so filtered rows are emitted",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamExecPythonCorrelate.scala",
+            "line": 74,
+            "failure": "Trigger: a non-Python predicate on the output of a Python table function that is pushed into the right side of the correlate, e.g. `... LATERAL TABLE(pyFunc(a)) AS F(x) WHERE x > 1`. SplitPythonConditionFromCorrelateRule deliberately leaves non-Python filters there, and the physical rules store the merged calc's predicate in the node's `condition`. translateToPlanInternal of StreamExecPythonCorrelate and BatchExecPythonCorrelate (line 74), and translateToPlan of DataStreamPythonCorrelate (lines 74-113), never apply it or pass it on, and the Python operators do no filtering. Rows that fail the predicate are silently emitted, giving wrong results.",
+            "fix": "Apply `condition` during translation: evaluate it on the UDTF result inside the operator, before the join and the LEFT JOIN null-padding decision. Alternatively, keep the filter out of the Python correlate by planning it as a separate Calc where semantics allow (INNER join). Until it is supported, throw a TableException when `condition` is defined rather than ignoring it. Add tests with a filter on the UDTF output for all three nodes."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Python UDTF with a non-Python expression argument fails translation with MatchError or ClassCastException",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/common/CommonPythonBase.scala",
+            "line": 53,
+            "failure": "Trigger: a Python table function called with a non-Python expression, e.g. `pyUdtf(a + 1)`, `pyUdtf(CAST(a AS BIGINT))` or `pyUdtf(javaUdf(a))`. createPythonFunctionInfo treats every RexCall operand as a chained Python function and recurses. A built-in operator matches neither ScalarSqlFunction nor TableSqlFunction in the default-less match at line 84, which throws scala.MatchError. A Java scalar function throws ClassCastException on `func.asInstanceOf[PythonFunction]` at line 76. The Python split rules only rewrite FlinkLogicalCalc or correlate conditions, never table function arguments, so these expressions do reach this code. An ordinary query cannot be translated and the error is obscure. The legacy planner has the same problem in flink-table-planner/.../plan/nodes/CommonPythonBase.scala:51 and :82.",
+            "fix": "Add a rule that extracts non-Python call arguments of a Python table function into a Calc below the correlate's left input, so the UDTF only sees input references, literals or Python calls. Also add a default case, and a check that the function is a PythonFunction, in both CommonPythonBase traits that throw a descriptive TableException."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "BatchExecPythonCorrelate does not set the managed memory weight for the Python worker",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/batch/BatchExecPythonCorrelate.scala",
+            "line": 74,
+            "failure": "Trigger: a blink batch job with a Python table function alongside operators that declare managed memory. translateToPlanInternal returns the result of createPythonOneInputTransformation directly, without calling ExecNode.setManagedMemoryWeight with the Python worker memory as BatchExecPythonCalc does (BatchExecPythonCalc.scala:63). The operator keeps the default weight of 1 against the KiB-scale weights of other operators, so its managed memory fraction is close to zero. reserveMemoryForPythonWorker in AbstractPythonFunctionOperator then skips the reservation with only a stability warning. The Python worker's memory is unaccounted for, which risks exceeding the container's memory.",
+            "fix": "Assign the transformation to a val and call `ExecNode.setManagedMemoryWeight(ret, getPythonWorkerMemory(planner.getTableConfig.getConfiguration))` before returning it, as BatchExecPythonCalc does. Move getPythonWorkerMemory from BatchExecPythonCalc into a shared trait such as CommonPythonBase so both nodes use it."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Legacy Python table function operator builds the wrong forwarded-input serializer and fails with object reuse enabled",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/PythonTableFunctionOperator.java",
+            "line": 81,
+            "failure": "Trigger: a legacy planner streaming job with a Python table function and object reuse enabled. open() builds `new RowTypeInfo(TypeConversions.fromDataTypeToLegacyInfo(fromLogicalToDataType(inputType)))`. The varargs constructor receives one TypeInformation for the whole input row, so the result is a row with a single nested-row field instead of one field per column. With object reuse on, bufferInput (line 121) copies the first element with this serializer and throws 'Row arity of from does not match serializers', or ClassCastException for a single-column input, and the job fails. The operator already existed, but this commit's DataStreamPythonCorrelate makes it reachable from a query.",
+            "fix": "Use the converted row type directly, e.g. `new CRowTypeInfo((RowTypeInfo) TypeConversions.fromDataTypeToLegacyInfo(TypeConversions.fromLogicalToDataType(inputType)))`, or pass one TypeInformation per input field to RowTypeInfo. Add an operator test with object reuse enabled."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "LEFT JOIN null-padded rows carry the stale accumulate/retract flag of the previous output",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/operators/python/table/BaseRowPythonTableFunctionOperator.java",
+            "line": 164,
+            "failure": "Trigger: a streaming LEFT JOIN LATERAL with a Python table function over a retracting input, where the function returns no rows for a record whose accumulate/retract flag differs from that of the previously emitted row. emitResults calls `reuseJoinedRow.setHeader(input.getHeader())` only in the non-finish branch (line 155). The null-padding branch collects `reuseJoinedRow.replace(input, udtfResult)` without setting the header, and JoinedRow.replace does not touch it. The legacy PythonTableFunctionOperator has the same bug: `cRowWrapper.setChange(input.change())` is called only at line 103, not before the padded collect at line 110. A retraction can be emitted as an insert or the reverse, silently corrupting downstream results. The new correlate nodes pass the LEFT join type through and make this reachable.",
+            "fix": "Set the flag for both branches: call `reuseJoinedRow.setHeader(input.getHeader())` in BaseRowPythonTableFunctionOperator and `cRowWrapper.setChange(input.change())` in PythonTableFunctionOperator before the `if (!isFinishResult)` check. Add LEFT JOIN tests that mix accumulate and retract inputs with empty UDTF results."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 5546,
+        "cache_read_input_tokens": 142448,
+        "cache_creation_input_tokens": 26013,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 5546,
+            "cacheReadInputTokens": 142448,
+            "cacheCreationInputTokens": 26013,
+            "webSearchRequests": 0,
+            "costUSD": 0.34755359999999996,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 143,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 26013,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.34755359999999996,
+        "estimated_cost_usd": null,
+        "duration_s": 40.169
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "1. SQL LATERAL TABLE with a Python UDTF loses its input columns because only RexInputRef operands are collected",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SQL lateral scans keep `$cor0.c` operands in the physical correlate (stream/sql/DagOptimizationTest.xml:362 shows invocation=[split($cor0.c)]), and that operand is a RexFieldAccess. StreamExecPythonCorrelateRule.java:122-131 passes the scan through unchanged. CommonPythonBase (blink) registers any other RexNode as input offset 0, but CommonPythonCorrelate.extractPythonTableFunctionInfo collects only RexInputRef. The field access is silently dropped and udtfInputOffsets is empty while the function info still references offset 0. The legacy trait has the same code. No rule rewrites the correlation variable; the existing Python plan test only covers the Table API form ($0, $1)."
+      },
+      {
+        "title": "2. The correlate `condition` is ignored by all Python correlate nodes",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamExecPythonCorrelateRule.java:114-120 absorbs the right-side calc and stores its predicate as the node's `condition`. SplitPythonConditionFromCorrelateRule.scala:72-85 deliberately leaves non-Python filters in that calc. The new translateToPlanInternal in StreamExecPythonCorrelate and BatchExecPythonCorrelate, and translateToPlan in DataStreamPythonCorrelate, never pass on or evaluate `condition`. The operator's emitResults (BaseRowPythonTableFunctionOperator.java:142-170) does no filtering. The predicate is silently lost, giving wrong results."
+      },
+      {
+        "title": "3. Python UDTF with a non-Python expression argument fails with MatchError or ClassCastException",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In CommonPythonBase.scala every RexCall operand recurses into createPythonFunctionInfo. Its match handles only ScalarSqlFunction and TableSqlFunction with no default, so `a + 1` or CAST throws MatchError. A Java scalar function fails on `func.asInstanceOf[PythonFunction]`. The registered Python rules (FlinkStreamRuleSets.scala:341-351, FlinkBatchRuleSets.scala:361-371, FlinkRuleSets.scala:151-159) split only calcs and join/correlate conditions, never table function arguments. RelTimeIndicatorConverterTest.xml:216 shows that call arguments such as CAST stay inside the correlate invocation. Ordinary queries therefore fail with an obscure error."
+      },
+      {
+        "title": "4. BatchExecPythonCorrelate does not set the managed memory weight for the Python worker",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "BatchExecPythonCalc.scala:63-64 calls ExecNode.setManagedMemoryWeight with the Python worker memory. BatchExecPythonCorrelate.translateToPlanInternal returns the transformation without doing so, leaving the default weight against the KiB-scale weights of other operators (ExecNode.scala:122-123). The Python operator base reserves memory from its managed fraction and, when that is too small, only logs a warning and skips the reservation (AbstractPythonFunctionOperator.java:272-291). This is an inconsistency with the sibling node and has an easy fix."
+      },
+      {
+        "title": "5. Legacy Python table function operator builds the wrong forwarded-input serializer and fails with object reuse enabled",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PythonTableFunctionOperator.java:80-83 passes the single converted row TypeInformation to the varargs constructor RowTypeInfo(TypeInformation<?>...) (RowTypeInfo.java:73), producing a one-field nested row type. bufferInput (lines 119-122) copies with that serializer when object reuse is enabled, and RowSerializer.copy (lines 82-87) throws on the arity mismatch. The operator code predates this commit, but the old DataStreamPythonCorrelate only threw a TableException, so this commit is what makes the failure reachable from a query."
+      },
+      {
+        "title": "6. LEFT JOIN null-padded rows carry the stale accumulate/retract flag of the previous output",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "BaseRowPythonTableFunctionOperator.java:155 sets the header only in the non-finish branch. The padding branch (lines 160-164) collects reuseJoinedRow.replace(...), and JoinedRow.replace does not touch the header. The legacy PythonTableFunctionOperator.java:103 vs :110 has the same omission for setChange. The correlate nodes pass LEFT through, and StreamExecCorrelateBase.scala:56-60 declares that it does not consume retractions, so retract messages are forwarded through the node. The operator code predates this commit, but the new translation makes it reachable, and the result is silently wrong changelog flags."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 6707,
+      "cache_read_input_tokens": 241508,
+      "cache_creation_input_tokens": 57990,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 6707,
+          "cacheReadInputTokens": 241508,
+          "cacheCreationInputTokens": 57990,
+          "webSearchRequests": 0,
+          "costUSD": 0.6464015999999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1239,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 57990,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.6464015999999999,
+      "estimated_cost_usd": null,
+      "duration_s": 53.879
+    }
+  },
+  "timestamp": "2026-12-24T18:37:29.332914+00:00"
+}

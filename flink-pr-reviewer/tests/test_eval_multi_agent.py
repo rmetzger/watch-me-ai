@@ -108,6 +108,61 @@ def test_multi_agent_passes_concerns_to_judge_and_caches_stages(tmp_path: Path) 
     assert len(backend.calls) == 4  # only the judge ran again
 
 
+class _VerifyBackend(_StageBackend):
+    """Triage reports one case, sends one to a verifier and forgets the concern from beta."""
+
+    def run(self, request: EvalRequest) -> EvalResult:
+        assert request.json_schema is not None
+        props = request.json_schema["properties"]
+        if "cases" in props:
+            case = {"ids": [], "reason": "r", "question": "q"}
+            out: dict[str, Any] = {
+                "cases": [
+                    {**case, "claim": "proven", "route": "report"},
+                    {**case, "claim": "open", "route": "verify", "ids": ["alpha-C1"]},
+                ]
+            }
+        elif "verdict" in props:
+            verdict = "confirmed" if "from alpha" in request.prompt else "refuted"
+            out = {
+                **_finding(f"{verdict} case", "MAJOR"),
+                "proof": "p",
+                "verdict": verdict,
+                "worth_reporting": True,
+                "also_found": [],
+            }
+        else:
+            return super().run(request)
+        self.calls.append(request)
+        return EvalResult(text="", structured_output=out, reported_cost_usd=0.1, duration_s=2.0)
+
+
+def test_verify_path_gives_each_open_case_its_own_agent(tmp_path: Path) -> None:
+    skill, variant = _skill(tmp_path)
+    (skill / "verify").mkdir()
+    for name in ("triage", "verify", "report"):
+        (skill / "verify" / f"{name}.md").write_text(name.upper(), encoding="utf-8")
+    backend = _VerifyBackend()
+    result, stages = MultiAgentReviewer(backend, tmp_path / "cache").review(
+        commit_prompt="DIFF",
+        commit_brief="BRIEF",
+        skill_dir=skill,
+        variant=variant.model_copy(update={"verify_path": "verify"}),
+        workdir=tmp_path,
+        repeat=1,
+    )
+    # verify-2 is the concern triage did not mention.
+    names = [s.name for s in stages]
+    assert names == ["alpha", "beta", "triage", "verify-1", "verify-2", "report"]
+    report_prompt = backend.calls[-1].prompt
+    assert "proven" in report_prompt and "confirmed case" in report_prompt
+    assert "refuted case" not in report_prompt
+    assert result.duration_s == 8.0
+    contexts = {c.prompt.split("\n")[0] for c in backend.calls if "VERIFY" in c.prompt}
+    assert contexts == {"BRIEF"}
+    assert result.reported_cost_usd == pytest.approx(0.6)
+
+
 def test_variant_hash_covers_all_files_of_a_skill_directory(tmp_path: Path) -> None:
     skill, variant = _skill(tmp_path)
     before = variant.content_hash(tmp_path)

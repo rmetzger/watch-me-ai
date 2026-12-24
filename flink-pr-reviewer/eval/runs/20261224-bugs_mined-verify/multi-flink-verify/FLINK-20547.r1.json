@@ -1,0 +1,778 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-20547",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "e17dbab24f4f71c5472d27267e938791686e45c3",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [MAJOR] Lost wakeup or IllegalStateException when the global pool becomes available while checkAvailability() is subscribing\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java:389`\n\n- **Failure:** In checkAvailability(), networkBufferPool.requestMemorySegment() returns null. Before requestMemorySegmentFromGlobalWhenAvailable() reads getAvailableFuture(), another thread recycles a segment to the global pool. The future is then already complete, so thenRun() runs onGlobalPoolAvailable() inline under the reentrant pool lock, while the outer checkAvailability() still returns false.\n(a) From requestMemorySegment(): availabilityHelper is still AVAILABLE, so the callback clears requestingWhenAvailable and returns early at line 396. The caller then calls resetUnavailable() at line 347. The pool is now unavailable with no subscription on the global pool, so free global segments never wake it. A producer waiting on the availability future stalls or hangs unless one of the pool's own buffers is recycled or the pool is resized (for example, when all handed-out segments are unfinished BufferBuilders).\n(b) From setNumBuffers() on an unavailable, unsubscribed pool: the callback fetches the segment and marks the pool available. The outer code then calls resetUnavailable() with a non-empty deque, and checkConsistentAvailability() throws IllegalStateException(\"Inconsistent availability\") out of redistributeBuffers(). This fails pool creation/destruction or exclusive-buffer requests.\n- **Fix:** Do not let the callback run re-entrantly from checkAvailability(). If the global future is already done, retry requestMemorySegmentFromGlobal() in a loop, and only register thenRun() on an incomplete future, handling completion between the check and the registration (e.g. re-evaluate the pool state after subscribing). Also make onGlobalPoolAvailable() decide on the actual state (availableMemorySegments.isEmpty() and unavailableSubpartitionsCount) instead of the possibly stale availabilityHelper.\n\n## 2. [MAJOR] setNumBuffers() on an already destroyed pool fetches a global segment that is never returned\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java:549`\n\n- **Failure:** lazyDestroy() drains availableMemorySegments, sets isDestroyed=true and releases the pool lock before it calls networkBufferPool.destroyBufferPool(this). In that window, another thread holding factoryLock (creating/destroying another pool, or requesting/recycling exclusive segments) runs redistributeBuffers(), which calls setNumBuffers() on the still registered but destroyed pool. setNumBuffers() now calls checkAvailability(), and neither checks isDestroyed. With an empty deque and requested < currentPoolSize, it fetches a segment from the global pool into a deque that is never drained again. That network buffer is permanently lost to the TaskManager; losses accumulate over task restarts and can end in starvation or exclusive-buffer request timeouts. If the global pool is empty instead, resetUnavailable() replaces the destroyed pool's completed future with an incomplete one. A blocked requester can wait on it forever, because onGlobalPoolAvailable() returns early for destroyed pools. The old setNumBuffers() never fetched segments.\n- **Fix:** Return early from setNumBuffers() inside the synchronized block when isDestroyed is true, before checkAvailability() and any change to availabilityHelper. Also guard checkAvailability()/requestMemorySegmentFromGlobal() so that a destroyed pool never fetches a segment.\n\n## 3. [MAJOR] ABBA deadlock: global pool future is completed while holding one LocalBufferPool lock and its callback locks other pools\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java:594`\n\n- **Failure:** returnMemorySegment() calls networkBufferPool.recycle() while holding the pool's lock. If the global pool was empty, this synchronously completes the global future and runs onGlobalPoolAvailable() of other LocalBufferPools, each of which locks its own availableMemorySegments (lines 389-394).\nInterleaving: pools A and B are both subscribed to global future F0. Thread 2 runs B.lazyDestroy() while B is unavailable because a subpartition is at quota, and returns B's last local segment under lock B, completing F0. A third thread takes that segment. B's callback runs reentrantly (isDestroyed is not yet set), finds nothing and re-subscribes on the new future F1; A's callback then needs lock A. Meanwhile thread 1 holds lock A, recycles an excess buffer to the empty global pool, completes F1 and needs lock B for B's callback.\nBoth threads block forever, hanging tasks, cancellation and buffer recycling. If factoryLock is held, all pool creation/destruction is blocked too. The callbacks are new in this commit.\n- **Fix:** Never complete the global availability future while holding a LocalBufferPool lock. For example, collect the segments to return under the lock and call networkBufferPool.recycle() after leaving the synchronized block (in recycle(), lazyDestroy() and setNumBuffers()), or run onGlobalPoolAvailable() asynchronously on an executor. In addition, set isDestroyed before draining in lazyDestroy() so a pool being destroyed cannot re-subscribe.\n\n## 4. [MAJOR] Segments fetched from the global pool are never offered to registered BufferListeners, so a waiting channel can hang\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java:404`\n\n- **Failure:** An input gate's LocalBufferPool is empty and the global pool is exhausted (e.g. the gate pool was created while other pools held all segments). BufferManager.requestFloatingBuffers()/requestBufferBlocking() gets null, registers as a BufferListener and sets isWaitingForFloatingBuffers=true. One example is a LocalRecoveredInputChannel, which has no exclusive buffers, during channel state recovery. When a global segment is freed, onGlobalPoolAvailable() (or setNumBuffers()) fetches it through requestMemorySegmentFromGlobal(), which only adds it to availableMemorySegments. The availability future is completed, but BufferManager does not listen to it, and registeredListeners is polled for hand-over only in recycle(). The waiting channel is never offered the segment and does not request again. If no buffer of this pool is outstanding, recycle() is never called, so the channel (and recovery) hangs while the pool holds a free segment. The parent commit also stalled in this sequence, but the new handler is where the segment now arrives and it ignores the waiting consumers.\n- **Fix:** After a segment is fetched in onGlobalPoolAvailable() and setNumBuffers(), poll registeredListeners. If a listener is waiting, take the segment out of availableMemorySegments and hand it over with fireBufferAvailableNotification() outside the lock, as recycle() does, repeating while listeners and segments remain. Only mark the pool available if a segment is left that no listener took.",
+  "review_usage": {
+    "input_tokens": 44,
+    "output_tokens": 64530,
+    "cache_read_input_tokens": 1000938,
+    "cache_creation_input_tokens": 321943,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 24,
+        "outputTokens": 44625,
+        "cacheReadInputTokens": 621225,
+        "cacheCreationInputTokens": 198545,
+        "webSearchRequests": 0,
+        "costUSD": 1.3026005,
+        "thinkingTokens": 31469,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 198545
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 20,
+        "outputTokens": 19905,
+        "cacheReadInputTokens": 379713,
+        "cacheCreationInputTokens": 123398,
+        "webSearchRequests": 0,
+        "costUSD": 1.4613066,
+        "thinkingTokens": 9010,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 123398
+      }
+    },
+    "reported_cost_usd": 2.7639071,
+    "estimated_cost_usd": null,
+    "duration_s": 276.71
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The future is then already complete, so thenRun() runs onGlobalPoolAvailable() inline under the reentrant pool lock, while the outer checkAvailability() still returns false. ... The outer code then calls resetUnavailable() with a non-empty deque, and checkConsistentAvailability() throws IllegalStateException(\"Inconsistent availability\")",
+    "reasoning": "Finding 1 describes the ground-truth root cause exactly: the global future is already complete, so the callback runs synchronously inside checkAvailability(), which still returns a stale false. Callers (setNumBuffers, requestMemorySegment) then call resetUnavailable(), and setNumBuffers hits the \"Inconsistent availability\" IllegalStateException. It also notes a related lost-wakeup variant.\n\nOf the other three findings, the destroyed-pool segment leak (2) and the ABBA deadlock (3) give concrete interleavings and appear plausible. They were not verified against the code. The BufferListener hand-over issue (4) is counted as likely noise: the review itself says the parent commit also stalled in that sequence, and the scenario is fairly speculative.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 698,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3723,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 698,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3723,
+          "webSearchRequests": 0,
+          "costUSD": 0.0221541,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 149,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3723,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0221541,
+      "estimated_cost_usd": null,
+      "duration_s": 4.89
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "bf382f6e64d1",
+  "scoring_hash": "d59969ee9007",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "LocalBufferPool class Javadoc / fields / @GuardedBy",
+            "checked": "Compared the stated availability contract with addBufferListener, BufferManager and the quota paths."
+          },
+          {
+            "location": "LocalBufferPool constructor",
+            "checked": "Traced required>0 to every production caller (SingleInputGateFactory uses 1, ResultPartitionFactory uses n+1). Checked the eager fetch and subscription against NetworkBufferPool accounting."
+          },
+          {
+            "location": "LocalBufferPool.requestMemorySegment",
+            "checked": "Checked blocking callers, the quota path, the destroyed-pool exception and the interaction with reentrant callbacks."
+          },
+          {
+            "location": "requestMemorySegmentFromGlobal",
+            "checked": "Checked the size limit and counter increment. It has no isDestroyed guard, which leads to the leak concern."
+          },
+          {
+            "location": "requestMemorySegmentFromGlobalWhenAvailable",
+            "checked": "Checked NetworkBufferPool.getAvailableFuture and thenRun semantics, including an already-completed future."
+          },
+          {
+            "location": "onGlobalPoolAvailable",
+            "checked": "Checked which thread and which held locks run it, and whether registered BufferListeners are served."
+          },
+          {
+            "location": "checkAvailability / checkConsistentAvailability",
+            "checked": "Checked every caller for state consistency after reentrancy."
+          },
+          {
+            "location": "recycle",
+            "checked": "Checked the listener path, the excess-return path and the locks held while returning to the global pool."
+          },
+          {
+            "location": "lazyDestroy (unchanged, newly depended on)",
+            "checked": "Checked its ordering against redistributeBuffers and setNumBuffers."
+          },
+          {
+            "location": "setNumBuffers",
+            "checked": "Checked callers in NetworkBufferPool.redistributeBuffers and tryRedistributeBuffers, including destroyed pools still registered."
+          },
+          {
+            "location": "getAvailableFuture",
+            "checked": "Checked consumers: ResultPartition, RecordWriter, StreamTask and the blocking request loop."
+          },
+          {
+            "location": "returnExcessMemorySegments / hasExcessBuffers / isRequestedSizeReached",
+            "checked": "Checked that excess implies an empty deque and that the refactored predicates match the old conditions."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "setNumBuffers on an already destroyed, still registered pool fetches a segment that is never returned",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 552,
+            "trigger": "Thread A runs lazyDestroy: it sets isDestroyed, drains the deque and releases the pool lock before calling networkBufferPool.destroyBufferPool. Thread B, holding factoryLock (another pool being created or destroyed, or exclusive buffers requested or recycled), runs redistributeBuffers, which calls setNumBuffers on every pool in allBufferPools, including this one.",
+            "wrong_behavior": "checkAvailability sees an empty deque and requested < currentPoolSize, so it pulls a global segment into the destroyed pool, or subscribes for one. lazyDestroy will not drain again (isDestroyed), and no recycle happens for a segment never handed out. The network buffer is permanently lost, and repeated task restarts can end in insufficient buffers or exclusive-buffer request timeouts.",
+            "evidence": "LocalBufferPool.java:503-522 (destroyBufferPool is called after the lock is released); NetworkBufferPool.java:391-399 and 455-510 (setNumBuffers on all registered pools); LocalBufferPool.java:538-556 and 414-427 (no isDestroyed check in setNumBuffers or checkAvailability). The old setNumBuffers never requested segments.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Synchronous thenRun callback makes the availability state inconsistent and throws IllegalStateException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 389,
+            "trigger": "requestMemorySegment takes the last local segment. checkAvailability gets null from the global pool, and another thread recycles a segment into the global pool before getAvailableFuture() is read. The future is then already completed, so thenRun runs onGlobalPoolAvailable inline on the same thread, under the reentrant pool lock.",
+            "wrong_behavior": "The inner call fetches the segment and marks the pool AVAILABLE. The outer checkAvailability still returns false, so the caller calls resetUnavailable() with a non-empty deque, and checkConsistentAvailability throws 'Inconsistent availability'. The task fails, and in requestMemorySegment the already polled segment is never returned (leak). setNumBuffers has the same path and would throw inside redistributeBuffers. If the global pool is ever empty while AVAILABLE (after destroy()), the inline callbacks recurse without bound.",
+            "evidence": "LocalBufferPool.java:345-350, 383-390, 414-427, 550-556; NetworkBufferPool.java:234-240 and 265-276 (future is completed outside the global lock, so it can complete between the failed request and getAvailableFuture).",
+            "confidence": 0.85
+          },
+          {
+            "title": "Lock-order inversion between LocalBufferPools through global availability callbacks",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 389,
+            "trigger": "Pool A, holding its lock (recycle of an excess buffer, setNumBuffers or lazyDestroy), returns a segment to an empty global pool. This completes the global future and runs pool B's onGlobalPoolAvailable inline. Concurrently a thread holding B's lock returns a segment that completes a newer global future on which A is registered. A can get onto that newer future through its own inline callback earlier in the first thread's callback chain, after a third pool took the segment.",
+            "wrong_behavior": "Thread 1 holds A and waits for B while thread 2 holds B and waits for A. Both deadlock, hanging tasks and, when redistribution is involved, factoryLock as well.",
+            "evidence": "LocalBufferPool.java:450-452 and 590-595 (networkBufferPool.recycle under the pool lock); NetworkBufferPool.java:274-276 (complete() runs dependents on the caller); LocalBufferPool.java:389 and 394 (the callback synchronizes on the other pool). No callback existed before this commit.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Segments fetched asynchronously are not handed to registered BufferListeners",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 408,
+            "trigger": "The global pool is exhausted and a BufferManager registers as listener because the deque is empty. Later onGlobalPoolAvailable (or setNumBuffers) adds a segment to availableMemorySegments while the pool has no floating buffers in flight.",
+            "wrong_behavior": "registeredListeners are served only from recycle(), and the waiting channel has isWaitingForFloatingBuffers set, so it does not request again. The pool holds an idle segment, reports available, and the channel can wait indefinitely. A similar wait existed before, but the segment then stayed in the global pool for others.",
+            "evidence": "LocalBufferPool.java:393-411 and 538-556 never touch registeredListeners; BufferManager.java:98-109 and 156-165 stop requesting while waiting. Open step: whether a state with no in-flight floating buffers and a waiting listener persists in practice.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "New required>0 precondition breaks a production caller that creates a pool with zero required buffers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 184,
+            "reason": "The only production callers of createBufferPool pass 1 (SingleInputGateFactory.java:247) and numberOfSubpartitions+1 (ResultPartitionFactory.java:221)."
+          },
+          {
+            "title": "recycle's excess-return path decrements the quota count without restoring availability",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 450,
+            "reason": "Excess buffers exist only with an empty deque: setNumBuffers drains it first (line 548), recycle returns rather than adds while there is excess, and fetches are refused once the size is reached. The pool is therefore correctly unavailable."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14734,
+        "cache_read_input_tokens": 306739,
+        "cache_creation_input_tokens": 70580,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14734,
+            "cacheReadInputTokens": 306739,
+            "cacheCreationInputTokens": 70580,
+            "webSearchRequests": 0,
+            "costUSD": 0.46035390000000004,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 10006,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 70580,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.46035390000000004,
+        "estimated_cost_usd": null,
+        "duration_s": 98.883
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "LocalBufferPool class javadoc / field annotations / requestingWhenAvailable",
+            "checked": "requestingWhenAvailable is read and written only under the availableMemorySegments lock. getAvailableFuture reads the helper without the lock, as the old code did."
+          },
+          {
+            "location": "LocalBufferPool constructor",
+            "checked": "Runs under NetworkBufferPool.factoryLock and may fetch or subscribe. An inline callback here stays consistent because the helper starts unavailable. required>0 matches production callers (ResultPartitionFactory n+1, SingleInputGateFactory 1)."
+          },
+          {
+            "location": "requestMemorySegmentBlocking / requestMemorySegment",
+            "checked": "Destroyed check, quota, poll and eager refill. Found a lost wake-up when the global future is already complete at registration."
+          },
+          {
+            "location": "requestMemorySegmentFromGlobal",
+            "checked": "Counter is incremented only on success, under the local lock, then the global lock."
+          },
+          {
+            "location": "requestMemorySegmentFromGlobalWhenAvailable",
+            "checked": "thenRun can run inline or on the recycling thread while other pool locks are held. See concerns."
+          },
+          {
+            "location": "onGlobalPoolAvailable",
+            "checked": "Destroyed pools return early, the flag is reset first, notification happens outside its own lock. Re-entrancy from return paths was traced."
+          },
+          {
+            "location": "checkAvailability / checkConsistentAvailability",
+            "checked": "Return value can be stale after a nested callback. checkState can then throw."
+          },
+          {
+            "location": "recycle",
+            "checked": "Excess and destroyed paths return while holding the lock, which completes the global future. Excess implies an empty queue, so no missed availability. Listener path checked."
+          },
+          {
+            "location": "lazyDestroy (unchanged, newly depends)",
+            "checked": "Returning segments can re-enter onGlobalPoolAvailable before isDestroyed is set. The loop re-polls refetched segments, so there is no leak."
+          },
+          {
+            "location": "setNumBuffers",
+            "checked": "Runs under factoryLock and the local lock. The nested-callback case leads to a checkState failure."
+          },
+          {
+            "location": "getAvailableFuture",
+            "checked": "No longer ORs the global future, so it relies on the subscription never being lost. StreamTask suspends input on it."
+          },
+          {
+            "location": "returnExcessMemorySegments / hasExcessBuffers / isRequestedSizeReached",
+            "checked": "Counter is decremented before the global recycle, so re-entrant callbacks see a consistent count."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Inline global-future callback breaks the outer caller: subscription lost or checkState throws",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 389,
+            "trigger": "networkBufferPool.requestMemorySegment() returns null. Before getAvailableFuture().thenRun(...) runs, another thread recycles a segment, so the global future is already AVAILABLE and onGlobalPoolAvailable runs inline, re-entrantly, inside checkAvailability. (a) From requestMemorySegment, the helper is still AVAILABLE (not yet reset), so the callback returns early and clears requestingWhenAvailable. (b) From setNumBuffers on an unavailable pool, the callback fetches the segment and marks the pool available, but the outer checkAvailability still returns false.",
+            "wrong_behavior": "(a) The outer code marks the pool unavailable with no subscription, although requested < size and the global pool has a segment. Nothing wakes it unless one of its own buffers is recycled. If the only outstanding buffer is the BufferBuilder just handed out, StreamTask suspends input on recordWriter.isAvailable(), so the builder is never filled or finished and the task can hang. (b) setNumBuffers calls resetUnavailable() with a non-empty queue, and checkConsistentAvailability throws IllegalStateException out of redistributeBuffers (pool creation, destroy, or exclusive-segment request).",
+            "evidence": "LocalBufferPool.java:389 thenRun after the failed request at 368; 396 early return when isApproximatelyAvailable; 342-346 resetUnavailable applied after checkAvailability returns false (418-420); setNumBuffers else branch calls resetUnavailable then checkConsistentAvailability. NetworkBufferPool.internalRecycleMemorySegments completes the future independently of any local lock. StreamTask.java:369 and 389-394 suspend on the writer's future.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Global-future callbacks take other pools' locks while a local pool lock is held (lock-order inversion)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 389,
+            "trigger": "Pool A returns a segment to an empty global pool under A's lock (recycle with excess, returnExcessMemorySegments, lazyDestroy). This completes the global future synchronously and runs pool B's onGlobalPoolAvailable, which locks B. Meanwhile B, holding its own lock, does the same and runs a callback for A. This needs A to have re-subscribed on the next future generation (for example, an A at channel quota that re-fetches and fails during lazyDestroy), or B's thenRun helping to run other dependents of a completing future.",
+            "wrong_behavior": "ABBA deadlock between two task or netty threads, with factoryLock also held if this happens during redistribution, which then blocks all pool creation and destruction on the TaskManager.",
+            "evidence": "returnMemorySegment asserts the local lock and calls networkBufferPool.recycle; NetworkBufferPool.internalRecycleMemorySegments calls toNotify.complete(null) on that thread; onGlobalPoolAvailable does synchronized(availableMemorySegments). The narrow window was reasoned through, not reproduced.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Eagerly fetched segments do not serve registered buffer listeners",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 409,
+            "trigger": "An input pool is empty and the global pool is empty, so BufferManager registers a listener. A segment is later recycled globally, and onGlobalPoolAvailable (or setNumBuffers) puts it in availableMemorySegments.",
+            "wrong_behavior": "The listener is only served on a later recycle into this pool. The segment sits idle while the channel stays in isWaitingForFloatingBuffers and requests no more. If no floating buffer of this pool is outstanding, the listener may wait indefinitely; exclusive buffers limit the impact. The old code also did not notify listeners on global availability, but it did not pull the segment into this pool.",
+            "evidence": "requestMemorySegmentFromGlobal adds to the queue without polling registeredListeners; only recycle() polls them; BufferManager.java:116 and 162 register listeners.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "onGlobalPoolAvailable re-entering during lazyDestroy refetches a segment and leaks it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 489,
+            "reason": "lazyDestroy drains with while((segment = availableMemorySegments.poll()) != null), so a segment refetched re-entrantly is polled and returned again. After the loop isDestroyed is set, and later callbacks return early."
+          },
+          {
+            "title": "recycle() excess path returns without restoring availability after the subpartition count drops",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 452,
+            "reason": "Excess (requested > size) only exists with an empty queue: returnExcessMemorySegments drains until not excess or empty, excess recycles never enqueue, and fetches stop at the size limit. The pool should stay unavailable."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 16334,
+        "cache_read_input_tokens": 189703,
+        "cache_creation_input_tokens": 69140,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 16334,
+            "cacheReadInputTokens": 189703,
+            "cacheCreationInputTokens": 69140,
+            "webSearchRequests": 0,
+            "costUSD": 0.45888629999999997,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 12267,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 69140,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.45888629999999997,
+        "estimated_cost_usd": null,
+        "duration_s": 112.565
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "LocalBufferPool class javadoc / new fields (GuardedBy, requestingWhenAvailable)",
+            "checked": "requestingWhenAvailable is only read and written under the pool lock."
+          },
+          {
+            "location": "LocalBufferPool constructor",
+            "checked": "required > 0 against production callers (gate: 1, partition: subpartitions+1); eager fetch and inline-callback path traced, final state consistent; subscription from the constructor is safe."
+          },
+          {
+            "location": "requestMemorySegment",
+            "checked": "Destroyed, over-quota, empty and last-segment cases traced; inline thenRun race loses the subscription."
+          },
+          {
+            "location": "requestMemorySegment() / requestMemorySegmentBlocking (depends on new future semantics)",
+            "checked": "Wake-up conditions for quota-full, empty and destroyed states."
+          },
+          {
+            "location": "requestMemorySegmentFromGlobal",
+            "checked": "Size bound and counter increment are correct."
+          },
+          {
+            "location": "requestMemorySegmentFromGlobalWhenAvailable",
+            "checked": "Where the callback runs (inline or on the recycling thread), and its lock order."
+          },
+          {
+            "location": "onGlobalPoolAvailable",
+            "checked": "Destroyed and available early returns, re-subscription, listeners not served."
+          },
+          {
+            "location": "checkAvailability / checkConsistentAvailability",
+            "checked": "Return values against reentrant callback side effects; no destroyed check."
+          },
+          {
+            "location": "recycle(segment, channel)",
+            "checked": "Excess, destroyed, listener and add paths; excess implies an empty queue, so quota release there is consistent."
+          },
+          {
+            "location": "lazyDestroy (depends on new semantics)",
+            "checked": "Blocked waiters are woken; concurrent setNumBuffers can refetch afterwards."
+          },
+          {
+            "location": "setNumBuffers",
+            "checked": "Grow, shrink, destroyed and inline-callback cases."
+          },
+          {
+            "location": "getAvailableFuture",
+            "checked": "Now returns only the local helper; all restore paths checked."
+          },
+          {
+            "location": "returnExcessMemorySegments / hasExcessBuffers / isRequestedSizeReached",
+            "checked": "Operators and bounds are correct; recycling to the global pool can run foreign callbacks under this lock."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "ABBA deadlock: global-pool callbacks lock other LocalBufferPools while a pool lock is held",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 389,
+            "trigger": "Pools A and B both wait on global future F0. Thread 2, holding B's lock, returns a segment (recycle, returnExcessMemorySegments or lazyDestroy), completing F0. B's callback runs reentrantly, finds no segment left and re-subscribes on the new F1; A's callback then needs lock A. Meanwhile thread 1, holding A's lock, returns a segment to the empty global pool, completes F1 and runs B's callback, which needs lock B.",
+            "wrong_behavior": "Thread 1 holds A and waits for B; thread 2 holds B and waits for A. Both deadlock, hanging tasks and buffer recycling.",
+            "evidence": "returnMemorySegment (LocalBufferPool.java:590-595) calls networkBufferPool.recycle under availableMemorySegments. NetworkBufferPool.java:244-245 completes the future synchronously on that thread, so the thenRun at LocalBufferPool.java:389 runs onGlobalPoolAvailable, which takes another pool's lock (line 394).",
+            "confidence": 0.75
+          },
+          {
+            "title": "setNumBuffers on a destroyed pool fetches a segment that is never returned",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 549,
+            "trigger": "Thread 1 runs lazyDestroy: drains the segments, sets isDestroyed, releases the pool lock, but has not yet called destroyBufferPool. Thread 2, holding factoryLock in redistributeBuffers (another pool being created or destroyed), calls setNumBuffers on this pool.",
+            "wrong_behavior": "checkAvailability sees requested < currentPoolSize and takes a global segment into the destroyed pool's deque. lazyDestroy never drains it again, so the segment leaks permanently. If the global pool is empty, a destroyed pool can instead subscribe and have its future reset to incomplete, so a waiter that had just got null may block forever.",
+            "evidence": "lazyDestroy (lines 500-522) releases the lock before destroyBufferPool. setNumBuffers (540-556) and checkAvailability (411-425) have no isDestroyed check. The old setNumBuffers never requested segments.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Inline callback loses the global subscription when a segment is recycled between the failed request and thenRun",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 396,
+            "trigger": "requestMemorySegment polls the last local segment and checkAvailability gets null from the global pool. Before line 389 reads the global future, another thread recycles a segment, so the future is already AVAILABLE and thenRun executes inline. The local helper is still AVAILABLE because resetUnavailable (line 347) has not run yet.",
+            "wrong_behavior": "The callback clears requestingWhenAvailable and returns early without re-subscribing. The caller then marks the pool unavailable. Free global segments are ignored until this pool gets a recycle or setNumBuffers, so a producer blocked in requestBufferBuilderBlocking or a registered listener stalls; it hangs if neither happens.",
+            "evidence": "Lines 346-348, 387-398. NetworkBufferPool.recycle takes only the global lock (NetworkBufferPool.java:236-246), so it can interleave. requestMemorySegment no longer asks the global pool on demand (lines 334-338).",
+            "confidence": 0.8
+          },
+          {
+            "title": "setNumBuffers can throw 'Inconsistent availability' after an inline callback",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 552,
+            "trigger": "Pool unavailable and empty, no subscription pending. setNumBuffers raises the size; checkAvailability's global request returns null, then another thread recycles before thenRun, so onGlobalPoolAvailable runs inline, fetches the segment and marks the pool available.",
+            "wrong_behavior": "The outer checkAvailability still returns false, so line 552 resets the pool to unavailable while the deque is non-empty. checkConsistentAvailability throws IllegalStateException out of redistributeBuffers, failing pool creation or destruction and leaving redistribution half done.",
+            "evidence": "Lines 420-424 return false after requestMemorySegmentFromGlobalWhenAvailable regardless of what the inline callback did; lines 549-555; checkState at 431.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Asynchronously fetched segments are not handed to already registered BufferListeners",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 404,
+            "trigger": "Input gate pool is empty and the global pool exhausted. BufferManager gets null from requestBuffer and registers as a listener. A global segment is later recycled and onGlobalPoolAvailable (or setNumBuffers) puts it into availableMemorySegments.",
+            "wrong_behavior": "The listener is never notified and keeps isWaitingForFloatingBuffers=true, so it does not request again. The segment sits idle while the channel waits for a recycle from this pool. If the pool has no outstanding buffers, the floating request or requestBufferBlocking can wait indefinitely.",
+            "evidence": "Lines 404-406 and 549-550 only complete the future; registeredListeners is polled only in recycle (line 456). BufferManager.java:156-165 stops requesting once registered.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Blocked request for a under-quota subpartition is not woken while another subpartition is at quota",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 404,
+            "trigger": "Subpartition X is at maxBuffersPerChannel and the deque is empty. A producer blocks for subpartition Y. A global segment arrives and is added to the deque.",
+            "wrong_behavior": "checkAvailability returns false because of X, so the future is not completed. Y's producer keeps waiting although a segment is usable for it, until X drains. The old future behaved similarly while a quota was reached, so this is largely pre-existing.",
+            "evidence": "Lines 309-312, 414-419, 460.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Quota release on the excess-buffer early return leaves availability stale",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 452,
+            "reason": "While requested > currentPoolSize the deque is empty: returnExcessMemorySegments drains it (lines 600-607) and both additions require no excess (lines 452, 363). The pool therefore should stay unavailable."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 13557,
+        "cache_read_input_tokens": 124783,
+        "cache_creation_input_tokens": 58825,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 13557,
+            "cacheReadInputTokens": 124783,
+            "cacheCreationInputTokens": 58825,
+            "webSearchRequests": 0,
+            "costUSD": 0.3833603,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 9196,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 58825,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3833603,
+        "estimated_cost_usd": null,
+        "duration_s": 89.154
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C2"
+            ],
+            "claim": "Trigger: LocalBufferPool.lazyDestroy() drains availableMemorySegments, sets isDestroyed=true and releases the pool lock, but has not yet entered networkBufferPool.destroyBufferPool(this). Another thread holding factoryLock (creating/destroying another pool, or requesting/recycling exclusive segments) runs redistributeBuffers(), which calls setNumBuffers() on the still registered, already destroyed pool. Faulty code: setNumBuffers() (LocalBufferPool.java:538-556) now calls checkAvailability(), and neither checks isDestroyed. The empty deque with requested < currentPoolSize makes it fetch a segment from the global pool. Wrong behavior: the segment lands in the deque of a destroyed pool that is never drained again, so a network buffer is permanently lost to the TaskManager. Losses accumulate over task restarts and can end in starvation or exclusive-buffer request timeouts. If the global pool is empty, the destroyed pool's completed future is instead replaced with an incomplete one, on which a blocked requester can wait forever, because onGlobalPoolAvailable returns early for destroyed pools.",
+            "reason": "Proven by the code read: lazyDestroy calls destroyBufferPool after leaving the synchronized block (lines 500-522), redistributeBuffers calls setNumBuffers on every registered pool under factoryLock only, and there is no isDestroyed check in setNumBuffers/checkAvailability. The second lazyDestroy drain is guarded by !isDestroyed. The old setNumBuffers never fetched segments.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C3",
+              "statements-C4"
+            ],
+            "claim": "Trigger: in checkAvailability(), networkBufferPool.requestMemorySegment() returns null, and before requestMemorySegmentFromGlobalWhenAvailable() reads getAvailableFuture() (LocalBufferPool.java:389) another thread recycles a segment to the global pool. The future is then already complete, so thenRun executes onGlobalPoolAvailable() inline on the same thread under the reentrant pool lock, while the outer checkAvailability() still returns false. Wrong behavior: (a) from requestMemorySegment(), the local helper is still AVAILABLE, so the callback clears requestingWhenAvailable and returns early at line 396. The caller then marks the pool unavailable with no subscription on the global pool, so free global segments never wake it and a producer can stall or hang unless one of the pool's own buffers is recycled or it is resized. (b) From setNumBuffers() on an unavailable, unsubscribed pool, the callback fetches the segment and marks the pool available. The outer code then calls resetUnavailable() with a non-empty deque, and checkConsistentAvailability() throws IllegalStateException('Inconsistent availability') out of redistributeBuffers(), failing pool creation/destruction or exclusive-buffer requests.",
+            "reason": "Proven by the code read: the global request and the getAvailableFuture() read are not atomic, NetworkBufferPool.recycle takes only the global lock, and both outer paths ignore what the inline callback did. In requestMemorySegment the outcome is the lost subscription, not the exception contracts-C2 describes; the exception occurs in setNumBuffers.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C2",
+              "statements-C1"
+            ],
+            "claim": "Trigger: LocalBufferPool.returnMemorySegment() calls networkBufferPool.recycle() while holding the pool's lock. If the global pool was empty, this synchronously completes the global future and runs onGlobalPoolAvailable() of other LocalBufferPools, each of which locks its own pool (LocalBufferPool.java:389-394, 590-595). Concrete interleaving: pools A and B are both subscribed to global future F0. Thread 2 runs B.lazyDestroy() while B is unavailable because a subpartition is at quota, and returns B's last local segment, completing F0. A third thread takes that segment. B's callback runs reentrantly (isDestroyed is not yet set), finds nothing and re-subscribes on the new future F1, after which A's callback needs lock A. Meanwhile thread 1 holds lock A, recycles an excess buffer to the empty global pool, completes F1 and needs lock B for B's callback. Wrong behavior: ABBA deadlock between the two threads, hanging tasks, cancellation and buffer recycling, and also blocking all pool creation/destruction if factoryLock is held.",
+            "reason": "The interleaving was traced fully through the code. Excess-return paths cannot re-subscribe their own pool because requested stays >= size, but lazyDestroy can, since isDestroyed is set only after the drain and requested drops below size. Futures are completed on the calling thread under the local lock. The callbacks are new in this commit. It is narrow, but it is a permanent hang.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C3",
+              "statements-C5"
+            ],
+            "claim": "Trigger: an input gate's LocalBufferPool is empty and the global pool is exhausted, so BufferManager.requestFloatingBuffers()/requestBufferBlocking() gets null, registers as BufferListener and sets isWaitingForFloatingBuffers=true. Later a global segment is fetched into this pool by onGlobalPoolAvailable() or setNumBuffers(). Faulty code: requestMemorySegmentFromGlobal() (LocalBufferPool.java:360-374) only adds the segment to availableMemorySegments; registeredListeners is polled only in recycle(). Wrong behavior: the waiting channel is never offered the segment and does not request again, so the segment sits idle in the pool while the channel waits, possibly indefinitely if no floating buffer of this pool is outstanding.",
+            "reason": "That listeners are not served on asynchronous fetch is clear from the code. Still open is whether a listener can remain waiting with no outstanding buffer of the pool to recycle, and whether this is worse than the parent commit, where listeners were also not notified when global segments became available. This depends on RemoteInputChannel/BufferManager/LocalInputChannel and recovery callers.",
+            "route": "verify",
+            "question": "Can a BufferManager be registered as a listener on a LocalBufferPool that has no outstanding (handed-out) buffers left to be recycled, so that a segment added by onGlobalPoolAvailable()/setNumBuffers() leaves the channel stalled, and would the same sequence have made progress in the parent commit?"
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "claim": "Trigger: subpartition X is at maxBuffersPerChannel, the deque is empty and a producer blocks requesting a buffer for subpartition Y. A global segment then arrives, but checkAvailability() returns false because of X, so the availability future is not completed and Y's producer keeps waiting until X drains.",
+            "reason": "Not introduced by this commit: the old getAvailableFuture() also returned only the local, uncompleted future while unavailableSubpartitionsCount > 0. It is also the documented definition of availability (no subpartition at quota).",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "runtime-D1",
+              "runtime-D2",
+              "statements-D1"
+            ],
+            "claim": "Dismissed candidates: the new required>0 precondition breaking a production caller; recycle()'s excess-return path leaving availability stale after a quota decrement; and a segment refetched reentrantly during lazyDestroy's drain being leaked.",
+            "reason": "The dismissals hold. The cited production callers pass 1 and numberOfSubpartitions+1. While requested > currentPoolSize the deque is always empty (setNumBuffers drains it, recycle does not enqueue, fetching is refused), so unavailable is the correct state. lazyDestroy's while-poll loop drains any segment refetched reentrantly before isDestroyed is set, all under the same lock.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 8019,
+        "cache_read_input_tokens": 134065,
+        "cache_creation_input_tokens": 55819,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 8019,
+            "cacheReadInputTokens": 134065,
+            "cacheCreationInputTokens": 55819,
+            "webSearchRequests": 0,
+            "costUSD": 0.633769,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4443,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 55819,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.633769,
+        "estimated_cost_usd": null,
+        "duration_s": 69.096
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Segments fetched when the global pool becomes available are never offered to registered BufferListeners, so a waiting channel can hang",
+        "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+        "line": 404,
+        "proof": "1) A listener can be registered on a pool with no handed-out buffers. SingleInputGateFactory.java:247 creates the gate pool with `createBufferPool(1, floatingNetworkBuffersPerGate)`. If other pools hold all the global segments (excess is only returned lazily, LocalBufferPool.recycle:452), the constructor's checkAvailability() (215, 411-425) fetches nothing and only subscribes to the global future. The pool then has numberOfRequestedMemorySegments == 0.\n2) A caller gets there. StreamTask.java:529 -> SingleInputGate.readRecoveredState -> RecoveredInputChannel.java:95 `bufferManager.requestBufferBlocking()`. LocalRecoveredInputChannel never requests exclusive buffers, so takeBuffer() returns null. LocalBufferPool.requestMemorySegment returns null at 334-338. BufferManager.shouldContinueRequest (115-119) registers the listener and sets isWaitingForFloatingBuffers = true, and BufferManager:109 calls bufferQueue.wait().\n3) A segment returns to the global pool, and onGlobalPoolAvailable() (392-409) calls checkAvailability() -> requestMemorySegmentFromGlobal(), which only does availableMemorySegments.add(segment) (369). It then completes the availability future, which BufferManager does not listen to. setNumBuffers (549-550) behaves the same way.\n4) registeredListeners is polled only in recycle() (456) and lazyDestroy() (508). No buffer of this pool is outstanding, so recycle() is never called. The BufferManager loop does not request again while isWaitingForFloatingBuffers is true (98, 156). The reader thread stays in wait() while the pool holds a free segment.\nParent commit: the same sequence also stalled, because nothing notified listeners when the global pool became available. This is therefore not a regression in that sequence. However, this commit adds the onGlobalPoolAvailable() handler, which pulls the segment into the pool specifically to restore availability and ignores the consumers already waiting there.",
+        "failure": "An input gate's pool is created while the global pool is exhausted, so it holds no segments. During channel state recovery, a LocalRecoveredInputChannel (which has no exclusive buffers) calls BufferManager.requestBufferBlocking(), gets null, registers as a BufferListener and waits. When a global segment is freed, onGlobalPoolAvailable() (or setNumBuffers()) puts it into availableMemorySegments and completes the future, but never polls registeredListeners, which only recycle() does. No buffer of this pool is outstanding to be recycled, so the listener is never notified and recovery hangs although the pool holds a free segment (the parent commit also stalled here, but this new handler is where the segment arrives and should be handed over).",
+        "fix": "After a segment is fetched in onGlobalPoolAvailable() and setNumBuffers(), poll registeredListeners. If a listener is waiting, take the segment out of availableMemorySegments and hand it over with fireBufferAvailableNotification() outside the lock, as recycle() does. Only mark the pool available if no listener takes the segment.",
+        "also_found": [
+          {
+            "severity": "MAJOR",
+            "title": "Lost wakeup when the global pool becomes available while checkAvailability() is subscribing",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 396,
+            "failure": "requestMemorySegment() polls the last local segment while the pool is still marked available, and requestMemorySegmentFromGlobal() finds the global pool empty. If another thread recycles a segment to the global pool before line 389 runs, getAvailableFuture() is already complete and thenRun() executes onGlobalPoolAvailable() synchronously. That call clears requestingWhenAvailable and returns at line 396 because availabilityHelper has not been reset yet; requestMemorySegment() then calls resetUnavailable() at line 347, leaving the pool unavailable with no subscription and no fetch. If all segments handed out by an output pool are unfinished BufferBuilders (for example its first buffer), StreamTask.processInput suspends on the availability future and nothing completes it unless a later setNumBuffers() happens, so the task hangs. The same synchronous callback inside setNumBuffers() on an unavailable pool fetches a segment and marks the pool available, after which the outer call resets it to unavailable and checkConsistentAvailability() throws IllegalStateException.",
+            "fix": "Do not run the callback re-entrantly from checkAvailability(). If the global future is already done, retry requestMemorySegmentFromGlobal() in a loop, and only register thenRun() on a future that is not complete. Also make onGlobalPoolAvailable() decide on availableMemorySegments.isEmpty() instead of the possibly stale availabilityHelper state."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 8963,
+        "cache_read_input_tokens": 198018,
+        "cache_creation_input_tokens": 53586,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 8963,
+            "cacheReadInputTokens": 198018,
+            "cacheCreationInputTokens": 53586,
+            "webSearchRequests": 0,
+            "costUSD": 0.6475915999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4432,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 53586,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6475915999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 74.111
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "MAJOR",
+            "title": "Lost wakeup or IllegalStateException when the global pool becomes available while checkAvailability() is subscribing",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 389,
+            "failure": "In checkAvailability(), networkBufferPool.requestMemorySegment() returns null. Before requestMemorySegmentFromGlobalWhenAvailable() reads getAvailableFuture(), another thread recycles a segment to the global pool. The future is then already complete, so thenRun() runs onGlobalPoolAvailable() inline under the reentrant pool lock, while the outer checkAvailability() still returns false.\n(a) From requestMemorySegment(): availabilityHelper is still AVAILABLE, so the callback clears requestingWhenAvailable and returns early at line 396. The caller then calls resetUnavailable() at line 347. The pool is now unavailable with no subscription on the global pool, so free global segments never wake it. A producer waiting on the availability future stalls or hangs unless one of the pool's own buffers is recycled or the pool is resized (for example, when all handed-out segments are unfinished BufferBuilders).\n(b) From setNumBuffers() on an unavailable, unsubscribed pool: the callback fetches the segment and marks the pool available. The outer code then calls resetUnavailable() with a non-empty deque, and checkConsistentAvailability() throws IllegalStateException(\"Inconsistent availability\") out of redistributeBuffers(). This fails pool creation/destruction or exclusive-buffer requests.",
+            "fix": "Do not let the callback run re-entrantly from checkAvailability(). If the global future is already done, retry requestMemorySegmentFromGlobal() in a loop, and only register thenRun() on an incomplete future, handling completion between the check and the registration (e.g. re-evaluate the pool state after subscribing). Also make onGlobalPoolAvailable() decide on the actual state (availableMemorySegments.isEmpty() and unavailableSubpartitionsCount) instead of the possibly stale availabilityHelper."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "setNumBuffers() on an already destroyed pool fetches a global segment that is never returned",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 549,
+            "failure": "lazyDestroy() drains availableMemorySegments, sets isDestroyed=true and releases the pool lock before it calls networkBufferPool.destroyBufferPool(this). In that window, another thread holding factoryLock (creating/destroying another pool, or requesting/recycling exclusive segments) runs redistributeBuffers(), which calls setNumBuffers() on the still registered but destroyed pool. setNumBuffers() now calls checkAvailability(), and neither checks isDestroyed. With an empty deque and requested < currentPoolSize, it fetches a segment from the global pool into a deque that is never drained again. That network buffer is permanently lost to the TaskManager; losses accumulate over task restarts and can end in starvation or exclusive-buffer request timeouts. If the global pool is empty instead, resetUnavailable() replaces the destroyed pool's completed future with an incomplete one. A blocked requester can wait on it forever, because onGlobalPoolAvailable() returns early for destroyed pools. The old setNumBuffers() never fetched segments.",
+            "fix": "Return early from setNumBuffers() inside the synchronized block when isDestroyed is true, before checkAvailability() and any change to availabilityHelper. Also guard checkAvailability()/requestMemorySegmentFromGlobal() so that a destroyed pool never fetches a segment."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ABBA deadlock: global pool future is completed while holding one LocalBufferPool lock and its callback locks other pools",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 594,
+            "failure": "returnMemorySegment() calls networkBufferPool.recycle() while holding the pool's lock. If the global pool was empty, this synchronously completes the global future and runs onGlobalPoolAvailable() of other LocalBufferPools, each of which locks its own availableMemorySegments (lines 389-394).\nInterleaving: pools A and B are both subscribed to global future F0. Thread 2 runs B.lazyDestroy() while B is unavailable because a subpartition is at quota, and returns B's last local segment under lock B, completing F0. A third thread takes that segment. B's callback runs reentrantly (isDestroyed is not yet set), finds nothing and re-subscribes on the new future F1; A's callback then needs lock A. Meanwhile thread 1 holds lock A, recycles an excess buffer to the empty global pool, completes F1 and needs lock B for B's callback.\nBoth threads block forever, hanging tasks, cancellation and buffer recycling. If factoryLock is held, all pool creation/destruction is blocked too. The callbacks are new in this commit.",
+            "fix": "Never complete the global availability future while holding a LocalBufferPool lock. For example, collect the segments to return under the lock and call networkBufferPool.recycle() after leaving the synchronized block (in recycle(), lazyDestroy() and setNumBuffers()), or run onGlobalPoolAvailable() asynchronously on an executor. In addition, set isDestroyed before draining in lazyDestroy() so a pool being destroyed cannot re-subscribe."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Segments fetched from the global pool are never offered to registered BufferListeners, so a waiting channel can hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/buffer/LocalBufferPool.java",
+            "line": 404,
+            "failure": "An input gate's LocalBufferPool is empty and the global pool is exhausted (e.g. the gate pool was created while other pools held all segments). BufferManager.requestFloatingBuffers()/requestBufferBlocking() gets null, registers as a BufferListener and sets isWaitingForFloatingBuffers=true. One example is a LocalRecoveredInputChannel, which has no exclusive buffers, during channel state recovery. When a global segment is freed, onGlobalPoolAvailable() (or setNumBuffers()) fetches it through requestMemorySegmentFromGlobal(), which only adds it to availableMemorySegments. The availability future is completed, but BufferManager does not listen to it, and registeredListeners is polled for hand-over only in recycle(). The waiting channel is never offered the segment and does not request again. If no buffer of this pool is outstanding, recycle() is never called, so the channel (and recovery) hangs while the pool holds a free segment. The parent commit also stalled in this sequence, but the new handler is where the segment now arrives and it ignores the waiting consumers.",
+            "fix": "After a segment is fetched in onGlobalPoolAvailable() and setNumBuffers(), poll registeredListeners. If a listener is waiting, take the segment out of availableMemorySegments and hand it over with fireBufferAvailableNotification() outside the lock, as recycle() does, repeating while listeners and segments remain. Only mark the pool available if a segment is left that no listener took."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 2923,
+        "cache_read_input_tokens": 47630,
+        "cache_creation_input_tokens": 13993,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 2923,
+            "cacheReadInputTokens": 47630,
+            "cacheCreationInputTokens": 13993,
+            "webSearchRequests": 0,
+            "costUSD": 0.179946,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 135,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 13993,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.179946,
+        "estimated_cost_usd": null,
+        "duration_s": 20.938
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Lost wakeup or IllegalStateException when the global pool becomes available while checkAvailability() is subscribing",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "LocalBufferPool.checkAvailability() (~411-425) calls networkBufferPool.requestMemorySegment() and then getAvailableFuture().thenRun(onGlobalPoolAvailable) (~389) as two steps that are not atomic with respect to the global pool. NetworkBufferPool.internalRecycleMemorySegments takes only the global pool's own lock, so a recycle in between makes the future AVAILABLE and thenRun runs inline under the reentrant local lock. (a) From requestMemorySegment, availabilityHelper is still AVAILABLE, so the callback clears requestingWhenAvailable and returns at ~396. The outer call then returns false and resetUnavailable() runs at ~347. The pool is left unavailable with no subscription, although global has segments. (b) From setNumBuffers on an unavailable pool, the inline callback adds a segment and sets AVAILABLE. The outer false result then leads to resetUnavailable() with a non-empty deque, and checkConsistentAvailability() throws. No guard prevents either path."
+      },
+      {
+        "title": "setNumBuffers() on an already destroyed pool fetches a global segment that is never returned",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "lazyDestroy() (~497-523) drains the deque, sets isDestroyed and releases the local lock before calling networkBufferPool.destroyBufferPool(this), which needs factoryLock to remove the pool from allBufferPools. A thread already holding factoryLock in redistributeBuffers() (NetworkBufferPool ~491-509) can therefore call setNumBuffers() on the destroyed pool. setNumBuffers() (~538-560), checkAvailability() and requestMemorySegmentFromGlobal() never check isDestroyed. With an empty deque and requested < currentPoolSize, a segment is polled from global into a deque that nothing drains again, because a second lazyDestroy() skips draining when isDestroyed is set. The parent's setNumBuffers() never fetched segments, so this commit introduces the leak. Concurrent task teardown makes the window reachable."
+      },
+      {
+        "title": "ABBA deadlock: global pool future is completed while holding one LocalBufferPool lock and its callback locks other pools",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "returnMemorySegment() (~590-595) calls networkBufferPool.recycle() while holding the local availableMemorySegments lock (it asserts this). NetworkBufferPool.internalRecycleMemorySegments completes the future synchronously on the calling thread. The new thenRun callback, onGlobalPoolAvailable() (~392-394), then synchronizes on each other subscribed pool's lock. This nests lock A -> lock B, and another pool returning a segment nests them in the opposite order. Subscriptions persist after a pool gets local segments or is shrunk, since requestingWhenAvailable is cleared only in the callback. A pool can therefore be both subscribed and returning excess or being destroyed. lazyDestroy() also returns segments before setting isDestroyed, so re-subscription is possible as described. No lock ordering or async executor prevents it. The callback is new in this commit."
+      },
+      {
+        "title": "Segments fetched from the global pool are never offered to registered BufferListeners, so a waiting channel can hang",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The mechanics are right: registeredListeners is polled for hand-over only in recycle() (~456), and onGlobalPoolAvailable()/setNumBuffers() do not serve listeners. But this is existing behavior. In the parent, listeners were also served only from recycle(), and a segment freed to the global pool never notified a listener registered through BufferManager.requestFloatingBuffers()/requestBufferBlocking(). The review itself says the parent stalled in the same sequence. The commit changes where the free segment sits (local deque instead of global pool), not whether the listener is woken, so it is not a regression from this commit."
+      }
+    ],
+    "usage": {
+      "input_tokens": 6,
+      "output_tokens": 3872,
+      "cache_read_input_tokens": 132137,
+      "cache_creation_input_tokens": 54569,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 6,
+          "outputTokens": 3872,
+          "cacheReadInputTokens": 132137,
+          "cacheCreationInputTokens": 54569,
+          "webSearchRequests": 0,
+          "costUSD": 0.5404434,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1399,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 54569,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.5404434,
+      "estimated_cost_usd": null,
+      "duration_s": 31.623
+    }
+  },
+  "timestamp": "2026-12-24T18:32:46.197012+00:00"
+}

@@ -1,0 +1,1360 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-17315",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "5cebfb76c717568ede8f7e8a82e9bbdf774c19ed",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] In-flight buffers of later gates are skipped because requestInflightBuffers omits the channel index offset\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointedInputGate.java:180`\n\n- **Failure:** In two-input and multiple-input tasks all gates share one CheckpointBarrierUnaligner, whose hasInflightBuffers array is written at flattened indices (processBarrier is called with offsetChannelIndex(...)). requestInflightBuffers, whose production caller is the new StreamTaskNetworkInput.prepareSnapshot, passes the gate-local channelIndex to hasInflightData. If the barrier on channel i of gate 0 is consumed while channel i of a later gate still holds queued pre-barrier buffers, gate 0's cleared flag is read. The later gate's buffers are never requested or written, so the checkpoint completes without them and they are silently lost on recovery.\n- **Fix:** Call hasInflightData(checkpointId, offsetChannelIndex(channelIndex)), keeping the local index for inputGate.getChannel(channelIndex). Add a two-gate test.\n\n## 2. [BLOCKING] In-flight data on local channels is overtaken by the priority barrier but never persisted\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java:150`\n\n- **Failure:** The barrier is now broadcast as a priority event. When the consumer is a LocalInputChannel, PipelinedSubpartition.add returns early once LocalInputChannel.notifyPriorityEvent returns true, so handleAddingBarrier never fills inflightBufferSnapshot and the output side persists nothing. LocalInputChannel also neither overrides requestInflightBuffers (only RemoteInputChannel does) nor calls notifyBufferReceived, so the input side persists nothing either. Records queued in the subpartition are overtaken by the barrier, are in no channel state, and are silently lost on recovery.\n- **Fix:** Make one side persist the queued data for local channels. For example, have PipelinedSubpartition snapshot its queued buffers into inflightBufferSnapshot even when the local listener handles the priority event, or have LocalInputChannel expose the queued buffers through requestInflightBuffers/notifyBufferReceived.\n\n## 3. [BLOCKING] Savepoints use the unaligned path but discard the channel state, losing in-flight records\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java:152`\n\n- **Failure:** checkpointState sends the barrier as a priority event and spills in-flight data based only on unalignedCheckpointEnabled, ignoring options.getCheckpointType(). takeSnapshotSync uses ChannelStateWriteResult.EMPTY for every type other than CHECKPOINT. For a savepoint or stop-with-savepoint taken with buffers in flight, the barrier overtakes data that is written to channel state but never referenced by the savepoint. Restoring from that savepoint silently loses those records.\n- **Fix:** Use the unaligned path (priority barrier, prepareInflightDataSnapshot, waiting on channel state) only when the type is CHECKPOINT, and align barriers for savepoints on the input side too. Otherwise, include the channel state handles in savepoints or reject savepoints while unaligned checkpoints are enabled.\n\n## 4. [BLOCKING] prepareSnapshot throws NullPointerException once any input channel has ended\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java:210`\n\n- **Failure:** On EndOfPartitionEvent, processBufferOrEvent calls releaseDeserializer, which sets recordDeserializers[channelIndex] to null. The new prepareSnapshot loop calls recordDeserializers[channelIndex].getUnconsumedBuffer() for every channel without a null check. If one upstream subtask has finished and a barrier then arrives on another open channel, a NullPointerException is thrown on the task thread. It is outside the try block in checkpointState, so the task fails instead of taking or declining the checkpoint.\n- **Fix:** Skip channels whose deserializer is null in prepareSnapshot, since they have ended and have no in-flight data.\n\n## 5. [BLOCKING] Newer input buffers can be written to channel state before older ones\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java:217`\n\n- **Failure:** RemoteInputChannel.requestInflightBuffers sets lastRequestedCheckpointId under the receivedBuffers lock and returns the queued buffers. prepareSnapshot passes them to addInputData only after that lock is released. In between, a new buffer arriving on the netty thread is forwarded to CheckpointBarrierUnaligner.notifyBufferReceived (line 362), which calls addInputData immediately. The writer queue is FIFO and the sequence number is SEQUENCE_NUMBER_UNKNOWN, so nothing restores the order. The newer buffer is persisted before the older ones, and the restored byte stream is out of order with corrupted records.\n- **Fix:** Make taking the queued buffers and enqueuing them to the writer atomic with respect to notifyBufferReceived, for example by doing both under the same lock. Alternatively, pass real sequence numbers and have the writer order buffers by them.\n\n## 6. [BLOCKING] Persisted unconsumed deserializer buffer can contain garbage trailing bytes from stale leftover offsets\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java:210`\n\n- **Failure:** prepareSnapshot now persists getUnconsumedBuffer(). SpillingAdaptiveSpanningRecordDeserializer.getUnconsumedSegment (lines 600-609) always adds leftOverLimit - leftOverStart to the segment size, even when leftOverData is null, and SpanningWrapper.clear() resets only leftOverData. If a channel earlier completed a spanning record with leftover data and a later spanning record is only partly received at the checkpoint, the segment is allocated too large and the leftover write is skipped. The extra trailing bytes are not part of the stream, so the restored channel data is corrupted.\n- **Fix:** Reset leftOverStart and leftOverLimit in SpanningWrapper.clear(), and count the leftover size in getUnconsumedSegment only when leftOverData is not null. Add a test with a leftover followed by a partial spanning record.\n\n## 7. [BLOCKING] Queued events in a subpartition are passed to addOutputData and fail the task\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java:214`\n\n- **Failure:** PipelinedSubpartition.handleAddingBarrier copies every queued BufferConsumer into the in-flight snapshot, events included. prepareInflightDataSnapshot passes requestInflightBufferSnapshot() straight to addOutputData. Under backpressure, a CancelCheckpointMarker broadcast when the previous checkpoint was aborted or subsumed can still be queued when the next unaligned barrier is inserted at the head. ChannelStateWriterImpl.checkBufferType then throws IllegalArgumentException outside the try block in checkpointState, and the task fails.\n- **Fix:** Include only data buffers (isBuffer()) in the in-flight snapshot in PipelinedSubpartition.handleAddingBarrier, or filter events out here and recycle them before calling addOutputData.\n\n## 8. [BLOCKING] Unaligner maps channels of unioned gates with the physical gate index but has offsets only per logical gate\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java:361`\n\n- **Failure:** notifyBufferReceived now also uses getFlattenedChannelIndex, which indexes gateChannelOffsets by the physical gate index from InputChannelInfo. InputProcessorUtil builds the handler with one entry per logical gate, so a one-input task has length 1. With a UnionInputGate, such as stream.union(other), a barrier or in-flight buffer on a physical gate with index above 0 throws ArrayIndexOutOfBoundsException in a one-input task. In two-input tasks with unioned inputs it uses the wrong channel's flag. Checkpoints then fail the task or in-flight data is handled for the wrong channel.\n- **Fix:** Build the offsets per physical gate, keyed by InputGate.getGateIndex(), by expanding UnionInputGates in InputProcessorUtil. Keep them consistent with the flattened indices CheckpointedInputGate uses, and add a test with a unioned input.\n\n## 9. [MAJOR] Unaligned checkpoints with AT_LEAST_ONCE fail the task with ClassCastException\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:286`\n\n- **Failure:** The coordinator's unaligned path is enabled from isUnalignedCheckpointsEnabled() alone. InputProcessorUtil creates a CheckpointBarrierUnaligner only under EXACTLY_ONCE and otherwise a CheckpointBarrierTracker. With unaligned checkpoints enabled by API or cluster configuration together with AT_LEAST_ONCE, the first checkpoint on a task with network inputs reaches CheckpointedInputGate.requestInflightBuffers or getAllBarriersReceivedFuture. Both cast unconditionally to CheckpointBarrierUnaligner, so a ClassCastException fails the task. The Javadoc states the restriction, but nothing enforces it.\n- **Fix:** Use one shared condition (unaligned enabled and mode EXACTLY_ONCE) for both the coordinator and the barrier handler, or validate the combination when the job graph is built. In that case, disable unaligned checkpoints with a warning or reject the job with a clear message.\n\n## 10. [MAJOR] ChannelStateWriter entries leak for failed or expired checkpoints until start() fails the task\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java:171`\n\n- **Failure:** This commit calls ChannelStateWriter.start for every checkpoint (CheckpointBarrierUnaligner.java:401, StreamTask.java:743). ChannelStateWriterImpl removes entries only in abort(id), notifyCheckpointComplete(id) for the exact id, and close(). cleanup() and the AsyncCheckpointRunnable failure path never call abort, and checkpoints that expire at the coordinator or are declined by another task have no local cleanup. After five such checkpoints over the task's lifetime, the next start() fails checkState(results.size() < 5) on the netty or task thread and the task fails.\n- **Fix:** Call channelStateWriter.abort(checkpointId, cause) in cleanup() and in the AsyncCheckpointRunnable failure path. Also drop all entries with a lower id when a newer checkpoint starts or completes, so checkpoints that failed elsewhere are cleaned up too.\n\n## 11. [MAJOR] Channel closing before any barrier is consumed completes the in-flight input snapshot too early, or never\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java:424`\n\n- **Failure:** A local channel delivers its barrier through notifyPriorityEvent, which never counts as consumed. If it then ends while two remote channels are still open, processEndOfPartition skips the abort because numBarrierConsumed == 0. onChannelClosed lowers numOpenChannels while numBarriersReceived still counts the closed channel. The next remote barrier completes allBarriersReceivedFuture and triggers finishInput while the last channel is still storing buffers. The checkpoint can be acknowledged without that data, or the next addInputData kills the channel state writer thread and then fails the task. In the opposite case, the closing channel was the only one without a barrier. Completion is never rechecked, so the async checkpoint thread blocks in channelWrittenFuture.get() until a later abort or shutdown.\n- **Fix:** In processEndOfPartition, also abort when the checkpoint is pending only on the received side. If allBarriersReceivedFuture is not done, call notifyAbort for currentReceivedCheckpointId with CHECKPOINT_DECLINED_INPUT_END_OF_STREAM, clear storeNewBuffers and numBarriersReceived, and cancel the future, regardless of numBarrierConsumed. Do the check and reset under the ThreadSafeUnaligner lock, together with the numOpenChannels decrement.\n\n## 12. [MAJOR] Netty thread calls the closed ChannelStateWriter during cancel or failure and breaks the shared TCP connection for other tasks\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java:362`\n\n- **Failure:** When a task is cancelled or fails while its remote channels still receive data, cancelables.close() closes the ChannelStateWriter before the input gates are released. The registered ThreadSafeUnaligner keeps forwarding to it. The next pre-barrier buffer (addInputData, line 362) or first barrier of a new checkpoint (start, line 401) throws \"unable to send request to worker\" on the netty thread. CreditBasedPartitionRequestClientHandler.channelRead catches it and calls notifyAllChannelsOfErrorAndClose, which errors every input channel on that TCP connection and closes it. Healthy subtasks sharing the connection fail too, including ones in other failover regions.\n- **Fix:** Do not let a closed writer throw into the netty thread. For example, add a closed flag to ThreadSafeUnaligner that makes notifyBufferReceived recycle the buffer and notifyBarrierReceived return. Set it under the same lock before the ChannelStateWriter is closed, on both the cancel() and cleanUpInvoke() paths. Alternatively, have ChannelStateWriterImpl cancel the request and return without throwing once it has been closed regularly.",
+  "review_usage": {
+    "input_tokens": 84,
+    "output_tokens": 106928,
+    "cache_read_input_tokens": 2913826,
+    "cache_creation_input_tokens": 678643,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 50,
+        "outputTokens": 64460,
+        "cacheReadInputTokens": 2024869,
+        "cacheCreationInputTokens": 385369,
+        "webSearchRequests": 0,
+        "costUSD": 2.3886629,
+        "thinkingTokens": 31332,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 385369
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 42468,
+        "cacheReadInputTokens": 888957,
+        "cacheCreationInputTokens": 293274,
+        "webSearchRequests": 0,
+        "costUSD": 3.3734794,
+        "thinkingTokens": 14831,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 293274
+      }
+    },
+    "reported_cost_usd": 5.7621423,
+    "estimated_cost_usd": null,
+    "duration_s": 435.288
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "On EndOfPartitionEvent, processBufferOrEvent calls releaseDeserializer, which sets recordDeserializers[channelIndex] to null. The new prepareSnapshot loop calls recordDeserializers[channelIndex].getUnconsumedBuffer() for every channel without a null check.",
+    "reasoning": "Finding #4 states the ground-truth bug exactly. It names StreamTaskNetworkInput.prepareSnapshot, says the deserializer is released and set to null on EndOfPartitionEvent, identifies the missing null check, and describes the resulting NullPointerException when a later checkpoint is snapshotted. It also proposes the right fix, which is to skip null deserializers.\n\nThe review raises 12 distinct findings. The other 11 each give a concrete failure mechanism about data loss, ordering, task failure or leaks. I could not verify them against the code from the text alone. None is stylistic or pedantic. Findings that depend on narrow timing or edge conditions, such as the stale leftover offsets or the netty-thread closed-writer case, are somewhat more speculative, and I count one of them as likely noise.",
+    "total_findings": 12,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 549,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 6204,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 549,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 6204,
+          "webSearchRequests": 0,
+          "costUSD": 0.0305881,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 6204,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0305881,
+      "estimated_cost_usd": null,
+      "duration_s": 4.055
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "9a6772104c3d",
+  "scoring_hash": "81e6dea89f38",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointBarrierUnaligner constructor / ThreadSafeUnaligner constructor",
+            "checked": "Writer is injected and null-checked. Gate layout from InputProcessorUtil checked against InputChannelInfo.gateIdx: they mismatch for union gates."
+          },
+          {
+            "location": "ThreadSafeUnaligner.notifyBufferReceived",
+            "checked": "Buffer ownership goes to the writer, which recycles. Ordering against the task-thread drain in RemoteInputChannel.requestInflightBuffers checked."
+          },
+          {
+            "location": "ThreadSafeUnaligner.handleNewCheckpoint (writer.start)",
+            "checked": "start/abort/notifyCheckpointComplete lifecycle and the maxCheckpoints=5 limit."
+          },
+          {
+            "location": "CheckpointedInputGate.getAllBarriersReceivedFuture",
+            "checked": "Cast to Unaligner against createCheckpointBarrierHandler modes. The sibling requestInflightBuffers was checked for the channel offset."
+          },
+          {
+            "location": "InputProcessorUtil (both factories and handler creation)",
+            "checked": "Writer is passed in the right argument order. AT_LEAST_ONCE with the unaligned flag and the two-input offset checked."
+          },
+          {
+            "location": "StreamInputProcessor / StreamTaskInput.prepareSnapshot interfaces",
+            "checked": "All implementers in main code override it."
+          },
+          {
+            "location": "StreamMultipleInputProcessor.prepareSnapshot and InputProcessor.prepareSnapshot",
+            "checked": "Fans out to all inputs and combines with allOf."
+          },
+          {
+            "location": "StreamOneInputProcessor / StreamTwoInputProcessor.prepareSnapshot",
+            "checked": "Plain delegation; both inputs covered."
+          },
+          {
+            "location": "StreamTaskNetworkInput.prepareSnapshot",
+            "checked": "Released deserializers, partial-record extraction, channel index space, and buffer types."
+          },
+          {
+            "location": "StreamTaskSourceInput.prepareSnapshot",
+            "checked": "A completed future is correct because it has no network input."
+          },
+          {
+            "location": "AsyncCheckpointRunnable constructor and run",
+            "checked": "Waits on the written future before reporting; an exceptional future declines the checkpoint."
+          },
+          {
+            "location": "MultipleInput / OneInput / TwoInputStreamTask",
+            "checked": "Writer comes from the coordinator, which is constructed before init()."
+          },
+          {
+            "location": "StreamTask constructor, prepareInputSnapshot, getChannelStateWriter",
+            "checked": "Flag comes from StreamConfig regardless of checkpoint mode. A null inputProcessor is handled."
+          },
+          {
+            "location": "StreamTask.triggerCheckpoint (writer.start)",
+            "checked": "Only source-triggered path; NO_OP when the feature is disabled."
+          },
+          {
+            "location": "StreamTask.notifyCheckpointComplete",
+            "checked": "Removes only the completed id from writer results."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl constructor and openChannelStateWriter",
+            "checked": "Writer is opened after checkpointStorage is set, and is registered for closing."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl.checkpointState",
+            "checked": "Priority broadcast and the new step 3 are outside the try block; savepoint behaviour checked."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl.prepareInflightDataSnapshot",
+            "checked": "Subpartition implementations, buffer types in the queue, and local channels."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl.finishAndReportAsync",
+            "checked": "Result lookup compared with takeSnapshotSync's CHECKPOINT-only condition."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Second input of a two-input task checks the wrong channel's in-flight flag",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointedInputGate.java",
+            "line": 180,
+            "trigger": "A two-input or multiple-input task with unaligned checkpoints. Input 1 channel 0 has consumed the barrier, and input 2 channel 0 has not and holds queued buffers.",
+            "wrong_behavior": "hasInflightData(checkpointId, channelIndex) omits channelIndexOffset and reads input 1's flag. Input 2's queued buffers are not persisted and are lost on recovery. The reverse case can also capture post-barrier data.",
+            "evidence": "CheckpointedInputGate.java:179-184 passes the local index, while :143 and :158 use offsetChannelIndex. InputProcessorUtil.java:112-116 assigns offsets. StreamTaskNetworkInput.java:221 is the new (first) caller.",
+            "confidence": 0.95
+          },
+          {
+            "title": "prepareSnapshot throws NPE once any input channel has reached EndOfPartition",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "A bounded upstream subtask finishes, so releaseDeserializer sets recordDeserializers[i] = null, and then a checkpoint runs.",
+            "wrong_behavior": "recordDeserializers[channelIndex].getUnconsumedBuffer() throws NPE. prepareInflightDataSnapshot is outside the try/cleanup in checkpointState, so the task fails instead of declining.",
+            "evidence": "StreamTaskNetworkInput.java:206-215 has no null check; releaseDeserializer at :237-248 sets null; SubtaskCheckpointCoordinatorImpl.java:155-157.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Savepoints drop in-flight data when unaligned checkpoints are enabled",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 150,
+            "trigger": "Unaligned checkpoints are enabled and a savepoint or synchronous savepoint (stop-with-savepoint) is taken with buffered data.",
+            "wrong_behavior": "The barrier is sent as a priority event and overtakes data, and in-flight buffers are written. takeSnapshotSync attaches ChannelStateWriteResult.EMPTY for any non-CHECKPOINT type, so the handles are never referenced. The savepoint completes without the overtaken records, and restore loses them.",
+            "evidence": "SubtaskCheckpointCoordinatorImpl.java:150-157 does not check the checkpoint type; :258-260 uses EMPTY for savepoints; :226-230 still waits for the real write.",
+            "confidence": 0.85
+          },
+          {
+            "title": "AT_LEAST_ONCE with the unaligned flag fails with ClassCastException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 286,
+            "trigger": "enableUnalignedCheckpoints() together with CheckpointingMode.AT_LEAST_ONCE, then the first checkpoint on a non-source task.",
+            "wrong_behavior": "The coordinator enables the unaligned path from the flag alone, while InputProcessorUtil builds a CheckpointBarrierTracker. requestInflightBuffers casts it to CheckpointBarrierUnaligner and throws ClassCastException, failing the task. The writer was also never started for this id.",
+            "evidence": "StreamTask.java:286; InputProcessorUtil.java:146-147; CheckpointedInputGate.java:180,188; StreamingJobGraphGenerator.java:520 sets the flag; no validation was found in CheckpointConfig.java:397-398.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Writer results are only removed on completion or abort, so checkpoint 6 can fail permanently",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 883,
+            "trigger": "Five checkpoints that are started but never confirmed to this task and not aborted locally: expired at the coordinator, declined by another task, a sync-phase decline, or a lost or skipped completion notification.",
+            "wrong_behavior": "ChannelStateWriterImpl.results keeps each entry. The sixth start() fails checkState(results.size() < 5). It is thrown on the netty thread from handleNewCheckpoint or from triggerCheckpoint, and every later checkpoint fails.",
+            "evidence": "ChannelStateWriterImpl.java:56, 94-95, 133, 145-147 (removes only that id); SubtaskCheckpointCoordinatorImpl.cleanup:171-204 never calls abort.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Output snapshot passes events to addOutputData, which rejects non-buffers",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 214,
+            "trigger": "A backpressured subpartition queue holds an event, such as a CancelCheckpointMarker from an aborted checkpoint, when the next priority barrier is added.",
+            "wrong_behavior": "handleAddingBarrier copies every queued BufferConsumer, events included. checkBufferType throws IllegalArgumentException, which is outside the try block, so the task fails.",
+            "evidence": "PipelinedSubpartition.java:168-171 has no isBuffer filter; ChannelStateWriterImpl.java:173-188; the input side does filter (RemoteInputChannel.java:229).",
+            "confidence": 0.85
+          },
+          {
+            "title": "Local channels: priority barrier overtakes queued output that is never persisted",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 150,
+            "trigger": "Unaligned checkpoints with a local downstream consumer (readView is set) and buffers still queued in the PipelinedSubpartition.",
+            "wrong_behavior": "notifyPriorityEvent returns true, so add() returns before handleAddingBarrier and inflightBufferSnapshot stays empty. The downstream LocalInputChannel returns no in-flight buffers. The queued records are consumed after the downstream snapshot and are in neither state, so they are lost on recovery.",
+            "evidence": "PipelinedSubpartition.java:119-123; LocalInputChannel.java:276-294; InputChannel.java:148-150. The commit turns the priority flag on at SubtaskCheckpointCoordinatorImpl.java:152.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Union input gates index out of bounds in the unaligner",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 361,
+            "trigger": "A one-input operator with a union of two streams (gate indices 0 and 1), with a remote buffer or barrier arriving from gate 1.",
+            "wrong_behavior": "The handler is built with a single 'gate' holding the union's total channel count, while channelInfo carries the real gateIdx. gateChannelOffsets[1] throws ArrayIndexOutOfBoundsException. Two-input tasks with unioned inputs, or gate order differing from input order, map to wrong flags. The indexing predates this commit, which now also uses it for buffers.",
+            "evidence": "InputProcessorUtil.java:56 passes IntStream.of(total); InputChannel.java:99 uses inputGate.getGateIndex(); CheckpointBarrierUnaligner.java:289-290.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Newer netty buffers can be written before older queued buffers of the same channel",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 217,
+            "trigger": "requestInflightBuffers releases the receivedBuffers lock after setting lastRequestedCheckpointId. A netty buffer then arrives and notifyBufferReceived enqueues it before the task thread calls addInputData with the older list.",
+            "wrong_behavior": "The channel state holds that channel's buffers out of order, so restored spanning records are corrupted.",
+            "evidence": "RemoteInputChannel.java:220-237 and 567-590; StreamTaskNetworkInput.java:217-221; ChannelStateWriteRequestExecutorImpl uses a FIFO deque.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Partial-record snapshot can append garbage bytes from a stale leftOver range",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/api/serialization/SpillingAdaptiveSpanningRecordDeserializer.java",
+            "line": 600,
+            "trigger": "A channel previously had a spanning record with leftover data (leftOverStart/Limit set, then clear() nulls only leftOverData). A later partial record is pending at checkpoint time.",
+            "wrong_behavior": "leftOverSize is computed from the stale fields even though leftOverData is null. The persisted segment gets trailing zero bytes, which corrupts the restored stream. This commit is the first production caller.",
+            "evidence": "SpillingAdaptiveSpanningRecordDeserializer.java:600-609 and clear() at 633-640; called from StreamTaskNetworkInput.java:210.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Checkpoint fails the task while a spanning record over the spill threshold is pending",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "A record larger than THRESHOLD_FOR_SPILLING is partially received when an unaligned checkpoint is taken.",
+            "wrong_behavior": "getUnconsumedBuffer throws UnsupportedOperationException outside the decline path, so the task fails instead of declining the checkpoint, and large-record jobs can restart repeatedly.",
+            "evidence": "SpillingAdaptiveSpanningRecordDeserializer.java:596-598; SubtaskCheckpointCoordinatorImpl.java:155-157 is outside the try block.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Writer not yet available when input gates are created",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 306,
+            "reason": "subtaskCheckpointCoordinator is assigned in the StreamTask constructor (:278), and the gates are created later in init()."
+          },
+          {
+            "title": "Source tasks calling start() twice for one checkpoint",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 743,
+            "reason": "Source tasks have no CheckpointBarrierUnaligner (their inputProcessor is null or a StreamTaskSourceInput), so only triggerCheckpoint calls start."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 17739,
+        "cache_read_input_tokens": 499475,
+        "cache_creation_input_tokens": 117655,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 17739,
+            "cacheReadInputTokens": 499475,
+            "cacheCreationInputTokens": 117655,
+            "webSearchRequests": 0,
+            "costUSD": 0.6979854999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7215,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 117655,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6979854999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 108.221
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointBarrierUnaligner constructor",
+            "checked": "Writer is null-checked and passed into ThreadSafeUnaligner; channelInfos and gate offsets are sized from the gates passed in."
+          },
+          {
+            "location": "ThreadSafeUnaligner constructor",
+            "checked": "Plain field assignment."
+          },
+          {
+            "location": "ThreadSafeUnaligner.notifyBufferReceived",
+            "checked": "Netty thread; ordering against the task-thread snapshot, gate index, ownership and use after close."
+          },
+          {
+            "location": "ThreadSafeUnaligner.handleNewCheckpoint",
+            "checked": "writer.start is called before the checkpoint mail is posted; result map limit, subsumption and abort."
+          },
+          {
+            "location": "CheckpointedInputGate.getAllBarriersReceivedFuture",
+            "checked": "Cast to the unaligner, future completion, end of partition and cancellation."
+          },
+          {
+            "location": "InputProcessorUtil (all three methods)",
+            "checked": "Writer plumbing; the choice of handler by checkpoint mode against the unaligned flag."
+          },
+          {
+            "location": "StreamInputProcessor / StreamTaskInput interfaces",
+            "checked": "Declarations only."
+          },
+          {
+            "location": "StreamMultipleInputProcessor.prepareSnapshot and InputProcessor.prepareSnapshot",
+            "checked": "Iterates all inputs and combines with allOf; relies on StreamTaskNetworkInput."
+          },
+          {
+            "location": "StreamOneInputProcessor.prepareSnapshot",
+            "checked": "Delegates."
+          },
+          {
+            "location": "StreamTaskNetworkInput.prepareSnapshot",
+            "checked": "Released deserializers, gate-relative indices, order of data, spanning and spilled records."
+          },
+          {
+            "location": "StreamTaskSourceInput.prepareSnapshot",
+            "checked": "Returns a completed future."
+          },
+          {
+            "location": "StreamTwoInputProcessor.prepareSnapshot",
+            "checked": "allOf over both inputs; shared handler future."
+          },
+          {
+            "location": "AsyncCheckpointRunnable constructor and run",
+            "checked": "Waiting on the channel future: failure, cancellation and a future that never completes."
+          },
+          {
+            "location": "MultipleInputStreamTask / OneInputStreamTask / TwoInputStreamTask",
+            "checked": "getChannelStateWriter is available because the coordinator is built in the StreamTask constructor."
+          },
+          {
+            "location": "StreamTask constructor, prepareInputSnapshot, getChannelStateWriter",
+            "checked": "A null inputProcessor gives a completed future; the flag does not consider the checkpoint mode."
+          },
+          {
+            "location": "StreamTask.triggerCheckpoint",
+            "checked": "writer.start for source triggers, savepoints and a task that is not running."
+          },
+          {
+            "location": "StreamTask.notifyCheckpointComplete",
+            "checked": "Only removes the exact checkpoint id from the writer results."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl constructor, openChannelStateWriter",
+            "checked": "Writer lifecycle and registration as closeable."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl.checkpointState",
+            "checked": "Priority broadcast and snapshot step placed outside the try/cleanup block."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl.prepareInflightDataSnapshot",
+            "checked": "Output snapshot contents, local channels, events, finishInput callback thread, failure path."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl.finishAndReportAsync",
+            "checked": "getWriteResult after abort or for a checkpoint never started; savepoints."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "prepareSnapshot NPEs on a channel that already sent EndOfPartition",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "Unaligned checkpoints are enabled, one input channel has delivered EndOfPartitionEvent (a bounded or finished upstream subtask), and a checkpoint is then taken while other channels are still open.",
+            "wrong_behavior": "recordDeserializers[channelIndex] is null, so getUnconsumedBuffer() throws NullPointerException on the task thread. The call is outside the try/cleanup in checkpointState, so the task fails.",
+            "evidence": "StreamTaskNetworkInput.java releaseDeserializer sets recordDeserializers[channelIndex] = null and processBufferOrEvent calls it on EndOfPartitionEvent. The new loop at lines 206-211 has no null check.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Priority barrier to a local channel skips the output snapshot, losing in-flight data",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 152,
+            "trigger": "Unaligned checkpoint where the downstream consumer is a LocalInputChannel and the upstream PipelinedSubpartition still has queued data buffers when the barrier is broadcast as a priority event.",
+            "wrong_behavior": "The barrier overtakes the queued buffers, but neither side persists them. On restore those pre-barrier records are lost.",
+            "evidence": "PipelinedSubpartition.add (around line 120) returns early when readView.notifyPriorityEvent returns true, so handleAddingBarrier never copies the queue into inflightBufferSnapshot. LocalInputChannel.notifyPriorityEvent (lines 275-294) returns true. LocalInputChannel does not override requestInflightBuffers (InputChannel.java:148 returns an empty list) and never calls notifyBufferReceived.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Netty-thread buffers can be written to channel state before older buffers",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 362,
+            "trigger": "The task thread calls requestInflightBuffers (which sets lastRequestedCheckpointId) and, before it calls addInputData with the returned list, the netty thread receives a new buffer on that channel and calls notifyBufferReceived.",
+            "wrong_behavior": "The newer buffer is enqueued ahead of the deserializer remainder and older queued buffers. The channel state holds them out of order, so restored records are reordered and spanning records are corrupted.",
+            "evidence": "RemoteInputChannel.requestInflightBuffers releases the receivedBuffers lock before returning. onBuffer forwards once receivedCheckpointId < lastRequestedCheckpointId and calls the listener outside that lock. StreamTaskNetworkInput.java:218-222 enqueues only after the request returns, and the unaligner monitor is not held across the two steps.",
+            "confidence": 0.8
+          },
+          {
+            "title": "In-flight check uses the gate-local channel index on the second and later gates",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointedInputGate.java",
+            "line": 180,
+            "trigger": "Two-input or multiple-input task where the barrier has already been consumed on some channel of gate 0 but not on the same-numbered channel of gate 1 (or the reverse) when prepareSnapshot runs.",
+            "wrong_behavior": "hasInflightData reads another channel's flag. Gate 1's in-flight buffers can be skipped (data loss), or post-barrier buffers can be persisted (duplicates).",
+            "evidence": "requestInflightBuffers passes channelIndex to hasInflightData without offsetChannelIndex(), whereas processBarrier records flags under offsetChannelIndex(...). StreamTaskNetworkInput.prepareSnapshot passes gate-local indices. This method is existing code that the commit newly calls.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Writer results for checkpoints never confirmed accumulate until start() throws",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 401,
+            "trigger": "Five checkpoints that this task started but that never reach notifyCheckpointComplete or a local abort, for example expired at the coordinator, declined by another task, a failed sync snapshot here, or a lost notification.",
+            "wrong_behavior": "ChannelStateWriterImpl.start fails checkState(results.size() < 5) on the netty or task thread. Every later checkpoint fails and the connection or task errors.",
+            "evidence": "ChannelStateWriterImpl removes entries only in abort() and in notifyCheckpointComplete(exactId); DEFAULT_MAX_CHECKPOINTS = 5. SubtaskCheckpointCoordinatorImpl.cleanup() does not call channelStateWriter.abort. This commit is the first to enable the writer.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Output snapshot passes queued events to addOutputData, which rejects them",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 214,
+            "trigger": "Under backpressure a CancelCheckpointMarker (or an earlier event) is still queued in a PipelinedSubpartition when the next unaligned barrier is inserted at the head.",
+            "wrong_behavior": "checkBufferType throws IllegalArgumentException on the task thread, outside the try/cleanup, and the task fails. Snapshots of later subpartitions are left unrecycled.",
+            "evidence": "PipelinedSubpartition.handleAddingBarrier copies every BufferConsumer, events included, into inflightBufferSnapshot. ChannelStateWriterImpl.checkBufferType requires buffer.isBuffer(). abortCheckpointOnBarrier broadcasts CancelCheckpointMarker non-priority, so it can sit in the queue.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Early or missing completion of allBarriersReceivedFuture when a channel closes",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 362,
+            "trigger": "A channel closes during an unaligned checkpoint. Case (a): it had already delivered the barrier, so numOpenChannels drops while numBarriersReceived still counts it. Case (b): it was the only one missing and no barrier is consumed yet.",
+            "wrong_behavior": "(a) The next barrier completes the future while another channel is still storing, finishInput runs, and a later addInputData hits checkState(!allInputsReceived), which kills the writer thread for good. (b) The future never completes, finishInput is never called, and the async checkpoint blocks on channelWrittenFuture.get() until timeout.",
+            "evidence": "onChannelClosed only decrements numOpenChannels; completion is tested only by equality in notifyBarrierReceived. ChannelStateCheckpointWriter.write checks the precondition and ChannelStateWriteRequestExecutorImpl.loop exits on any exception. prepareInflightDataSnapshot now ties finishInput to this future.",
+            "confidence": 0.6
+          },
+          {
+            "title": "In-flight data of savepoints is written but left out of the savepoint",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 155,
+            "trigger": "A savepoint (or stop-with-savepoint) on a job with unaligned checkpoints enabled while channels hold in-flight data.",
+            "wrong_behavior": "The barrier overtakes data and the data is spilled, but takeSnapshotSync uses ChannelStateWriteResult.EMPTY for non-CHECKPOINT types. Restoring from the savepoint loses records, and the spilled file is never referenced.",
+            "evidence": "checkpointState broadcasts priority barriers and calls prepareInflightDataSnapshot for any checkpoint type; SubtaskCheckpointCoordinatorImpl.java:258-260 selects EMPTY for savepoints.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Unaligned flag with AT_LEAST_ONCE mode breaks every checkpoint",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 286,
+            "trigger": "enableUnalignedCheckpoints(true) together with CheckpointingMode.AT_LEAST_ONCE.",
+            "wrong_behavior": "InputProcessorUtil builds a CheckpointBarrierTracker, which never calls writer.start, while the coordinator is in unaligned mode. prepareSnapshot then casts the tracker to CheckpointBarrierUnaligner (ClassCastException), and the task fails on its first checkpoint.",
+            "evidence": "The coordinator flag is configuration.isUnalignedCheckpointsEnabled() alone. InputProcessorUtil uses the unaligner only under EXACTLY_ONCE. CheckpointedInputGate casts unconditionally. StreamingJobGraphGenerator:520 sets the flag without checking the mode.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Spanning-record snapshot can append stale garbage bytes",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "A deserializer earlier had a spanning record with leftover data, and is now holding a new partial spanning record with no leftover when the checkpoint runs.",
+            "wrong_behavior": "The persisted unconsumed segment is oversized by the stale leftOverLimit - leftOverStart and padded with zero bytes. The restored record stream is corrupted.",
+            "evidence": "SpillingAdaptiveSpanningRecordDeserializer SpanningWrapper.clear() nulls leftOverData but keeps leftOverStart and leftOverLimit. getUnconsumedSegment (lines 599-608) adds leftOverSize to unconsumedSize even when leftOverData is null. The commit is the caller that persists this.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Records above the spilling threshold make the checkpoint fail the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "A checkpoint while a deserializer is part way through a record larger than THRESHOLD_FOR_SPILLING.",
+            "wrong_behavior": "UnsupportedOperationException propagates from checkpointState, outside cleanup, and fails the task instead of declining the checkpoint. The job can fail repeatedly.",
+            "evidence": "SpillingAdaptiveSpanningRecordDeserializer.getUnconsumedSegment throws for recordLength > THRESHOLD_FOR_SPILLING. prepareInflightDataSnapshot is called before the try block at SubtaskCheckpointCoordinatorImpl.java:163.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Per-buffer gate index does not match the handler's gate numbering for union gates",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 361,
+            "trigger": "A OneInput task with several input gates (UnionInputGate), or a two-input task with unioned inputs, under unaligned checkpoints, with a buffer arriving on netty.",
+            "wrong_behavior": "getFlattenedChannelIndex indexes gateChannelOffsets with the underlying SingleInputGate's gateIndex, giving ArrayIndexOutOfBoundsException (the buffer also leaks) or a wrong channel's flag.",
+            "evidence": "InputChannel.java:99 builds InputChannelInfo(inputGate.getGateIndex(), channelIndex). InputProcessorUtil passes IntStream.of(inputGate.getNumberOfInputChannels()), a single entry for a union gate. Barrier notification already did this; the commit adds it to every buffer and to state handles.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Cancellation before the queued checkpoint mail runs leads to 'write result not found'",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 259,
+            "trigger": "The netty thread starts checkpoint N and posts the notifyCheckpoint mail. The task thread processes a CancelCheckpointMarker for N from another channel before the mail runs, so abort removes the result.",
+            "wrong_behavior": "The mail still runs performCheckpoint, and getWriteResult(N) throws IllegalArgumentException, failing the task.",
+            "evidence": "abortCheckpointOnBarrier calls channelStateWriter.abort, which does results.remove. getWriteResult uses checkArgument(result != null). No check skips an already aborted id in the posted mail.",
+            "confidence": 0.45
+          },
+          {
+            "title": "Netty threads can use the writer after it is closed on cancel",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 362,
+            "trigger": "A task is cancelled during an unaligned checkpoint. cancelables.close() closes the ChannelStateWriter while input channels are still receiving and the listener is still registered.",
+            "wrong_behavior": "addInputData or start throws RuntimeException or IllegalStateException on the netty thread, which can error the shared connection's channels.",
+            "evidence": "ChannelStateWriterImpl.enqueue rethrows when the executor is not running. cleanUpInvoke closes cancelables before cleanup() closes the inputs, and the listener is never unregistered.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Source tasks have no input processor, so finishInput might never be called",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 298,
+            "reason": "prepareInputSnapshot returns a completed future when inputProcessor is null, and StreamTaskSourceInput returns a completed future, so thenAccept runs at once."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 22270,
+        "cache_read_input_tokens": 670223,
+        "cache_creation_input_tokens": 142039,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 22270,
+            "cacheReadInputTokens": 670223,
+            "cacheCreationInputTokens": 142039,
+            "webSearchRequests": 0,
+            "costUSD": 0.8579103,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 11681,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 142039,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8579103,
+        "estimated_cost_usd": null,
+        "duration_s": 140.417
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointBarrierUnaligner constructor / ThreadSafeUnaligner constructor",
+            "checked": "Writer is null-checked and stored; flattened channel layout has one entry per logical gate (see the gate-index concern)."
+          },
+          {
+            "location": "ThreadSafeUnaligner.notifyBufferReceived",
+            "checked": "Traced store and recycle branches, gate-index mapping and ordering against the task-thread writes."
+          },
+          {
+            "location": "ThreadSafeUnaligner.handleNewCheckpoint (writer.start)",
+            "checked": "start precedes any add for the id; traced subsumption and abort, and the result-map limit of 5."
+          },
+          {
+            "location": "CheckpointedInputGate.getAllBarriersReceivedFuture",
+            "checked": "Unchecked cast to the unaligner, older/newer/current ids, and completion when channels close; the neighbouring requestInflightBuffers offset."
+          },
+          {
+            "location": "InputProcessorUtil factory changes",
+            "checked": "Writer is threaded through correctly; AT_LEAST_ONCE builds a Tracker even with unaligned enabled; listener registration."
+          },
+          {
+            "location": "StreamInputProcessor / StreamTaskInput interfaces",
+            "checked": "Signatures only."
+          },
+          {
+            "location": "StreamMultipleInputProcessor.prepareSnapshot and InputProcessor.prepareSnapshot",
+            "checked": "Loop bounds and allOf over every input."
+          },
+          {
+            "location": "StreamOneInputProcessor / StreamTwoInputProcessor.prepareSnapshot",
+            "checked": "Delegation to all inputs; shared barrier future is fine."
+          },
+          {
+            "location": "StreamTaskNetworkInput.prepareSnapshot",
+            "checked": "Released deserializers, partial and spanning records, buffer ownership, channel infos and write order."
+          },
+          {
+            "location": "StreamTaskSourceInput.prepareSnapshot",
+            "checked": "Returns a completed future; there are no channels."
+          },
+          {
+            "location": "AsyncCheckpointRunnable constructor and run",
+            "checked": "The future is awaited before acknowledgement; failures go to decline; traced paths where it never completes."
+          },
+          {
+            "location": "MultipleInput/OneInput/TwoInput StreamTask",
+            "checked": "Pass the coordinator's writer, which is built in the StreamTask constructor before init."
+          },
+          {
+            "location": "StreamTask constructor, prepareInputSnapshot, getChannelStateWriter",
+            "checked": "Flag and method reference; null inputProcessor for legacy sources."
+          },
+          {
+            "location": "StreamTask.triggerCheckpoint (start)",
+            "checked": "NO_OP when aligned; source tasks start before getWriteResult."
+          },
+          {
+            "location": "StreamTask.notifyCheckpointComplete",
+            "checked": "Removes only the completed id from the results map."
+          },
+          {
+            "location": "SubtaskCheckpointCoordinatorImpl constructor and openChannelStateWriter",
+            "checked": "Initialization order and NO_OP selection."
+          },
+          {
+            "location": "checkpointState (priority broadcast and prepare step)",
+            "checked": "Local versus remote consumer behaviour on priority events; exceptions escape the try block."
+          },
+          {
+            "location": "prepareInflightDataSnapshot",
+            "checked": "Input future chaining, output snapshot buffer types, subpartition implementations."
+          },
+          {
+            "location": "finishAndReportAsync",
+            "checked": "getWriteResult preconditions and allOf of both handle futures."
+          },
+          {
+            "location": "Test changes",
+            "checked": "Stubs only; not production code."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "prepareSnapshot throws NPE once any input channel has reached EndOfPartition",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "Unaligned checkpoints are on, one upstream subtask finishes (bounded source or finite side input) while others keep running, then a checkpoint is taken.",
+            "wrong_behavior": "recordDeserializers[channelIndex] is null, so getUnconsumedBuffer() throws a NullPointerException on the task thread. The call is outside checkpointState's try block, so the task fails.",
+            "evidence": "releaseDeserializer sets recordDeserializers[channelIndex] = null (StreamTaskNetworkInput.java:247), called on EndOfPartitionEvent (:185). The loop at :206-210 dereferences every index without a null check.",
+            "confidence": 0.97
+          },
+          {
+            "title": "In-flight output to local consumers is never persisted",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 218,
+            "trigger": "The downstream subtask is in the same TaskManager (LocalInputChannel), and data is queued in the upstream PipelinedSubpartition when the priority barrier is broadcast.",
+            "wrong_behavior": "The barrier overtakes the queued buffers, but the upstream snapshot for that subpartition is empty. The downstream does not persist them either, so they are lost on restore.",
+            "evidence": "PipelinedSubpartition.add (PipelinedSubpartition.java:119-122) returns early when readView.notifyPriorityEvent is true, skipping handleAddingBarrier which fills inflightBufferSnapshot. LocalInputChannel.notifyPriorityEvent (:276-293) returns true once the listener is set. InputChannel.requestInflightBuffers (InputChannel.java:148-150) returns an empty list and LocalInputChannel does not override it; it also never calls notifyBufferReceived.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Output snapshot containing a queued event makes addOutputData throw",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 214,
+            "trigger": "A remote consumer is backpressured and the subpartition queue still holds an event when the next barrier is inserted, such as the previous checkpoint's barrier or a CancelCheckpointMarker.",
+            "wrong_behavior": "checkBufferType raises IllegalArgumentException. It propagates from checkpointState on the task thread and fails the task.",
+            "evidence": "PipelinedSubpartition.handleAddingBarrier (:168-172) copies every BufferConsumer, events included, into inflightBufferSnapshot. ChannelStateWriterImpl.checkBufferType (:177-187) requires buffer.isBuffer() for each element. The input side filters events (RemoteInputChannel.java:229); the output side does not.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Input buffers can be written out of order (task thread vs netty thread)",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 217,
+            "trigger": "A new buffer arrives on a remote channel after requestInflightBuffers releases the receivedBuffers lock and before the task thread calls addInputData for the older queued buffers.",
+            "wrong_behavior": "The netty thread enqueues the newer buffer through notifyBufferReceived first. The channel state then holds the newer bytes before the older ones, and recovery deserializes a corrupted stream.",
+            "evidence": "RemoteInputChannel.requestInflightBuffers sets lastRequestedCheckpointId inside the lock and returns (:220-237). onBuffer then retains and calls notifyBufferReceived (:567-590), which calls writer.addInputData (CheckpointBarrierUnaligner.java:362). The older buffers are enqueued only afterwards (StreamTaskNetworkInput.java:217-221), and no common lock spans both.",
+            "confidence": 0.85
+          },
+          {
+            "title": "requestInflightBuffers ignores channelIndexOffset for the second input gate",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointedInputGate.java",
+            "line": 180,
+            "trigger": "Two-input or multiple-input task: the unaligner is shared, and channel i of gate 2 is checked after the barrier on channel i of gate 1 has been consumed (or the reverse).",
+            "wrong_behavior": "hasInflightData reads gate 1's flag. Gate 2's queued buffers are skipped and lost on restore, or buffers are requested when the barrier was already consumed.",
+            "evidence": "requestInflightBuffers passes the raw channelIndex to hasInflightData, while processBarrier sets flags using offsetChannelIndex(...) (CheckpointedInputGate.java:158, :192). This commit's prepareSnapshot is the new caller (StreamTaskNetworkInput.java:221).",
+            "confidence": 0.95
+          },
+          {
+            "title": "ChannelStateWriter results of failed or expired checkpoints are never removed, hitting the limit of 5",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 401,
+            "trigger": "Five checkpoints on one task are never confirmed complete and never aborted through a barrier: for example they expire at the coordinator, another task declines them, or the async or sync part fails.",
+            "wrong_behavior": "The next writer.start fails checkState(results.size() < maxCheckpoints). This happens on the netty thread (or in triggerCheckpoint for sources) and the task fails.",
+            "evidence": "ChannelStateWriterImpl.start (:94-95) enforces DEFAULT_MAX_CHECKPOINTS = 5. results entries are removed only in abort (:133) and notifyCheckpointComplete (:146). SubtaskCheckpointCoordinatorImpl.cleanup (:171-204) and AsyncCheckpointRunnable failure handling call neither.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Unaligned flag with AT_LEAST_ONCE mode causes ClassCastException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 286,
+            "trigger": "CheckpointingMode.AT_LEAST_ONCE together with enableUnalignedCheckpoints(), on a task with network inputs.",
+            "wrong_behavior": "The coordinator treats unaligned as on and calls prepareSnapshot, but the barrier handler is a CheckpointBarrierTracker. The cast to CheckpointBarrierUnaligner throws and the task fails on its first checkpoint.",
+            "evidence": "InputProcessorUtil (:136-147) creates the unaligner only under EXACTLY_ONCE. CheckpointedInputGate.java:180 and :188 cast unconditionally. StreamTask passes configuration.isUnalignedCheckpointsEnabled() without checking the mode, and CheckpointConfig.enableUnalignedCheckpoints (:397-399) does not validate it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Stale leftover size is appended to the unconsumed bytes of a later spanning record",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/api/serialization/SpillingAdaptiveSpanningRecordDeserializer.java",
+            "line": 600,
+            "trigger": "A channel has had one spanning record that completed with leftover data, and a checkpoint happens while a later spanning record is only partly received.",
+            "wrong_behavior": "unconsumedSize includes the old leftOverLimit - leftOverStart, so the persisted buffer has that many trailing zero bytes. On restore they are read as record data and the stream is corrupted.",
+            "evidence": "SpanningWrapper.clear (:633-640) nulls leftOverData but does not reset leftOverStart or leftOverLimit. getUnconsumedSegment (:600-609) adds leftOverSize unconditionally and creates a segment of that size. This commit newly calls it from prepareSnapshot (StreamTaskNetworkInput.java:210).",
+            "confidence": 0.9
+          },
+          {
+            "title": "Gate index mismatch with union inputs makes notifyBufferReceived write to or index the wrong channel",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 361,
+            "trigger": "A logical input is a UnionInputGate of several physical gates (e.g. union() of two streams) and a remote buffer arrives.",
+            "wrong_behavior": "channelInfo carries the physical gate index, but gateChannelOffsets has one entry per logical gate. This gives ArrayIndexOutOfBoundsException on the netty thread, or the wrong storeNewBuffers slot in two-input tasks.",
+            "evidence": "InputChannel.java:99 builds InputChannelInfo(inputGate.getGateIndex(), ...). UnionInputGate registers the listener on every child gate (:311-314). InputProcessorUtil passes one channel count per logical gate. getFlattenedChannelIndex (:289-291) indexes by gate index. The barrier path had the same mapping before; this commit adds it to every data buffer.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Union gate's cached channel array can return a stale UnknownInputChannel, silently skipping its in-flight buffers",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 207,
+            "trigger": "A UnionInputGate is built while a channel is still unknown, and the channel is later replaced by updateInputChannel.",
+            "wrong_behavior": "getChannel returns the old object, while requestInflightBuffers goes through inputGate.getChannel(i), so the default empty list is returned and queued data is not persisted.",
+            "evidence": "UnionInputGate.java:109-111 copies the channel references at construction and getChannel returns from that copy (:142). InputChannel.requestInflightBuffers default returns empty. Open step: whether unknown channels occur in streaming deployments that use unaligned checkpoints.",
+            "confidence": 0.3
+          },
+          {
+            "title": "All-barriers future never completes if a channel closes after the other barriers were received",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 424,
+            "trigger": "All other channels have delivered barrier N to the netty thread, the last channel then ends with EndOfPartition, and the task has not consumed any barrier N (numBarrierConsumed == 0).",
+            "wrong_behavior": "numOpenChannels drops but completion is not rechecked and no abort is sent. finishInput is never enqueued, so AsyncCheckpointRunnable blocks in channelWrittenFuture.get().",
+            "evidence": "onChannelClosed only decrements (:423-425). The future completes only in notifyBarrierReceived (:353-354). processEndOfPartition aborts only if numBarrierConsumed > 0 (:228). The new wait is at AsyncCheckpointRunnable.java:120.",
+            "confidence": 0.5
+          },
+          {
+            "title": "A large spilled record in progress fails the task at checkpoint time",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "trigger": "A checkpoint is taken while a record larger than the spilling threshold is partially received.",
+            "wrong_behavior": "getUnconsumedBuffer throws UnsupportedOperationException outside checkpointState's try block, so the task fails instead of declining the checkpoint.",
+            "evidence": "SpillingAdaptiveSpanningRecordDeserializer.java:596-598 throws. prepareInflightDataSnapshot is called before the try in SubtaskCheckpointCoordinatorImpl.java:155-163. It is a stated limitation of the deserializer.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "finishInput could be enqueued before the task thread's input data",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 207,
+            "reason": "thenAccept is attached only after prepareSnapshot returns, so all task-thread addInputData calls are already enqueued when finishInput can run."
+          },
+          {
+            "title": "getWriteResult for a source task without a prior start",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 227,
+            "reason": "StreamTask.triggerCheckpoint calls writer.start before performCheckpoint, and input tasks get start from handleNewCheckpoint before the notifyCheckpoint mail runs."
+          },
+          {
+            "title": "Subsumed checkpoint leaves its async runnable waiting forever",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 400,
+            "reason": "handleNewCheckpoint calls notifyAbort for the old id, which reaches abortCheckpointOnBarrier and writer.abort; that fails the old result futures."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 20,
+        "output_tokens": 24451,
+        "cache_read_input_tokens": 855171,
+        "cache_creation_input_tokens": 125675,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 20,
+            "outputTokens": 24451,
+            "cacheReadInputTokens": 855171,
+            "cacheCreationInputTokens": 125675,
+            "webSearchRequests": 0,
+            "costUSD": 0.8327671,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 12436,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 125675,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8327671,
+        "estimated_cost_usd": null,
+        "duration_s": 154.292
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "claim": "Trigger: a two-input or multiple-input task with unaligned checkpoints consumes the barrier on channel i of gate 0 while channel i of a later gate still holds queued pre-barrier buffers. Faulty code: CheckpointedInputGate.requestInflightBuffers (CheckpointedInputGate.java:180) passes the gate-local channelIndex to CheckpointBarrierUnaligner.hasInflightData without offsetChannelIndex(), although the flags are written at flattened indices. This commit's StreamTaskNetworkInput.prepareSnapshot is its production caller. Wrong behavior: the flag of a gate 0 channel is read, so the later gate's in-flight buffers are silently left out of the checkpoint and lost on recovery.",
+            "reason": "processBarrier is called with offsetChannelIndex(...) and clears hasInflightBuffers[flattened index] before it triggers the checkpoint. requestInflightBuffers passes the raw index, and createCheckpointedInputGatePair gives the gates non-zero offsets with a shared handler.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "Trigger: with unaligned checkpoints, one input channel has delivered EndOfPartitionEvent (a finished upstream subtask) and a barrier then arrives on another open channel. Faulty code: StreamTaskNetworkInput.prepareSnapshot (StreamTaskNetworkInput.java:206-215) dereferences recordDeserializers[channelIndex] for every channel, but releaseDeserializer has set the finished channel's entry to null. Wrong behavior: a NullPointerException is thrown on the task thread, outside the try block in checkpointState, so the task fails instead of taking or declining the checkpoint.",
+            "reason": "processBufferOrEvent calls releaseDeserializer on EndOfPartitionEvent, which nulls the entry, and the new loop has no null check. processEndOfPartition only aborts a checkpoint already in progress, so a later barrier on another channel still triggers one. Triggering and task finishing are asynchronous, so a checkpoint can be triggered around the time a subtask finishes.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C8"
+            ],
+            "claim": "Trigger: a savepoint or stop-with-savepoint is taken on a job with unaligned checkpoints enabled while buffers are in flight. Faulty code: SubtaskCheckpointCoordinatorImpl.checkpointState (lines 150-157) sends the barrier as a priority event and spills in-flight data based only on unalignedCheckpointEnabled, ignoring the checkpoint type, while takeSnapshotSync uses ChannelStateWriteResult.EMPTY for every type other than CHECKPOINT. Wrong behavior: the savepoint barrier overtakes data that is written to channel state but never referenced by the savepoint, so restoring from it silently loses those records.",
+            "reason": "Both sides are visible in SubtaskCheckpointCoordinatorImpl: the priority flag and prepareInflightDataSnapshot do not check the checkpoint type, and the EMPTY result is used for savepoints.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C9",
+              "statements-C7"
+            ],
+            "claim": "Trigger: unaligned checkpoints are enabled (by API or cluster configuration) together with CheckpointingMode.AT_LEAST_ONCE on a task with network inputs. Faulty code: StreamTask.java:286 enables the coordinator's unaligned path from isUnalignedCheckpointsEnabled() alone, while InputProcessorUtil only creates a CheckpointBarrierUnaligner under EXACTLY_ONCE and otherwise a CheckpointBarrierTracker. CheckpointedInputGate.requestInflightBuffers and getAllBarriersReceivedFuture then cast unconditionally to CheckpointBarrierUnaligner. Wrong behavior: the first checkpoint throws ClassCastException and fails the task, instead of falling back to at-least-once handling or being rejected with a clear message.",
+            "reason": "The two code paths use different conditions. The setter does not validate the mode, and StreamingJobGraphGenerator copies the flag unchanged. The Javadoc states the restriction, but nothing enforces it and the resulting ClassCastException is not a clear error.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C5",
+              "statements-C6"
+            ],
+            "claim": "Trigger: over a task's lifetime, five checkpoints are started but neither confirmed complete nor aborted locally, for example because they expired at the coordinator, were declined by another task, or failed in this task's sync or async phase. Faulty code: this commit calls ChannelStateWriter.start for every checkpoint (CheckpointBarrierUnaligner.java:401, StreamTask.java:743), but SubtaskCheckpointCoordinatorImpl.cleanup and the AsyncCheckpointRunnable failure path never call abort, and notifyCheckpointComplete removes only the exact id. Wrong behavior: ChannelStateWriterImpl.results keeps the stale entries, so the next start() fails checkState(results.size() < 5) on the netty or task thread and the task fails.",
+            "reason": "ChannelStateWriterImpl removes entries only in abort(id), notifyCheckpointComplete(id) and close(). Local aborts happen only on cancel markers, end of partition, or a new barrier arriving before all barriers of the old checkpoint. Source tasks and fully aligned checkpoints that expire elsewhere have no cleanup.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C6",
+              "statements-C3"
+            ],
+            "claim": "Trigger: under backpressure a PipelinedSubpartition still has an event queued, such as the CancelCheckpointMarker broadcast when the previous checkpoint was aborted or subsumed, when the next unaligned barrier is inserted at the head. Faulty code: SubtaskCheckpointCoordinatorImpl.prepareInflightDataSnapshot (around line 214) passes requestInflightBufferSnapshot() straight to addOutputData, although PipelinedSubpartition.handleAddingBarrier copies every queued BufferConsumer, events included. Wrong behavior: ChannelStateWriterImpl.checkBufferType throws IllegalArgumentException outside the try block in checkpointState, and the task fails.",
+            "reason": "handleAddingBarrier has no isBuffer filter and checkBufferType requires isBuffer() for each element. abortCheckpointOnBarrier broadcasts the cancel marker as a non-priority event behind the queued data. When a checkpoint is subsumed, that abort is followed directly by the new checkpoint's barrier.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "claim": "Trigger: with unaligned checkpoints, the downstream consumer is a LocalInputChannel and the upstream PipelinedSubpartition still holds queued data when the barrier is broadcast. Faulty code: SubtaskCheckpointCoordinatorImpl.java:150-152 now sends the barrier as a priority event. PipelinedSubpartition.add returns early once LocalInputChannel.notifyPriorityEvent returns true, so handleAddingBarrier never fills inflightBufferSnapshot, and LocalInputChannel neither overrides requestInflightBuffers nor calls notifyBufferReceived. Wrong behavior: the barrier overtakes the queued records but neither side persists them, so they are silently lost on recovery.",
+            "reason": "The early return in PipelinedSubpartition.java:119-123 and the true return in LocalInputChannel.notifyPriorityEvent are both in the code. The only requestInflightBuffers override is in RemoteInputChannel, so the empty base implementation applies to local channels.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C12",
+              "statements-C9"
+            ],
+            "claim": "Trigger: with unaligned checkpoints, a logical input is a UnionInputGate over several physical gates (for example stream.union(other)), and a barrier or in-flight buffer arrives on a physical gate with index above 0. Faulty code: CheckpointBarrierUnaligner.getFlattenedChannelIndex, now also used in notifyBufferReceived (line 361), indexes gateChannelOffsets by the physical gate index from InputChannelInfo, while InputProcessorUtil builds the handler with one entry per logical gate. Wrong behavior: ArrayIndexOutOfBoundsException for a one-input task, or the wrong channel's flag in two-input tasks with unioned inputs, so checkpoints fail the task or in-flight data is handled for the wrong channel.",
+            "reason": "InputChannel.java:99 uses inputGate.getGateIndex(), UnionInputGate requires distinct gate indices and registers the listener on each child, and createCheckpointedInputGate passes IntStream.of(total), so gateChannelOffsets has length 1. The barrier path already had the mapping, but this commit adds it to data buffers and makes the unaligned path operational.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "claim": "Trigger: during an unaligned checkpoint, a new buffer arrives on a remote channel after the task thread's requestInflightBuffers has released the receivedBuffers lock but before prepareSnapshot passes the returned older buffers to addInputData. Faulty code: StreamTaskNetworkInput.prepareSnapshot (lines 217-221) and CheckpointBarrierUnaligner.notifyBufferReceived (line 362) enqueue to the writer without a common lock spanning the request and the enqueue. Wrong behavior: the newer buffer is written to the channel state before the older ones, so the restored byte stream is out of order and records are corrupted.",
+            "reason": "requestInflightBuffers sets lastRequestedCheckpointId inside the lock and returns. From then on onBuffer forwards new buffers to the listener, which calls addInputData immediately. The writer queue is FIFO, offsets are appended in write order, and the sequence number is SEQUENCE_NUMBER_UNKNOWN, so nothing restores the order.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C10",
+              "runtime-C10",
+              "statements-C8"
+            ],
+            "claim": "Trigger: a channel's deserializer earlier completed a spanning record that had leftover data, and a later spanning record is only partly received when an unaligned checkpoint runs. Faulty code: StreamTaskNetworkInput.prepareSnapshot (line 210) persists getUnconsumedBuffer(), but SpillingAdaptiveSpanningRecordDeserializer.getUnconsumedSegment (lines 600-609) adds leftOverLimit - leftOverStart even when leftOverData is null, and SpanningWrapper.clear() resets only leftOverData. Wrong behavior: the persisted buffer has extra trailing bytes that are not part of the stream, so the restored channel data is corrupted.",
+            "reason": "clear() leaves leftOverStart and leftOverLimit stale, and unconsumedSize always includes their difference while the write of the leftover is skipped for null data. The segment is allocated at the inflated size. This commit newly persists the result.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C11",
+              "runtime-C11",
+              "statements-C12"
+            ],
+            "claim": "Trigger: an unaligned checkpoint is taken while a record above THRESHOLD_FOR_SPILLING is partly received. Code: SpillingAdaptiveSpanningRecordDeserializer.getUnconsumedSegment throws UnsupportedOperationException from prepareSnapshot. Behavior: the task fails.",
+            "reason": "This is a deliberate, explicitly stated limitation of the existing deserializer. It fails immediately with a clear message ('Unaligned checkpoint currently do not support spilled records'), and disabling unaligned checkpoints avoids it.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C7",
+              "statements-C11"
+            ],
+            "claim": "Trigger: an input channel reaches EndOfPartition during an unaligned checkpoint while the task has consumed no barrier for it (numBarrierConsumed == 0), for example because the barriers were only received on netty threads or through a local channel's notifyPriorityEvent. Faulty code: ThreadSafeUnaligner.onChannelClosed only decrements numOpenChannels, does not account for whether that channel's barrier was already counted, and does not recheck completion. This commit ties finishInput and AsyncCheckpointRunnable's channelWrittenFuture.get() to allBarriersReceivedFuture. Wrong behavior: (a) if the closed channel's barrier was already counted, the future completes while another channel is still storing buffers, so the checkpoint can complete without that data or a later addInputData fails the writer thread; (b) if it was the only missing channel, the future never completes and the async checkpoint thread blocks.",
+            "reason": "The accounting gap is visible, but for remote channels the barrier is consumed before EndOfPartition, which leads to an abort. Whether a reachable ordering, especially with local channels, leads to lost data, a dead writer or a lasting hang needs tracing across local and remote channels, task finishing and checkpoint expiry.",
+            "route": "verify",
+            "question": "Can a channel's EndOfPartition be processed with numBarrierConsumed == 0 while a checkpoint is in progress such that allBarriersReceivedFuture completes before every still-open channel has delivered its barrier, or never completes, and what happens to that checkpoint, the writer thread and the async checkpoint thread in each case?"
+          },
+          {
+            "ids": [
+              "runtime-C13"
+            ],
+            "claim": "Trigger: the netty thread starts checkpoint N and queues the notifyCheckpoint mail, and the task thread processes a CancelCheckpointMarker for N before that mail runs. Code: abort removes the write result, and the mail then calls getWriteResult(N), which throws IllegalArgumentException. Claimed behavior: the task fails.",
+            "reason": "getWriteResult is first called in takeSnapshotSync, which is inside the try block of checkpointState, so cleanup only declines the already cancelled checkpoint. The aborted ChannelStateCheckpointWriter stays registered and ignores later writes because its result is done, so the writer thread does not die either. Only synchronous savepoints rethrow, which the code comments describe as intended.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C14"
+            ],
+            "claim": "Trigger: a task is cancelled or fails during an unaligned checkpoint while remote input channels are still receiving. Faulty code: the ChannelStateWriter is closed with the task's closeables while CheckpointBarrierUnaligner's listener stays registered, so notifyBufferReceived or notifyBarrierReceived (CheckpointBarrierUnaligner.java:362, 401) calls the closed writer on the netty thread, and ChannelStateWriterImpl.enqueue throws. Wrong behavior: the exception leaves RemoteInputChannel.onBuffer, and CreditBasedPartitionRequestClientHandler.channelRead calls notifyAllChannelsOfErrorAndClose, which errors every input channel on that shared TCP connection, including channels of other tasks.",
+            "reason": "enqueue rethrows when the executor is closed, and channelRead turns any Throwable into an error for all channels on the connection. Still open are the order in which the writer and the input gates are closed on cancellation or failure, and whether connections are shared with unrelated tasks.",
+            "route": "verify",
+            "question": "During task cancellation or failure, can the ChannelStateWriter be closed while a RemoteInputChannel of the same task is still unreleased and delivering buffers or barriers to the listener, and does the resulting exception reach input channels of other tasks that share the connection?"
+          },
+          {
+            "ids": [
+              "statements-C10"
+            ],
+            "claim": "Trigger: a UnionInputGate is built while a channel is still an UnknownInputChannel that is later replaced. Code: UnionInputGate caches the channel references at construction, so requestInflightBuffers would go to the stale object and return an empty list. Claimed behavior: queued data is not persisted.",
+            "reason": "Unknown partitions are only deployed when ScheduleMode.allowLazyDeployment() is true (TaskDeploymentDescriptorFactory.java:149, 210). Streaming jobs that take checkpoints use eager scheduling, where producers are known at deployment, so the commit does not expose this in practice.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "runtime-D1",
+              "statements-D1",
+              "statements-D2",
+              "statements-D3"
+            ],
+            "claim": "Dismissed candidates: the writer is not available when the gates are created, start() is called twice for source tasks, finishInput is never called for source tasks, finishInput is enqueued before the task thread's input data, getWriteResult runs without a prior start, and a subsumed checkpoint's async runnable waits forever.",
+            "reason": "The dismissals hold. The coordinator is assigned in the StreamTask constructor before init(). Source tasks have no unaligner, so only triggerCheckpoint calls start. prepareInputSnapshot returns a completed future without an input processor. thenAccept is attached only after prepareSnapshot returns. start always precedes performCheckpoint or the notifyCheckpoint mail. handleNewCheckpoint sends notifyAbort for the old id, and writer.abort fails its result futures.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 19810,
+        "cache_read_input_tokens": 341716,
+        "cache_creation_input_tokens": 103397,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 19810,
+            "cacheReadInputTokens": 341716,
+            "cacheCreationInputTokens": 103397,
+            "webSearchRequests": 0,
+            "costUSD": 1.2917592,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8509,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 103397,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.2917592,
+        "estimated_cost_usd": null,
+        "duration_s": 152.65
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Channel closing before any barrier is consumed completes the in-flight input snapshot too early, or never",
+        "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+        "line": 424,
+        "proof": "**The state is reachable.** With unaligned checkpoints, `SubtaskCheckpointCoordinatorImpl:150-152` broadcasts the barrier as a priority event. `PipelinedSubpartition.add` (:119-122) passes it to `LocalInputChannel.notifyPriorityEvent` (:276-294). That method calls `notifyBarrierReceived` and returns true (\"already processed\"), so the barrier is never queued. The task therefore never calls `processBarrier` for that channel, and `numBarrierConsumed` stays 0. When the local producer finishes, its EndOfPartition reaches `CheckpointBarrierUnaligner.processEndOfPartition` (:225-238). The abort there is guarded by `numBarrierConsumed > 0` (:228), so only `onChannelClosed` runs, and it does just `numOpenChannels--` (:423-425).\n\n**Case (a): early completion.** Take local channel L and remote channels R1 and R2.\n- L's barrier sets `numBarriersReceived` to 1, and the `notifyCheckpoint` mail runs `prepareSnapshot`.\n- L's EndOfPartition sets `numOpenChannels` to 2.\n- R1's barrier makes `++numBarriersReceived == numOpenChannels` true (:353), so the future completes although R2 has not delivered its barrier.\n- `SubtaskCheckpointCoordinatorImpl:207-208` then enqueues `finishInput`.\n- `storeNewBuffers[R2]` is still true, so R2's next pre-barrier buffer goes through `RemoteInputChannel.onBuffer` (:567-590) and `notifyBufferReceived` (:361) to `addInputData`.\n- In the writer, either `checkState(!allInputsReceived)` fails (`ChannelStateCheckpointWriter`:107,120), or the writer was already removed and `onWriterMissing` throws (`ChannelStateWriteRequest`:157-160).\n- `ChannelStateWriteRequestExecutorImpl.run` (:65-71) then ends the thread. Later submits throw \"not running\" (:125-131). In the netty handler that reaches `notifyAllChannelsOfErrorAndClose`.\n- If output was already finished, the result futures completed successfully (`finishWriteAndResult`), `channelWrittenFuture.get()` returns, and the checkpoint is acknowledged without R2's data.\n\n**Case (b): no completion.** A remote barrier is received on the netty thread but still queued behind data, and the only other channel ends without a barrier. `numBarriersReceived` already equals the reduced `numOpenChannels`, but the equality is only tested inside `notifyBarrierReceived`. When the task later consumes the remaining barrier, that is a no-op because `storeNewBuffers` is already false (:346). `finishInput` is not called and `AsyncCheckpointRunnable:120` blocks until a later abort or task shutdown.\n\nNo other guard exists: `processEndOfPartition` is the only caller of `onChannelClosed`, and the future is completed only at :354. This commit added the `addInputData` call, the `finishInput` hookup and the `channelWrittenFuture.get()` wait.",
+        "failure": "With unaligned checkpoints, a local channel delivers its barrier through `notifyPriorityEvent`, which never counts as consumed, and then ends while two remote channels are still open. `processEndOfPartition` skips the abort because `numBarrierConsumed == 0`, and `onChannelClosed` lowers `numOpenChannels` while `numBarriersReceived` still counts the closed channel. The next remote barrier then completes `allBarriersReceivedFuture` and triggers `finishInput` while the last channel is still storing buffers, so the checkpoint can be acknowledged without that data, and the next `addInputData` kills the channel state writer thread and then fails the task. In the opposite case, where the closing channel was the only one without a barrier, completion is never rechecked and the async checkpoint thread stays blocked in `channelWrittenFuture.get()` until a later abort or shutdown.",
+        "fix": "In `processEndOfPartition`, also abort when the checkpoint is pending only on the received side. If `allBarriersReceivedFuture` is not done, call `notifyAbort` for `currentReceivedCheckpointId` with `CHECKPOINT_DECLINED_INPUT_END_OF_STREAM`, clear `storeNewBuffers` and `numBarriersReceived`, and cancel the future, regardless of `numBarrierConsumed`. Do the check and reset under the `ThreadSafeUnaligner` lock, together with the `numOpenChannels` decrement.",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "In-flight buffers of the second input are skipped because the channel index offset is missing",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointedInputGate.java",
+            "line": 180,
+            "failure": "For two-input and multi-input tasks, all gates share one `CheckpointBarrierUnaligner` whose `hasInflightBuffers` array uses flattened indices, and `processBarrier` is called with `offsetChannelIndex(...)`. `requestInflightBuffers`, which the new `StreamTaskNetworkInput.prepareSnapshot` calls, passes the gate-local index to `hasInflightData`. If the task consumes the barrier of gate 0 channel 0 before the netty notification (the case described in the comment in `processBarrier`), `hasInflightBuffers[0]` is false when the snapshot runs, so gate 1 channel 0 is also treated as having no in-flight data. Its queued buffers are not written, and `lastRequestedCheckpointId` is not advanced, so its later pre-barrier buffers are not reported either; the checkpoint completes with that data silently missing.",
+            "fix": "Call `hasInflightData(checkpointId, offsetChannelIndex(channelIndex))` and keep the local index for `inputGate.getChannel(channelIndex)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "prepareSnapshot throws a NullPointerException once any input channel has ended",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "failure": "On EndOfPartition, `processBufferOrEvent` calls `releaseDeserializer`, which sets `recordDeserializers[channelIndex]` to null. The new `prepareSnapshot` loops over all channels and calls `recordDeserializers[channelIndex].getUnconsumedBuffer()` without a null check. If one source finishes just as a checkpoint is triggered and never emits the barrier while another source does, the downstream task processes the EndOfPartition and then the barrier, and hits the NullPointerException. `triggerCheckpointOnBarrier` rethrows it as an IOException, which fails the task instead of only declining the checkpoint.",
+            "fix": "Skip channels whose deserializer is null in `prepareSnapshot`, since they have ended and have no in-flight data."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 10707,
+        "cache_read_input_tokens": 251289,
+        "cache_creation_input_tokens": 90188,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10707,
+            "cacheReadInputTokens": 251289,
+            "cacheCreationInputTokens": 90188,
+            "webSearchRequests": 0,
+            "costUSD": 0.9859418,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4714,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 90188,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9859418,
+        "estimated_cost_usd": null,
+        "duration_s": 86.835
+      }
+    },
+    {
+      "name": "verify-2",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Netty thread calls the closed ChannelStateWriter during cancel or failure and breaks the shared TCP connection for other tasks",
+        "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+        "line": 362,
+        "proof": "1. The writer closes before the channels are released.\n- SubtaskCheckpointCoordinatorImpl registers itself in the task's `cancelables` (SubtaskCheckpointCoordinatorImpl.java:95, StreamTask.java:282). Its close() calls channelStateWriter.close() (line 324).\n- Cancel path: Task.TaskCanceler.run calls `invokable.cancel()`, which runs `cancelables.close()` (StreamTask.java:609). Only afterwards does it call `networkResourcesCloser.run()`, which runs inputGate.close().\n- Failure path: StreamTask.cleanUpInvoke runs `cancelables.close()` (StreamTask.java:566), then cleanup() and disposeAllOperators(true). The input gates are closed later, in Task.releaseResources -> closeNetworkResources. Operator disposal therefore sits inside the window.\n\n2. Nothing disables the listener in that window.\n- SingleInputGate only has registerBufferReceivedListener (SingleInputGate.java:264-266). There is no unregister.\n- ThreadSafeUnaligner.close() (CheckpointBarrierUnaligner.java:373-375) only cancels allBarriersReceivedFuture. It does not clear storeNewBuffers or set a closed flag.\n- RemoteInputChannel.onBuffer only checks isReleased, which is still false. It then calls listener.notifyBarrierReceived or notifyBufferReceived with no catch, only a finally.\n\n3. The closed writer throws.\n- notifyBufferReceived calls channelStateWriter.addInputData (line 362). handleNewCheckpoint calls channelStateWriter.start (line 401).\n- Both reach ChannelStateWriterImpl.enqueue, then ChannelStateWriteRequestExecutorImpl.ensureRunning. That throws IllegalStateException(\"not running\") when `wasClosed || !thread.isAlive()`, and enqueue rethrows it as RuntimeException(\"unable to send request to worker\").\n\n4. The exception reaches other tasks.\n- It leaves onBuffer through decodeBufferOrEvent (CreditBasedPartitionRequestClientHandler.java:295) into channelRead's `catch (Throwable t) { notifyAllChannelsOfErrorAndClose(t); }` (lines 175-177).\n- That method calls onError on every entry of inputChannels and closes the connection (lines 206-222).\n- PartitionRequestClientFactory shares one client per ConnectionID (address plus connectionIndex). connectionIndex is assigned once per IntermediateResult (IntermediateResult.java:80), so all consumer subtasks of that result in one TaskManager reading from the same producer TaskManager share the connection.\n- With a pointwise pipelined edge those subtasks can be in different failover regions (PipelinedRegionComputeUtil merges only along consumed results), so tasks unrelated to the cancelled one fail.\n\nBefore this commit the unaligner had no writer to call, so the commit introduces the path.",
+        "failure": "With unaligned checkpoints enabled, a task is cancelled or fails while its remote channels still receive data. `cancelables.close()` closes the ChannelStateWriter before the input gates are released, and the registered ThreadSafeUnaligner keeps forwarding to it. The next pre-barrier buffer (`addInputData`, line 362) or first barrier of a new checkpoint (`start`, line 401) then throws \"unable to send request to worker\" on the netty thread. CreditBasedPartitionRequestClientHandler.channelRead catches it, errors every input channel on that TCP connection and closes it, so healthy subtasks sharing the connection fail too, including ones in other failover regions.",
+        "fix": "Do not let a closed writer throw into the netty thread. For example, add a `closed` flag to ThreadSafeUnaligner that makes notifyBufferReceived recycle the buffer and notifyBarrierReceived return, and set it under the same lock before the ChannelStateWriter is closed, on both the cancel() and cleanUpInvoke() paths. Alternatively, have ChannelStateWriterImpl cancel the request and return without throwing once it has been closed regularly.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 6021,
+        "cache_read_input_tokens": 243412,
+        "cache_creation_input_tokens": 75910,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 6021,
+            "cacheReadInputTokens": 243412,
+            "cacheCreationInputTokens": 75910,
+            "webSearchRequests": 0,
+            "costUSD": 0.7764224000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1439,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 75910,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7764224000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 51.162
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "In-flight buffers of later gates are skipped because requestInflightBuffers omits the channel index offset",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointedInputGate.java",
+            "line": 180,
+            "failure": "In two-input and multiple-input tasks all gates share one CheckpointBarrierUnaligner, whose hasInflightBuffers array is written at flattened indices (processBarrier is called with offsetChannelIndex(...)). requestInflightBuffers, whose production caller is the new StreamTaskNetworkInput.prepareSnapshot, passes the gate-local channelIndex to hasInflightData. If the barrier on channel i of gate 0 is consumed while channel i of a later gate still holds queued pre-barrier buffers, gate 0's cleared flag is read. The later gate's buffers are never requested or written, so the checkpoint completes without them and they are silently lost on recovery.",
+            "fix": "Call hasInflightData(checkpointId, offsetChannelIndex(channelIndex)), keeping the local index for inputGate.getChannel(channelIndex). Add a two-gate test."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "In-flight data on local channels is overtaken by the priority barrier but never persisted",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 150,
+            "failure": "The barrier is now broadcast as a priority event. When the consumer is a LocalInputChannel, PipelinedSubpartition.add returns early once LocalInputChannel.notifyPriorityEvent returns true, so handleAddingBarrier never fills inflightBufferSnapshot and the output side persists nothing. LocalInputChannel also neither overrides requestInflightBuffers (only RemoteInputChannel does) nor calls notifyBufferReceived, so the input side persists nothing either. Records queued in the subpartition are overtaken by the barrier, are in no channel state, and are silently lost on recovery.",
+            "fix": "Make one side persist the queued data for local channels. For example, have PipelinedSubpartition snapshot its queued buffers into inflightBufferSnapshot even when the local listener handles the priority event, or have LocalInputChannel expose the queued buffers through requestInflightBuffers/notifyBufferReceived."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Savepoints use the unaligned path but discard the channel state, losing in-flight records",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 152,
+            "failure": "checkpointState sends the barrier as a priority event and spills in-flight data based only on unalignedCheckpointEnabled, ignoring options.getCheckpointType(). takeSnapshotSync uses ChannelStateWriteResult.EMPTY for every type other than CHECKPOINT. For a savepoint or stop-with-savepoint taken with buffers in flight, the barrier overtakes data that is written to channel state but never referenced by the savepoint. Restoring from that savepoint silently loses those records.",
+            "fix": "Use the unaligned path (priority barrier, prepareInflightDataSnapshot, waiting on channel state) only when the type is CHECKPOINT, and align barriers for savepoints on the input side too. Otherwise, include the channel state handles in savepoints or reject savepoints while unaligned checkpoints are enabled."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "prepareSnapshot throws NullPointerException once any input channel has ended",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "failure": "On EndOfPartitionEvent, processBufferOrEvent calls releaseDeserializer, which sets recordDeserializers[channelIndex] to null. The new prepareSnapshot loop calls recordDeserializers[channelIndex].getUnconsumedBuffer() for every channel without a null check. If one upstream subtask has finished and a barrier then arrives on another open channel, a NullPointerException is thrown on the task thread. It is outside the try block in checkpointState, so the task fails instead of taking or declining the checkpoint.",
+            "fix": "Skip channels whose deserializer is null in prepareSnapshot, since they have ended and have no in-flight data."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Newer input buffers can be written to channel state before older ones",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 217,
+            "failure": "RemoteInputChannel.requestInflightBuffers sets lastRequestedCheckpointId under the receivedBuffers lock and returns the queued buffers. prepareSnapshot passes them to addInputData only after that lock is released. In between, a new buffer arriving on the netty thread is forwarded to CheckpointBarrierUnaligner.notifyBufferReceived (line 362), which calls addInputData immediately. The writer queue is FIFO and the sequence number is SEQUENCE_NUMBER_UNKNOWN, so nothing restores the order. The newer buffer is persisted before the older ones, and the restored byte stream is out of order with corrupted records.",
+            "fix": "Make taking the queued buffers and enqueuing them to the writer atomic with respect to notifyBufferReceived, for example by doing both under the same lock. Alternatively, pass real sequence numbers and have the writer order buffers by them."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Persisted unconsumed deserializer buffer can contain garbage trailing bytes from stale leftover offsets",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamTaskNetworkInput.java",
+            "line": 210,
+            "failure": "prepareSnapshot now persists getUnconsumedBuffer(). SpillingAdaptiveSpanningRecordDeserializer.getUnconsumedSegment (lines 600-609) always adds leftOverLimit - leftOverStart to the segment size, even when leftOverData is null, and SpanningWrapper.clear() resets only leftOverData. If a channel earlier completed a spanning record with leftover data and a later spanning record is only partly received at the checkpoint, the segment is allocated too large and the leftover write is skipped. The extra trailing bytes are not part of the stream, so the restored channel data is corrupted.",
+            "fix": "Reset leftOverStart and leftOverLimit in SpanningWrapper.clear(), and count the leftover size in getUnconsumedSegment only when leftOverData is not null. Add a test with a leftover followed by a partial spanning record."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Queued events in a subpartition are passed to addOutputData and fail the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 214,
+            "failure": "PipelinedSubpartition.handleAddingBarrier copies every queued BufferConsumer into the in-flight snapshot, events included. prepareInflightDataSnapshot passes requestInflightBufferSnapshot() straight to addOutputData. Under backpressure, a CancelCheckpointMarker broadcast when the previous checkpoint was aborted or subsumed can still be queued when the next unaligned barrier is inserted at the head. ChannelStateWriterImpl.checkBufferType then throws IllegalArgumentException outside the try block in checkpointState, and the task fails.",
+            "fix": "Include only data buffers (isBuffer()) in the in-flight snapshot in PipelinedSubpartition.handleAddingBarrier, or filter events out here and recycle them before calling addOutputData."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Unaligner maps channels of unioned gates with the physical gate index but has offsets only per logical gate",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 361,
+            "failure": "notifyBufferReceived now also uses getFlattenedChannelIndex, which indexes gateChannelOffsets by the physical gate index from InputChannelInfo. InputProcessorUtil builds the handler with one entry per logical gate, so a one-input task has length 1. With a UnionInputGate, such as stream.union(other), a barrier or in-flight buffer on a physical gate with index above 0 throws ArrayIndexOutOfBoundsException in a one-input task. In two-input tasks with unioned inputs it uses the wrong channel's flag. Checkpoints then fail the task or in-flight data is handled for the wrong channel.",
+            "fix": "Build the offsets per physical gate, keyed by InputGate.getGateIndex(), by expanding UnionInputGates in InputProcessorUtil. Keep them consistent with the flattened indices CheckpointedInputGate uses, and add a test with a unioned input."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Unaligned checkpoints with AT_LEAST_ONCE fail the task with ClassCastException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java",
+            "line": 286,
+            "failure": "The coordinator's unaligned path is enabled from isUnalignedCheckpointsEnabled() alone. InputProcessorUtil creates a CheckpointBarrierUnaligner only under EXACTLY_ONCE and otherwise a CheckpointBarrierTracker. With unaligned checkpoints enabled by API or cluster configuration together with AT_LEAST_ONCE, the first checkpoint on a task with network inputs reaches CheckpointedInputGate.requestInflightBuffers or getAllBarriersReceivedFuture. Both cast unconditionally to CheckpointBarrierUnaligner, so a ClassCastException fails the task. The Javadoc states the restriction, but nothing enforces it.",
+            "fix": "Use one shared condition (unaligned enabled and mode EXACTLY_ONCE) for both the coordinator and the barrier handler, or validate the combination when the job graph is built. In that case, disable unaligned checkpoints with a warning or reject the job with a clear message."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ChannelStateWriter entries leak for failed or expired checkpoints until start() fails the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java",
+            "line": 171,
+            "failure": "This commit calls ChannelStateWriter.start for every checkpoint (CheckpointBarrierUnaligner.java:401, StreamTask.java:743). ChannelStateWriterImpl removes entries only in abort(id), notifyCheckpointComplete(id) for the exact id, and close(). cleanup() and the AsyncCheckpointRunnable failure path never call abort, and checkpoints that expire at the coordinator or are declined by another task have no local cleanup. After five such checkpoints over the task's lifetime, the next start() fails checkState(results.size() < 5) on the netty or task thread and the task fails.",
+            "fix": "Call channelStateWriter.abort(checkpointId, cause) in cleanup() and in the AsyncCheckpointRunnable failure path. Also drop all entries with a lower id when a newer checkpoint starts or completes, so checkpoints that failed elsewhere are cleaned up too."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Channel closing before any barrier is consumed completes the in-flight input snapshot too early, or never",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 424,
+            "failure": "A local channel delivers its barrier through notifyPriorityEvent, which never counts as consumed. If it then ends while two remote channels are still open, processEndOfPartition skips the abort because numBarrierConsumed == 0. onChannelClosed lowers numOpenChannels while numBarriersReceived still counts the closed channel. The next remote barrier completes allBarriersReceivedFuture and triggers finishInput while the last channel is still storing buffers. The checkpoint can be acknowledged without that data, or the next addInputData kills the channel state writer thread and then fails the task. In the opposite case, the closing channel was the only one without a barrier. Completion is never rechecked, so the async checkpoint thread blocks in channelWrittenFuture.get() until a later abort or shutdown.",
+            "fix": "In processEndOfPartition, also abort when the checkpoint is pending only on the received side. If allBarriersReceivedFuture is not done, call notifyAbort for currentReceivedCheckpointId with CHECKPOINT_DECLINED_INPUT_END_OF_STREAM, clear storeNewBuffers and numBarriersReceived, and cancel the future, regardless of numBarrierConsumed. Do the check and reset under the ThreadSafeUnaligner lock, together with the numOpenChannels decrement."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Netty thread calls the closed ChannelStateWriter during cancel or failure and breaks the shared TCP connection for other tasks",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/CheckpointBarrierUnaligner.java",
+            "line": 362,
+            "failure": "When a task is cancelled or fails while its remote channels still receive data, cancelables.close() closes the ChannelStateWriter before the input gates are released. The registered ThreadSafeUnaligner keeps forwarding to it. The next pre-barrier buffer (addInputData, line 362) or first barrier of a new checkpoint (start, line 401) throws \"unable to send request to worker\" on the netty thread. CreditBasedPartitionRequestClientHandler.channelRead catches it and calls notifyAllChannelsOfErrorAndClose, which errors every input channel on that TCP connection and closes it. Healthy subtasks sharing the connection fail too, including ones in other failover regions.",
+            "fix": "Do not let a closed writer throw into the netty thread. For example, add a closed flag to ThreadSafeUnaligner that makes notifyBufferReceived recycle the buffer and notifyBarrierReceived return. Set it under the same lock before the ChannelStateWriter is closed, on both the cancel() and cleanUpInvoke() paths. Alternatively, have ChannelStateWriterImpl cancel the request and return without throwing once it has been closed regularly."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 5930,
+        "cache_read_input_tokens": 52540,
+        "cache_creation_input_tokens": 23779,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 5930,
+            "cacheReadInputTokens": 52540,
+            "cacheCreationInputTokens": 23779,
+            "webSearchRequests": 0,
+            "costUSD": 0.31935600000000003,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 169,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 23779,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.31935600000000003,
+        "estimated_cost_usd": null,
+        "duration_s": 41.511
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "1. requestInflightBuffers omits the channel index offset, skipping in-flight buffers of later gates",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CheckpointedInputGate.java:180 passes the gate-local channelIndex to hasInflightData. The shared unaligner's hasInflightBuffers is written with flattened indices: CheckpointedInputGate.java:158 uses offsetChannelIndex and CheckpointBarrierUnaligner.java:157 clears that slot. InputProcessorUtil.java:112-115 gives later gates a non-zero offset over the one shared handler. Once gate 0 channel i has consumed its barrier, gate 1 channel i reads false and its queued buffers are skipped. The new StreamTaskNetworkInput.prepareSnapshot:221 is the first production caller, so this commit makes the silent loss reachable."
+      },
+      {
+        "title": "2. In-flight data on local channels is overtaken by the priority barrier but never persisted",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PipelinedSubpartition.add (lines 119-123) returns early when readView.notifyPriorityEvent returns true, so handleAddingBarrier (161-174) never fills inflightBufferSnapshot. LocalInputChannel.notifyPriorityEvent (276-294) returns true whenever a listener is registered. LocalInputChannel does not override requestInflightBuffers and never calls notifyBufferReceived; only RemoteInputChannel does. Buffers queued in the subpartition are therefore in neither side's channel state. This commit starts broadcasting the barrier as a priority event (SubtaskCheckpointCoordinatorImpl.java:150-152)."
+      },
+      {
+        "title": "3. Savepoints use the unaligned path but discard channel state",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SubtaskCheckpointCoordinatorImpl.java:150-157 chooses the priority barrier and in-flight spilling from unalignedCheckpointEnabled alone, without checking the checkpoint type. takeSnapshotSync (258-260) uses ChannelStateWriteResult.EMPTY for any type other than CHECKPOINT. The barrier overtakes data in a savepoint, and the spilled handles are never attached to the operator state. I found no guard in the coordinator, StreamTask or barrier handler creation that aligns or rejects savepoints."
+      },
+      {
+        "title": "4. prepareSnapshot throws NullPointerException once an input channel has ended",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamTaskNetworkInput.releaseDeserializer sets recordDeserializers[channelIndex] = null (line 247) on EndOfPartitionEvent (line 185). The new prepareSnapshot dereferences recordDeserializers[channelIndex] for every channel with no null check (line 210). An upstream can finish while another channel later delivers a barrier. The call runs from checkpointState line 156, outside the try at 163, and triggerCheckpointOnBarrier (StreamTask.java:794-796) rethrows it as IOException, failing the task."
+      },
+      {
+        "title": "5. Newer input buffers can be written to channel state before older ones",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "RemoteInputChannel.requestInflightBuffers (220-237) sets lastRequestedCheckpointId and copies the queue under the receivedBuffers lock. prepareSnapshot enqueues that list only after the lock is released (StreamTaskNetworkInput.java:217-221). Meanwhile onBuffer (567-590) on the netty thread can see the new id and call notifyBufferReceived, which calls addInputData directly (CheckpointBarrierUnaligner.java:362). The writer is a FIFO deque and the sequence number is SEQUENCE_NUMBER_UNKNOWN, so nothing restores the order. The window is small, but the result is silent stream corruption."
+      },
+      {
+        "title": "6. Persisted unconsumed deserializer buffer can contain garbage trailing bytes from stale leftover offsets",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "SpillingAdaptiveSpanningRecordDeserializer.SpanningWrapper.clear() (633-640) nulls leftOverData but leaves leftOverStart and leftOverLimit. getUnconsumedSegment (600-609) always adds leftOverLimit - leftOverStart to the segment size and writes the leftover only when leftOverData != null. A spanning record with leftover followed by a partial spanning record is ordinary traffic and yields extra trailing bytes. The new prepareSnapshot call at StreamTaskNetworkInput.java:210 is what persists this data."
+      },
+      {
+        "title": "7. Queued events in a subpartition are passed to addOutputData and fail the task",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PipelinedSubpartition.handleAddingBarrier (168-172) copies every queued BufferConsumer with no isBuffer() filter. prepareInflightDataSnapshot (SubtaskCheckpointCoordinatorImpl.java:214-218) passes them on unfiltered. ChannelStateWriterImpl.checkBufferType (178-187) throws IllegalArgumentException for non-buffers. abortCheckpointOnBarrier broadcasts CancelCheckpointMarker as a normal event (line 116), so it can still be queued under backpressure when the next priority barrier arrives. The exception is outside the try in checkpointState, so the task fails."
+      },
+      {
+        "title": "8. Unaligner maps channels of unioned gates with the physical gate index but has offsets only per logical gate",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "InputChannelInfo carries the physical gate index (InputChannel.java:99, NettyShuffleEnvironment.java:219-223). InputProcessorUtil.java:56 and :98 supply one channel count per logical gate, so gateChannelOffsets has length 1 for a one-input task even with a UnionInputGate. getFlattenedChannelIndex (CheckpointBarrierUnaligner.java:290) then goes out of bounds for gate index 1 or higher, or picks the wrong flag in two-input tasks. The mapping helper and its barrier-side use predate this commit, but the new storeNewBuffers lookup at line 361 also depends on it and decides which data is persisted."
+      },
+      {
+        "title": "9. Unaligned checkpoints with AT_LEAST_ONCE fail with ClassCastException",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamTask.java:286 enables the unaligned path from isUnalignedCheckpointsEnabled() alone. InputProcessorUtil.java:146-147 creates a CheckpointBarrierTracker for AT_LEAST_ONCE. CheckpointedInputGate.java:180 and :188 cast the handler unconditionally to CheckpointBarrierUnaligner. StreamingJobGraphGenerator.java:520-521 copies both settings with no validation, and only the Javadoc in CheckpointConfig states the restriction. The first checkpoint on a task with network input fails the task."
+      },
+      {
+        "title": "10. ChannelStateWriter entries leak for failed or expired checkpoints until start() fails the task",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ChannelStateWriterImpl.start checks results.size() < maxCheckpoints, which is 5 (lines 56, 95). Entries are removed only by abort(id), notifyCheckpointComplete(exact id) and close() (133, 146, 155). The only abort caller is abortCheckpointOnBarrier (SubtaskCheckpointCoordinatorImpl.java:110). cleanup() (171-204) and AsyncCheckpointRunnable.handleExecutionException do not call it, and I found no checkpoint-abort notification to tasks. Checkpoints acknowledged locally but expired or declined elsewhere accumulate over the task's lifetime, and after five the next start() throws."
+      },
+      {
+        "title": "11. Channel closing before any barrier is consumed completes the in-flight input snapshot too early, or never",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Local barriers go through notifyPriorityEvent and increment only numBarriersReceived, not numBarrierConsumed. processEndOfPartition (CheckpointBarrierUnaligner.java:225-238) aborts only when numBarrierConsumed > 0. onChannelClosed (423-425) only decrements numOpenChannels. The equality check at line 353 then counts the closed channel's barrier against fewer open channels, so the future completes while another channel still has storeNewBuffers set. If the closed channel was the one missing a barrier, nothing rechecks completion and AsyncCheckpointRunnable.java:120 blocks until a later abort or close."
+      },
+      {
+        "title": "12. Netty thread calls the closed ChannelStateWriter and breaks the shared TCP connection",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamTask.cancel (609) and cleanUpInvoke (566) close cancelables, which closes the writer (SubtaskCheckpointCoordinatorImpl.java:323-324), while the buffer listener stays registered on the input channels. After close, ChannelStateWriteRequestExecutorImpl.ensureRunning (125-131) throws and ChannelStateWriterImpl.enqueue (167-169) wraps it in a RuntimeException. This propagates through notifyBufferReceived or notifyBarrierReceived and RemoteInputChannel.onBuffer to CreditBasedPartitionRequestClientHandler.channelRead (173-177). That calls notifyAllChannelsOfErrorAndClose (206-222), which errors every input channel on the connection, including those of unrelated tasks."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 12619,
+      "cache_read_input_tokens": 317906,
+      "cache_creation_input_tokens": 119533,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 12619,
+          "cacheReadInputTokens": 317906,
+          "cacheCreationInputTokens": 119533,
+          "webSearchRequests": 0,
+          "costUSD": 1.2722651999999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 4906,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 119533,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 1.2722651999999999,
+      "estimated_cost_usd": null,
+      "duration_s": 94.414
+    }
+  },
+  "timestamp": "2026-12-24T18:36:43.990013+00:00"
+}

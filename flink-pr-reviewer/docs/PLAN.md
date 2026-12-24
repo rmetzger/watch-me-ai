@@ -634,6 +634,7 @@ step is a variant measured against the smoke set.
 - [x] Multi-agent review and larger bug set (2026-12-24, D23, D24): `bugs_mined`
       (131 checked pairs), `eval mine`, `eval audit`, comparison with human
       comments on 103 reviewed PRs. Results in `eval/MULTI_AGENT.md`.
+- [x] Try one verification agent per finding (2026-12-24, D25): no gain, not adopted
 - [ ] Use the multi-agent review in `flink-reviewer review` and the worker
       (both take a single skill file today)
 - [ ] Rerun it on the PRs where people found bugs we missed

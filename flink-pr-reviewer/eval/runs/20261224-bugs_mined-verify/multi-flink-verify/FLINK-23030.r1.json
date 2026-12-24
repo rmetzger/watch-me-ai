@@ -1,0 +1,644 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23030",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "0175bf5d69013a48eb501d78ac7a231c9fa335c1",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Failed connect leaves a never-completed future in `clients`, so all later requests for that ConnectionID hang\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java:76`\n\n- **Failure:** When the thread that created the map entry exhausts its attempts (a single failure with the default taskmanager.network.retries=0), connectWithRetries throws at line 104 before clientFuture.complete(...) runs. The future is neither completed exceptionally nor removed from `clients`. Concurrent waiters, and every later request for the same ConnectionID on this TaskManager (including from restarted tasks), block forever in clientFuture.get() at line 81. Nothing clears the entry: closeOpenChannelConnections only attaches thenAccept to the pending future, and destroyPartitionRequestClient requires isDone(). The old code recorded the error and woke the waiters.\n- **Fix:** Wrap the connect in try/catch. On any Throwable, remove the entry with clients.remove(connectionId, clientFuture) and call clientFuture.completeExceptionally(t), so waiters fail and later requests start a fresh attempt. Add a test where the first connect fails with concurrent waiters, followed by a second request that succeeds.\n\n## 2. [BLOCKING] connect() never checks whether the Netty connect succeeded, so ordinary async failures are not reliably retried\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java:112`\n\n- **Failure:** NettyClient.connect returns the raw bootstrap future, and await(), unlike sync(), returns normally on failure. On connection refused or connect timeout, neither isSuccess() nor cause() is checked. If the failed channel's pipeline still holds the handler, a NettyPartitionRequestClient over a dead channel is returned and cached. No retry happens, and the failure only appears later as a LocalTransportException from the partition request write. If the pipeline is already torn down, the null handler causes an NPE in checkNotNull that hides the real cause. The new retry feature therefore does not reliably handle the failures it targets. The removed operationComplete did check isSuccess() and cause(), and the tests only simulate a synchronous throw.\n- **Fix:** After await(), check future.isSuccess() and throw a RemoteTransportException carrying future.cause() on failure (or use sync(), which rethrows the cause). Add a test with a connect future that fails asynchronously, e.g. connecting to a closed port, and assert that it is retried and that the original cause is reported.\n\n## 3. [MAJOR] Connecting thread throws an unchecked CompletionException instead of IOException, bypassing callers' failure handling\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java:104`\n\n- **Failure:** When the connecting thread exhausts its attempts, connectWithRetries throws CompletionException directly on the caller's thread, outside the ExecutionException-to-IOException conversion at lines 80-84. RemoteInputChannel.requestSubpartition catches only IOException, so no PartitionConnectionException is raised and failover no longer learns which producer partition is unreachable. On the TaskExecutor.updatePartitions path, catch (IOException | InterruptedException) also misses it, so task.failExternally is not called and the exception escapes into FutureUtils.assertNoException. The old waitForChannel threw IOException.\n- **Fix:** Have connectWithRetries throw the checked RemoteTransportException (an IOException), or complete the future exceptionally and let the connecting thread also go through clientFuture.get() and its IOException conversion. Assert in a test that the connecting thread receives an IOException.\n\n## 4. [MAJOR] Interrupt during connect is swallowed and treated as a remote connection failure\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java:115`\n\n- **Failure:** When a task is cancelled and its thread is interrupted while it is the first connector blocked in await() at line 112, catch (Exception) wraps the InterruptedException in a RemoteTransportException without restoring the interrupt flag. With retries > 0 the loop reconnects and ignores the cancellation. With 0 retries a CompletionException is thrown as if the remote had failed, and the connection attempt shared with other tasks is aborted. The InterruptedException declared by createPartitionRequestClient is never raised from connect. The old waitForChannel let InterruptedException propagate while the Netty listener still completed the shared connection for other tasks.\n- **Fix:** Do not catch InterruptedException in the generic handler: declare it on connect and connectWithRetries and let it propagate without retrying. Keep one task's interrupt from failing the shared attempt, e.g. by completing the shared future from a Netty ChannelFutureListener so that callers only wait on it. At minimum, clean up the shared future so other waiters can start a new attempt.",
+  "review_usage": {
+    "input_tokens": 32,
+    "output_tokens": 25085,
+    "cache_read_input_tokens": 575832,
+    "cache_creation_input_tokens": 154598,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 22,
+        "outputTokens": 18980,
+        "cacheReadInputTokens": 430303,
+        "cacheCreationInputTokens": 113186,
+        "webSearchRequests": 0,
+        "costUSD": 0.6856183,
+        "thinkingTokens": 7699,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 113186
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 6105,
+        "cacheReadInputTokens": 145529,
+        "cacheCreationInputTokens": 41412,
+        "webSearchRequests": 0,
+        "costUSD": 0.4825418,
+        "thinkingTokens": 931,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 41412
+      }
+    },
+    "reported_cost_usd": 1.1681601,
+    "estimated_cost_usd": null,
+    "duration_s": 102.14
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "NettyClient.connect returns the raw bootstrap future, and await(), unlike sync(), returns normally on failure. On connection refused or connect timeout, neither isSuccess() nor cause() is checked.",
+    "reasoning": "Finding 2 identifies the exact root cause: await() does not rethrow a failed connect and success is never checked. It also gives the consequences: a client over a dead channel is returned and cached, no retry happens, and the failure only surfaces later on the partition request write. The other three findings describe concrete, distinct defects with plausible mechanisms: a never-completed future left in the map, an unchecked CompletionException bypassing IOException handling, and a swallowed interrupt. None appear stylistic or clearly speculative. They cannot be verified against the code here.",
+    "total_findings": 4,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 426,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2899,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 426,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2899,
+          "webSearchRequests": 0,
+          "costUSD": 0.0161381,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2899,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0161381,
+      "estimated_cost_usd": null,
+      "duration_s": 3.574
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "efa4926c463c",
+  "scoring_hash": "8e1bdcfdb8fa",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs/_includes/generated/*.html",
+            "checked": "Generated rows match the new option's key, default and type."
+          },
+          {
+            "location": "NettyShuffleEnvironmentOptions.NETWORK_RETRIES",
+            "checked": "Followed the key to NettyConfig and the factory. The default of 0 keeps a single attempt. The deprecated key equals the primary key, which has no runtime effect I identified."
+          },
+          {
+            "location": "NettyConfig.getNetworkRetries",
+            "checked": "Reads the new option from the same config object as the sibling accessors. A negative value behaves like 0."
+          },
+          {
+            "location": "NettyConnectionManager constructor",
+            "checked": "Passes retries to the factory. LocalConnectionManager needs no counterpart."
+          },
+          {
+            "location": "PartitionRequestClientFactory fields and constructors",
+            "checked": "Map value type change checked against all users of the map. getNumberOfActiveClients counts stuck futures too."
+          },
+          {
+            "location": "createPartitionRequestClient",
+            "checked": "Compared its error contract with ConnectionManager, RemoteInputChannel.requestSubpartition and the old ConnectingChannel. The failure path is broken."
+          },
+          {
+            "location": "connectWithRetries",
+            "checked": "Exception type, future completion and retry behaviour."
+          },
+          {
+            "location": "connect",
+            "checked": "Compared with the old operationComplete handling of success, failure and cancellation, and with interrupt handling."
+          },
+          {
+            "location": "closeOpenChannelConnections",
+            "checked": "Compared with the old dispose() on connecting, connected and failed entries. The only caller is RemoteInputChannel.releaseAllResources. The narrower public visibility has no outside callers."
+          },
+          {
+            "location": "destroyPartitionRequestClient / removed ConnectingChannel",
+            "checked": "Callers NettyPartitionRequestClient.close and the increment-failure loop still remove completed entries."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Failed connect leaves a never-completed future cached, so later requests hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 76,
+            "trigger": "connectWithRetries exhausts its attempts and throws CompletionException. With the default of 0 retries, one RemoteTransportException is enough.",
+            "wrong_behavior": "clientFuture.complete(...) is never reached and nothing calls completeExceptionally or removes the entry. Every concurrent waiter and every later task on this TaskManager asking for the same ConnectionID blocks forever in clientFuture.get(). This persists across job restarts for as long as the TM lives.",
+            "evidence": "PartitionRequestClientFactory.java:71-78 is `clientFuture.complete(connectWithRetries(connectionId))` with no try/catch. Line 103 throws. closeOpenChannelConnections (127-132) only attaches thenAccept to an unfinished future, which never fires. The old dispose() removed a failed or connecting entry (returned true when partitionRequestClient == null). destroyPartitionRequestClient requires isDone().",
+            "confidence": 0.98
+          },
+          {
+            "title": "Connect failure escapes as unchecked CompletionException instead of IOException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 103,
+            "trigger": "The producer TaskManager is unreachable, so the first caller's connect fails.",
+            "wrong_behavior": "RemoteInputChannel.requestSubpartition catches only IOException, so no PartitionConnectionException is raised for the first caller. The failover logic does not learn that the producer's partition is unreachable, so it may not restart the producer. The old code threw an IOException here.",
+            "evidence": "RemoteInputChannel.java:145-150 has `catch (IOException e) { throw new PartitionConnectionException(partitionId, e); }`. PartitionRequestClientFactory.java:103 `throw new CompletionException(e)` runs on the calling thread, outside the ExecutionException to IOException conversion at lines 82-84. The old waitForChannel threw IOException.",
+            "confidence": 0.97
+          },
+          {
+            "title": "connect() uses await() without checking isSuccess(), so a failed connection can be accepted",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 112,
+            "trigger": "An asynchronous connect failure (connection refused or connect timeout), which Netty reports on the future and does not throw.",
+            "wrong_behavior": "await() returns normally and channel() yields the failed channel. If the event loop has not yet destroyed the pipeline, the handler lookup succeeds and a client on a dead channel is completed into the cache. No retry happens, later requests fail on send and reuse the dead client. If the pipeline is already destroyed, the failure appears only as an NPE from checkNotNull and the real cause is lost.",
+            "evidence": "PartitionRequestClientFactory.java:112-114 has no isSuccess/cause check. The removed operationComplete branched on future.isSuccess() and cause(). Netty's await() never rethrows the failure (sync() does). The new tests only simulate a synchronous ChannelException from connect(). The pipeline-destroy timing is from Netty knowledge, not verified in the shaded jar.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Interrupt during connect is swallowed and treated as a remote failure",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 115,
+            "trigger": "Task cancellation interrupts the thread while it is in await() inside connect().",
+            "wrong_behavior": "catch (Exception) wraps the InterruptedException into RemoteTransportException and the interrupt flag stays cleared. With retries > 0 it reconnects and ignores the cancellation. With 0 retries it throws CompletionException, and the shared future stays incomplete for other tasks. The old code propagated InterruptedException and left the connection attempt usable by others.",
+            "evidence": "PartitionRequestClientFactory.java:110-121 catches Exception around `.await()`. createPartitionRequestClient declares `throws InterruptedException`, but the first caller can no longer produce it from connect. Old waitForChannel threw it from connectLock.wait.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Retries are immediate, with no backoff",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 95,
+            "trigger": "taskmanager.network.retries > 0 and a short outage that fails fast, such as connection refused or a DNS failure.",
+            "wrong_behavior": "All attempts run back to back within milliseconds, so the configured retries rarely outlast a transient fault.",
+            "evidence": "PartitionRequestClientFactory.java:95-106 loops with no delay.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 5120,
+        "cache_read_input_tokens": 55272,
+        "cache_creation_input_tokens": 31201,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 5120,
+            "cacheReadInputTokens": 55272,
+            "cacheCreationInputTokens": 31201,
+            "webSearchRequests": 0,
+            "costUSD": 0.1815392,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2266,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 31201,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.1815392,
+        "estimated_cost_usd": null,
+        "duration_s": 34.011
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "NettyShuffleEnvironmentOptions.NETWORK_RETRIES (and generated docs)",
+            "checked": "Default 0 and only read through NettyConfig; no lifecycle or threading effect."
+          },
+          {
+            "location": "NettyConfig.getNetworkRetries",
+            "checked": "Plain config read."
+          },
+          {
+            "location": "NettyConnectionManager constructor",
+            "checked": "Passes the retry count to the factory; nothing else changed."
+          },
+          {
+            "location": "PartitionRequestClientFactory fields and constructors",
+            "checked": "Map of futures is concurrent; retryNumber is final."
+          },
+          {
+            "location": "createPartitionRequestClient",
+            "checked": "Single-connector election via computeIfAbsent is atomic; failure path never completes or removes the future; the disposed-client retry loop terminates."
+          },
+          {
+            "location": "connectWithRetries",
+            "checked": "Exception type, propagation to RemoteInputChannel, SingleInputGate and TaskExecutor, and retry under interrupt."
+          },
+          {
+            "location": "connect",
+            "checked": "Netty await() semantics on failure and interrupt, and channel ownership."
+          },
+          {
+            "location": "closeOpenChannelConnections",
+            "checked": "Callback runs on the completing or releasing thread; remove is value-conditional; disposal races with the creator's increment and is retried."
+          },
+          {
+            "location": "destroyPartitionRequestClient",
+            "checked": "Removes only the entry holding this client, so a newer entry is not removed."
+          },
+          {
+            "location": "ConnectingChannel removal",
+            "checked": "Compared old failure, cancel and interrupt notification with the new future-based path."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A failed connect leaves a never-completed future in the clients map",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 76,
+            "trigger": "connectWithRetries throws after its last attempt, for example when bootstrap.connect throws synchronously, channel.pipeline().get returns null (NPE), or the connecting thread is interrupted.",
+            "wrong_behavior": "clientFuture.complete() is never reached because its argument throws. The future is neither completed exceptionally nor removed. Threads already in clientFuture.get() hang, and every later request for this ConnectionID on this TaskManager (including restarted tasks) finds the entry and blocks forever, some while holding SingleInputGate.requestLock. The job cannot recover until the TM restarts. closeOpenChannelConnections only attaches callbacks that never run.",
+            "evidence": "PartitionRequestClientFactory.java:71-81 (computeIfAbsent, complete(connectWithRetries), get); :104 throws; there is no completeExceptionally or remove on that path. destroyPartitionRequestClient :145 requires isDone(). The old code called notifyOfError to wake waiters.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Connect failure escapes as unchecked CompletionException instead of IOException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 104,
+            "trigger": "The connecting thread exhausts its retries, either on the task thread during requestPartitions or in TaskExecutor.updatePartitions via SingleInputGate.updateInputChannel for a late-resolved UnknownInputChannel.",
+            "wrong_behavior": "RemoteInputChannel only catches IOException, so no PartitionConnectionException is raised and the JobMaster does not learn that the producer partition is unreachable (partition-failure recovery is lost). On the updatePartitions path, the RuntimeException is not caught by catch (IOException | InterruptedException), reaches FutureUtils.assertNoException, and FatalExitExceptionHandler kills the whole TaskExecutor process.",
+            "evidence": "PartitionRequestClientFactory.java:76,104; RemoteInputChannel.java:145-149; TaskExecutor.java:751-771; FutureUtils.java:1073-1088.",
+            "confidence": 0.92
+          },
+          {
+            "title": "await() ignores asynchronous connect failure, so a dead channel is cached as a working client and never retried",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 112,
+            "trigger": "Connection refused or connect timeout: the normal asynchronous failure of the ChannelFuture.",
+            "wrong_behavior": "await() returns normally on failure and isSuccess/cause are never checked. The failed channel's pipeline may still hold the handler, since Netty fails the promise before closing and tearing down the pipeline. In that case a NettyPartitionRequestClient over a dead channel is returned and cached, no retry happens, and the request fails later as LocalTransportException from the write listener rather than PartitionConnectionException; other channels reuse the dead client until its ref count reaches zero. If the pipeline is already torn down, the result is an NPE that replaces the real cause.",
+            "evidence": "PartitionRequestClientFactory.java:112-114; NettyClient.java:192 returns the raw connect future; NettyPartitionRequestClient.java:105 only checks the ref counter, and :118-125 reports write failure as LocalTransportException. The old operationComplete checked isSuccess() and cause(). The test's UnstableNettyClient only throws synchronously. Which of the two outcomes occurs depends on event loop timing.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Interrupt during connect is swallowed or retried, and poisons the shared entry",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 115,
+            "trigger": "A task is cancelled (thread interrupted) while its thread is the first connector, blocked in await().",
+            "wrong_behavior": "InterruptedException is caught by catch (Exception) and wrapped as RemoteTransportException, so the interrupt status is lost. With retries > 0 the cancelled task starts further connects, each able to block for the full connect timeout. With retries = 0 it throws CompletionException and leaves the never-completed future, so other tasks sharing this ConnectionID hang. The in-flight channel is also orphaned and never closed if it later connects.",
+            "evidence": "PartitionRequestClientFactory.java:111-121 and :97-107. The old code only waited on a monitor and let InterruptedException propagate, while the netty listener still completed the shared ConnectingChannel.",
+            "confidence": 0.92
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "destroy or close callback could remove a newer entry for the same ConnectionID",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 148,
+            "reason": "Both use the two-argument clients.remove(connectionId, future) with the specific future instance, so a replacement entry is not removed."
+          },
+          {
+            "title": "Two threads could both open a connection for one ConnectionID",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 71,
+            "reason": "ConcurrentHashMap.computeIfAbsent runs the mapping function at most once per absent key, so only one caller sets isTheFirstOne."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 7893,
+        "cache_read_input_tokens": 273508,
+        "cache_creation_input_tokens": 48767,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 7893,
+            "cacheReadInputTokens": 273508,
+            "cacheCreationInputTokens": 48767,
+            "webSearchRequests": 0,
+            "costUSD": 0.3013728,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3081,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 48767,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3013728,
+        "estimated_cost_usd": null,
+        "duration_s": 53.362
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "NettyShuffleEnvironmentOptions.NETWORK_RETRIES",
+            "checked": "Default 0, Integer. The deprecated key equals the primary key; the primary key is looked up first, so it has no effect. Negative values behave like 0."
+          },
+          {
+            "location": "NettyConfig.getNetworkRetries",
+            "checked": "Reads the new option; correct."
+          },
+          {
+            "location": "NettyConnectionManager constructor",
+            "checked": "nettyConfig's retry value is passed to the factory; correct."
+          },
+          {
+            "location": "PartitionRequestClientFactory fields and constructors",
+            "checked": "The map now holds futures; the one-arg constructor defaults to 0 retries."
+          },
+          {
+            "location": "createPartitionRequestClient",
+            "checked": "Traced success, failure, concurrent waiters and a disposed client. The failure path never completes or removes the future."
+          },
+          {
+            "location": "connectWithRetries",
+            "checked": "Attempt count is retryNumber+1, correct. The failure type is unchecked CompletionException. No delay between attempts."
+          },
+          {
+            "location": "connect",
+            "checked": "await() result and success are never checked; the broad catch includes InterruptedException."
+          },
+          {
+            "location": "closeOpenChannelConnections",
+            "checked": "Traced pending, done and absent entries, and callback order relative to waiters."
+          },
+          {
+            "location": "destroyPartitionRequestClient",
+            "checked": "Identity comparison and two-arg remove are correct; absent and pending entries are no-ops. ConnectingChannel was removed."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Failed connect leaves the cached future incomplete forever; later requests hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 77,
+            "trigger": "All attempts fail (with the default 0 retries, one failure; for example, connect() throws ChannelException or the handler lookup fails), then any caller asks for the same ConnectionID, or other threads are already waiting on it.",
+            "wrong_behavior": "connectWithRetries throws before clientFuture.complete runs, so the incomplete future stays in `clients`. Every waiter and every later caller, including restarted tasks in the same TaskManager, blocks indefinitely in clientFuture.get(). One transient failure permanently poisons the connection. The old code recorded the error so waiters got an IOException.",
+            "evidence": "PartitionRequestClientFactory.java:75-83: complete(connectWithRetries(...)) has no try/completeExceptionally/remove. Lines 101-103 throw CompletionException. No other code completes or removes a pending future: closeOpenChannelConnections only attaches thenAccept, and destroy requires isDone().",
+            "confidence": 0.99
+          },
+          {
+            "title": "await() does not throw on connect failure, so failed connections are not detected or retried",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 111,
+            "trigger": "Ordinary asynchronous connect failure: connection refused, connect timeout or unreachable host. bootstrap.connect returns a future that later fails.",
+            "wrong_behavior": "await() returns normally and channel() yields the failed channel. If the handler is still in the pipeline, a NettyPartitionRequestClient on a dead channel is returned and cached: no retry, no PartitionConnectionException, and the failure appears only later as a LocalTransportException on the partition request write. If Netty has already torn the pipeline down, the failure appears only as an NPE from checkNotNull(clientHandler), which hides the real cause. The retry feature does not work for the failures it targets.",
+            "evidence": "PartitionRequestClientFactory.java:111-113 never checks isSuccess() or calls sync(). The old operationComplete branched on future.isSuccess() and passed future.cause() on. The test's UnstableNettyClient only throws synchronously. Open step: whether the pipeline is torn down before the waiter reads the handler is timing dependent; both outcomes are wrong.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Connect failure now escapes as unchecked CompletionException instead of IOException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 102,
+            "trigger": "The thread that creates the entry exhausts its retries.",
+            "wrong_behavior": "RemoteInputChannel.requestSubpartition catches only IOException to raise PartitionConnectionException. A CompletionException bypasses it, so the scheduler is not told the producer partition is unreachable and recovery does not regenerate it. The IOException(e) wrapping at line 83 never applies to this thread, and the future is never completed exceptionally.",
+            "evidence": "PartitionRequestClientFactory.java:76 and 102; RemoteInputChannel.java:146-149. Old waitForChannel threw IOException.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Interrupt during connect is swallowed and retried",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 114,
+            "trigger": "A task is cancelled (thread interrupted) while the creating thread is in await().",
+            "wrong_behavior": "catch (Exception) turns InterruptedException into RemoteTransportException, clearing the interrupt status. With retries the loop connects again and may succeed, so cancellation is ignored. With none, an unchecked CompletionException is thrown and the shared future is left incomplete, hanging other tasks on the same connection. The in-flight channel is also never closed.",
+            "evidence": "PartitionRequestClientFactory.java:110-120 and 97-104; createPartitionRequestClient declares InterruptedException, but connect() consumes it without restoring the flag.",
+            "confidence": 0.93
+          },
+          {
+            "title": "closeOpenChannelConnections during a pending connect disposes the client before waiters can take a reference, and the socket is not closed",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 128,
+            "trigger": "An input channel is released while another thread is still connecting to the same ConnectionID.",
+            "wrong_behavior": "The thenAccept callback runs inside complete(), so disposeIfNotUsed() sees a reference count of 0 before the creator increments it. The creator and possibly other waiters then open a second connection, and the first TCP channel is never closed, leaking a connection. The old code also disposed without closing, so this is largely carried over.",
+            "evidence": "PartitionRequestClientFactory.java:127-132; AtomicDisposableReferenceCounter.disposeIfNotUsed only sets a flag; NettyPartitionRequestClient closes tcpChannel only in close().",
+            "confidence": 0.55
+          },
+          {
+            "title": "Retries are made back to back with no delay",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 97,
+            "trigger": "retries > 0 and the upstream TaskManager is briefly unavailable, with an immediately failing connect such as connection refused.",
+            "wrong_behavior": "All attempts are used up within milliseconds, so the configured retries give little tolerance for a transient outage.",
+            "evidence": "PartitionRequestClientFactory.java:97-104 loops with no wait or backoff.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 5967,
+        "cache_read_input_tokens": 101523,
+        "cache_creation_input_tokens": 33218,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 5967,
+            "cacheReadInputTokens": 101523,
+            "cacheCreationInputTokens": 33218,
+            "webSearchRequests": 0,
+            "costUSD": 0.20270629999999998,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2352,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 33218,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.20270629999999998,
+        "estimated_cost_usd": null,
+        "duration_s": 39.543
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "When the thread that creates the map entry exhausts its connect attempts (one failure with the default taskmanager.network.retries=0), connectWithRetries throws at PartitionRequestClientFactory.java:104 before clientFuture.complete(...) at line 76 runs. The CompletableFuture is neither completed exceptionally nor removed from `clients`. Concurrent waiters and every later request for the same ConnectionID on this TaskManager, including restarted tasks, block forever in clientFuture.get() at line 81.",
+            "reason": "Lines 71-81 have no try/catch, completeExceptionally or remove. closeOpenChannelConnections only attaches thenAccept to a pending future, and destroyPartitionRequestClient requires isDone(), so nothing ever clears the entry. The old code recorded the error and woke waiters. NettyClient.connect can throw ChannelException synchronously, and a null handler or an interrupt also leads here.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C3"
+            ],
+            "claim": "When the connecting thread exhausts its attempts, connectWithRetries throws an unchecked CompletionException (PartitionRequestClientFactory.java:104) directly on the caller's thread, outside the ExecutionException-to-IOException conversion at lines 80-84. RemoteInputChannel.requestSubpartition (lines 145-150) catches only IOException, so no PartitionConnectionException is raised and the failure no longer identifies the unreachable producer partition to failover. On the TaskExecutor.updatePartitions path, the catch (IOException | InterruptedException) at line 763 also misses it, so task.failExternally is not called and the exception escapes into FutureUtils.assertNoException.",
+            "reason": "The throw site, the IOException-only catch in RemoteInputChannel and the catch in TaskExecutor were all read and confirm it. The old waitForChannel threw IOException.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "claim": "On an ordinary asynchronous connect failure (connection refused, connect timeout), connect() at PartitionRequestClientFactory.java:112 calls await(), which returns normally on failure, and never checks isSuccess() or cause(). If the failed channel's pipeline still holds the handler, a NettyPartitionRequestClient over a dead channel is returned and cached. No retry happens, and the failure shows up only later as a LocalTransportException from the partition request write instead of a connection failure. If the pipeline is already torn down, the null handler causes an NPE in checkNotNull that hides the real cause. The new retry feature therefore does not reliably handle the failures it targets.",
+            "reason": "NettyClient.connect returns the raw bootstrap future, and await(), unlike sync(), does not rethrow. The removed operationComplete checked isSuccess() and cause(). Which of the two outcomes occurs depends on timing, but both are wrong. The tests only simulate a synchronous throw.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "claim": "When a task is cancelled and its thread is interrupted while it is the first connector blocked in await() (PartitionRequestClientFactory.java:112), catch (Exception) at line 115 wraps the InterruptedException in a RemoteTransportException without restoring the interrupt flag. With retries > 0 the loop reconnects and ignores the cancellation. With 0 retries a CompletionException is thrown as if the remote had failed, and the connection attempt shared with other tasks is aborted. The method's declared InterruptedException is never raised from connect.",
+            "reason": "Lines 95-121 show the swallow and the retry directly. The old waitForChannel let InterruptedException propagate while the Netty listener still completed the shared connection for other tasks. This is a separate root cause from the uncompleted future.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C6"
+            ],
+            "claim": "With taskmanager.network.retries > 0, connectWithRetries retries immediately with no delay, so fast-failing connects use up all attempts within milliseconds.",
+            "reason": "True, but this is a design limitation of an opt-in feature. The option promises only a number of attempts, not a backoff, and there is no wrong result.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C5"
+            ],
+            "claim": "If an input channel is released while another thread is still connecting to the same ConnectionID, the thenAccept callback in closeOpenChannelConnections disposes the client before the creator increments its reference count. The creator then opens a second connection and the first TCP channel is not closed.",
+            "reason": "The old code behaved the same way: dispose() set disposeRequestClient, and handInChannel called disposeIfNotUsed() without closing the channel. The commit does not introduce it. Callers recover by looping and reconnecting, so the effect is a small bounded leak.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "runtime-D2"
+            ],
+            "claim": "Dismissed candidates: the destroy or close callbacks could remove a newer entry for the same ConnectionID, and two threads could both open a connection for one ConnectionID.",
+            "reason": "Both dismissals hold. Lines 130 and 148 use the two-argument remove with the specific future instance, and computeIfAbsent on a ConcurrentHashMap runs the mapping function at most once per absent key, so only one caller sets isTheFirstOne.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 4079,
+        "cache_read_input_tokens": 100879,
+        "cache_creation_input_tokens": 32988,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 4079,
+            "cacheReadInputTokens": 100879,
+            "cacheCreationInputTokens": 32988,
+            "webSearchRequests": 0,
+            "costUSD": 0.3656838,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 846,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 32988,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3656838,
+        "estimated_cost_usd": null,
+        "duration_s": 33.052
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Failed connect leaves a never-completed future in `clients`, so all later requests for that ConnectionID hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 76,
+            "failure": "When the thread that created the map entry exhausts its attempts (a single failure with the default taskmanager.network.retries=0), connectWithRetries throws at line 104 before clientFuture.complete(...) runs. The future is neither completed exceptionally nor removed from `clients`. Concurrent waiters, and every later request for the same ConnectionID on this TaskManager (including from restarted tasks), block forever in clientFuture.get() at line 81. Nothing clears the entry: closeOpenChannelConnections only attaches thenAccept to the pending future, and destroyPartitionRequestClient requires isDone(). The old code recorded the error and woke the waiters.",
+            "fix": "Wrap the connect in try/catch. On any Throwable, remove the entry with clients.remove(connectionId, clientFuture) and call clientFuture.completeExceptionally(t), so waiters fail and later requests start a fresh attempt. Add a test where the first connect fails with concurrent waiters, followed by a second request that succeeds."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "connect() never checks whether the Netty connect succeeded, so ordinary async failures are not reliably retried",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 112,
+            "failure": "NettyClient.connect returns the raw bootstrap future, and await(), unlike sync(), returns normally on failure. On connection refused or connect timeout, neither isSuccess() nor cause() is checked. If the failed channel's pipeline still holds the handler, a NettyPartitionRequestClient over a dead channel is returned and cached. No retry happens, and the failure only appears later as a LocalTransportException from the partition request write. If the pipeline is already torn down, the null handler causes an NPE in checkNotNull that hides the real cause. The new retry feature therefore does not reliably handle the failures it targets. The removed operationComplete did check isSuccess() and cause(), and the tests only simulate a synchronous throw.",
+            "fix": "After await(), check future.isSuccess() and throw a RemoteTransportException carrying future.cause() on failure (or use sync(), which rethrows the cause). Add a test with a connect future that fails asynchronously, e.g. connecting to a closed port, and assert that it is retried and that the original cause is reported."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Connecting thread throws an unchecked CompletionException instead of IOException, bypassing callers' failure handling",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 104,
+            "failure": "When the connecting thread exhausts its attempts, connectWithRetries throws CompletionException directly on the caller's thread, outside the ExecutionException-to-IOException conversion at lines 80-84. RemoteInputChannel.requestSubpartition catches only IOException, so no PartitionConnectionException is raised and failover no longer learns which producer partition is unreachable. On the TaskExecutor.updatePartitions path, catch (IOException | InterruptedException) also misses it, so task.failExternally is not called and the exception escapes into FutureUtils.assertNoException. The old waitForChannel threw IOException.",
+            "fix": "Have connectWithRetries throw the checked RemoteTransportException (an IOException), or complete the future exceptionally and let the connecting thread also go through clientFuture.get() and its IOException conversion. Assert in a test that the connecting thread receives an IOException."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Interrupt during connect is swallowed and treated as a remote connection failure",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/PartitionRequestClientFactory.java",
+            "line": 115,
+            "failure": "When a task is cancelled and its thread is interrupted while it is the first connector blocked in await() at line 112, catch (Exception) wraps the InterruptedException in a RemoteTransportException without restoring the interrupt flag. With retries > 0 the loop reconnects and ignores the cancellation. With 0 retries a CompletionException is thrown as if the remote had failed, and the connection attempt shared with other tasks is aborted. The InterruptedException declared by createPartitionRequestClient is never raised from connect. The old waitForChannel let InterruptedException propagate while the Netty listener still completed the shared connection for other tasks.",
+            "fix": "Do not catch InterruptedException in the generic handler: declare it on connect and connectWithRetries and let it propagate without retrying. Keep one task's interrupt from failing the shared attempt, e.g. by completing the shared future from a Netty ChannelFutureListener so that callers only wait on it. At minimum, clean up the shared future so other waiters can start a new attempt."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 2026,
+        "cache_read_input_tokens": 44650,
+        "cache_creation_input_tokens": 8424,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 2026,
+            "cacheReadInputTokens": 44650,
+            "cacheCreationInputTokens": 8424,
+            "webSearchRequests": 0,
+            "costUSD": 0.116858,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 85,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 8424,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.116858,
+        "estimated_cost_usd": null,
+        "duration_s": 15.726
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T18:34:33.378411+00:00"
+}

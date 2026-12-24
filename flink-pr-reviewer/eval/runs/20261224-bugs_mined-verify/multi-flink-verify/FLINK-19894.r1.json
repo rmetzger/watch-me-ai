@@ -1,0 +1,1067 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-19894",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "c54293ba385ffc8b6f7a873932da6fa1dee99b8b",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [MAJOR] from_pandas slices by label on a Float64Index and silently loses or duplicates rows\n`flink-python/pyflink/table/table_environment.py:1183`\n\n- **Failure:** `pdf[start:start + step]` is given positional offsets, but for a DataFrame with a Float64Index pandas (setup.py allows 0.23.4 to 0.25.3) treats `[]` slices as label-based and inclusive. With index=[10.0, 11.0, 12.0], the slice 0:3 matches no labels, so the resulting table is empty. With other float indexes and several splits, rows at the split boundaries can be duplicated. No error is raised, so the data is silently wrong.\n- **Fix:** Slice by position: `pdf.iloc[start:start + step]`. Add a test with a non-default float index and with splits_num > 1.\n\n## 2. [MAJOR] from_pandas without explicit types fails for datetime, time and most Decimal columns\n`flink-python/pyflink/table/table_environment.py:1191`\n\n- **Failure:** Calling `from_pandas(pdf)` or `from_pandas(pdf, names)` infers types through from_arrow_type. That returns TIMESTAMP(9) for datetime64[ns], TIME(6) for datetime.time and DECIMAL(p, s) with the inferred precision for Decimals. from_pandas then always calls `_to_java_type(result_type)`, which accepts only TIMESTAMP(3), TIME(0) and DECIMAL(38, 18) (types.py:1641-1660) and raises TypeError for anything else. The documented schema-less and names-only forms therefore fail for any ordinary datetime column.\n- **Fix:** Make the inferred types ones that `_to_java_type` supports, e.g. normalise inferred types to TIMESTAMP(3), TIME(0) and DECIMAL(38, 18) and convert the data to match. Alternatively, build the Java DataType without going through the legacy type info so that other precisions work. Add tests for schema inference with datetime, time and Decimal columns.\n\n## 3. [MAJOR] from_pandas silently drops columns when the schema length does not match the DataFrame\n`flink-python/pyflink/table/table_environment.py:1163`\n\n- **Failure:** If the user passes a list of names, a list of types or a RowType with fewer entries than the DataFrame has columns, the extra columns are discarded without an error. For lists, `zip(schema, arrow_schema)` and `zip(arrow_schema.names, schema)` truncate the row type. For a RowType, pandas_to_arrow iterates only over `range(0, len(schema))`. Surplus names or types in a longer list are also silently ignored. A simple user mistake therefore loses data unnoticed.\n- **Fix:** Before building result_type, check that the number of names, types or RowType fields equals `len(arrow_schema)`, and raise a ValueError stating both counts if they differ.\n\n## 4. [MAJOR] from_pandas tables cannot be executed on the legacy-planner BatchTableEnvironment\n`flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowTableSource.java:31`\n\n- **Failure:** from_pandas is defined on the common TableEnvironment and documented without restriction, but it always creates an AbstractArrowTableSource, which implements only StreamTableSource. The legacy batch planner's BatchTableSourceScan.translateToPlan (BatchTableSourceScan.scala:104-115) handles only BatchTableSource and InputFormatTableSource. On a legacy-planner BatchTableEnvironment, fromTableSource accepts the source, but the job then fails at planning or translation, so the table can never be executed.\n- **Fix:** Provide a source the legacy batch planner supports (a BatchTableSource or InputFormatTableSource that reads the Arrow batches) and select it in from_pandas for that environment. Otherwise, raise a clear unsupported-operation error in from_pandas for the legacy batch planner and document the limitation.\n\n## 5. [MAJOR] Arrow source ignores cancel()/stop until the whole batch has been emitted\n`flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java:192`\n\n- **Failure:** The row loop `while (nextRowId < rowCount)` never checks `running`; the flag is read only between batches. With the default `splits_num=1` the whole DataFrame is a single batch, so cancel() has no effect once emission starts. On stop-with-savepoint, cancel() is called after the savepoint completes, but the source keeps emitting the remaining rows unless the interrupt happens to hit a blocking buffer request. The stop is delayed until the DataFrame is drained, and those rows are emitted again when the job is restored from the savepoint, which duplicates them in non-transactional sinks. On cancel or failover the task thread does not wait for the source thread, so `close()` can release `root` and `allocator` while the loop is still reading those vectors.\n- **Fix:** Check the flag for every row with `while (running && nextRowId < rowCount)`. Call `indexesToEmit.pop()` only when `nextRowId >= rowCount`, so that a partly emitted batch is not removed from the state.\n\n## 6. [MINOR] from_pandas crashes on a DataFrame with zero rows\n`flink-python/pyflink/table/table_environment.py:1182`\n\n- **Failure:** For a DataFrame with columns but no rows (e.g. a filter with no matches), `step = -(-len(pdf) // splits_num)` is 0. Line 1183 then evaluates `range(0, 0, 0)` and raises `ValueError: range() arg 3 must not be zero` instead of returning an empty table. The temp file was already created and these lines are outside the try block, so the file is also left behind.\n- **Fix:** Use `step = max(1, -(-len(pdf) // splits_num))` and still write a valid Arrow stream containing the schema when there are no slices, because dump_to_stream currently writes nothing for an empty iterator. Alternatively, raise a clear error that empty DataFrames are unsupported. Compute the slices before creating the temp file, or move that code inside the try block. Add a test for an empty DataFrame.\n\n## 7. [MINOR] from_arrow_type raises NameError instead of the intended TypeError for unsupported types\n`flink-python/pyflink/table/types.py:2341`\n\n- **Failure:** The final else branch evaluates `str(dt)`, but `dt` is not defined in this function; the parameter is `arrow_type`. When from_pandas infers types for an unsigned integer, categorical (dictionary) or all-None (null) column, the user gets `NameError: name 'dt' is not defined` instead of a TypeError naming the unsupported type.\n- **Fix:** Use `str(arrow_type)`, and correct the message to say the conversion is from the Arrow type, e.g. `\"Unsupported Arrow type to convert to Flink data type: \" + str(arrow_type)`. Add a test for an unsupported type.\n\n## 8. [MINOR] splits_num defaults to 1, not to the default parallelism as documented\n`flink-python/pyflink/table/table_environment.py:1125`\n\n- **Failure:** The docstring says that if splits_num is not specified, the default parallelism will be used. The signature default is `splits_num: int = 1`, and nothing substitutes the default parallelism. When the argument is omitted in a job with parallelism greater than 1, the whole DataFrame is written as one Arrow batch and only source subtask 0 emits data, so the documented parallel source never happens by default.\n- **Fix:** Default to `splits_num: int = None` and, when it is None, use the environment's configured default parallelism. If a single split is the intended default, correct the docstring instead.",
+  "review_usage": {
+    "input_tokens": 68,
+    "output_tokens": 67843,
+    "cache_read_input_tokens": 2039371,
+    "cache_creation_input_tokens": 414535,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 40663,
+        "cacheReadInputTokens": 1202983,
+        "cacheCreationInputTokens": 237723,
+        "webSearchRequests": 0,
+        "costUSD": 1.4778883,
+        "thinkingTokens": 20859,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 237723
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 27180,
+        "cacheReadInputTokens": 836388,
+        "cacheCreationInputTokens": 176812,
+        "webSearchRequests": 0,
+        "costUSD": 2.1255096,
+        "thinkingTokens": 9443,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 176812
+      }
+    },
+    "reported_cost_usd": 3.6033979,
+    "estimated_cost_usd": null,
+    "duration_s": 282.868
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`pdf[start:start + step]` is given positional offsets, but for a DataFrame with a Float64Index pandas (setup.py allows 0.23.4 to 0.25.3) treats `[]` slices as label-based and inclusive.",
+    "reasoning": "Finding 1 identifies the same root cause as the ground truth. Positional offsets passed to `pdf[start:start+step]` are read as labels on a float index, so the slices come out empty or rows are duplicated, and no error is raised. It also proposes the correct fix, `pdf.iloc`.\n\nThe other seven findings describe distinct, concrete issues with specific failure mechanisms. They were not verified here, but none is plainly stylistic or pedantic. Finding 8, a mismatch between the docstring and the default value, is a minor but real defect. Finding 4, about legacy batch planner support, is closer to a feature limitation, though it is still an actionable failure. No findings are counted as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 485,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3814,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 485,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3814,
+          "webSearchRequests": 0,
+          "costUSD": 0.0203881,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3814,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0203881,
+      "estimated_cost_usd": null,
+      "duration_s": 3.911
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "98f5c3ffb962",
+  "scoring_hash": "8b602a460b93",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "coder_impl.py ArrowCoderImpl.encode_to_stream / _decode_one_batch_from_stream / removed tz helpers",
+            "checked": "Compared with removed code: same conversions moved to table/utils.py. A repo grep finds no other callers of the removed static methods. Timezone source matches coders.py."
+          },
+          {
+            "location": "serializers.py ArrowSerializer (init, repr, dump_to_stream, load_from_stream)",
+            "checked": "Argument order to pandas_to_arrow matches. Writer is closed. Packaging is inside pyflink.table. An empty iterator writes nothing."
+          },
+          {
+            "location": "table_environment.py _from_elements",
+            "checked": "`with temp_file` closes the file the same way the old try/finally did."
+          },
+          {
+            "location": "table_environment.py from_pandas",
+            "checked": "Followed inferred and explicit schemas through _to_java_type, the legacy-to-DataType conversion and both planners. Checked empty input, splits_num, schema lengths and timezone. See concerns."
+          },
+          {
+            "location": "types.py _from_java_type BIG_DEC",
+            "checked": "DECIMAL(38,18) is consistent with _to_java_type and ArrowUtils.defaultMethod."
+          },
+          {
+            "location": "types.py create_arrow_schema",
+            "checked": "Mirrors coders' _to_arrow_schema; uses field_type._nullable."
+          },
+          {
+            "location": "types.py from_arrow_type",
+            "checked": "Checked each output against to_arrow_type and _to_java_type, and the unsupported-type branch."
+          },
+          {
+            "location": "utils.py pandas_to_arrow / arrow_to_pandas / tz helpers",
+            "checked": "Behaviour matches the removed coder methods."
+          },
+          {
+            "location": "ArrowUtils getRootAllocator / checkArrowUsable",
+            "checked": "All former ROOT_ALLOCATOR users are updated. The static check is the moved block and is now run from two classes."
+          },
+          {
+            "location": "ArrowUtils createArrowTableSource / readArrowBatches / readNextBatch / readFully",
+            "checked": "Row vs RowData dispatch agrees with the bridgedTo call in Python. Byte-level parsing is left to the other reviewers."
+          },
+          {
+            "location": "AbstractArrowSourceFunction (open, close, initializeState, snapshotState, run, cancel, loadBatch)",
+            "checked": "Union-free list state redistributes on rescale. Offsets are updated under the checkpoint lock. Child allocator and root are closed. The running flag was compared with sibling sources."
+          },
+          {
+            "location": "AbstractArrowTableSource (ctor, isBounded, getTableSchema, getProducedDataType)",
+            "checked": "Checked against the registration rules of the planners. It is not accepted by the legacy batch environment."
+          },
+          {
+            "location": "ArrowSourceFunction / ArrowTableSource",
+            "checked": "Produced type is derived from the RowData-bridged DataType."
+          },
+          {
+            "location": "RowArrowSourceFunction / RowArrowTableSource",
+            "checked": "Compared the reader's output classes with the conversion classes of the legacy type info."
+          },
+          {
+            "location": "ArrowPythonScalarFunctionFlatMap, both Arrow operators, AbstractArrowPythonScalarFunctionRunner",
+            "checked": "Only the allocator accessor and the extracted static check changed."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "from_pandas fails on the legacy (flink planner) BatchTableEnvironment",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowTableSource.java",
+            "line": 31,
+            "trigger": "A BatchTableEnvironment on the old planner calls t_env.from_pandas(pdf).",
+            "wrong_behavior": "fromTableSource throws TableException 'Only BatchTableSource and InputFormatTableSource can be registered in BatchTableEnvironment'. The method is defined on the base TableEnvironment and is documented without this restriction, while from_elements works there.",
+            "evidence": "AbstractArrowTableSource implements only StreamTableSource. BatchTableEnvImpl.scala:105-108 rejects anything that is not a BatchTableSource or InputFormatTableSource. The sibling _from_elements uses PythonInputFormatTableSource, an InputFormatTableSource. The new tests omit PyFlinkBatchTableTestCase.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Inferred schema for datetime, time and decimal columns is rejected by _to_java_type",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1191,
+            "trigger": "t_env.from_pandas(pd.DataFrame({'t':[datetime.datetime(2020,1,1)]})) with no schema, or with only column names. The same applies to datetime.time columns, and to Decimal columns whose inferred type is not (38,18).",
+            "wrong_behavior": "pyarrow infers timestamp[ns], time64[us] or decimal(p,s), and from_arrow_type maps these to TIMESTAMP(9), TIME(6) or DECIMAL(p,s). _to_java_type then raises TypeError ('The precision must be 3 for TimestampType' and similar), so an ordinary DataFrame with a datetime column cannot be converted without spelling out the whole schema.",
+            "evidence": "types.py from_arrow_type returns TimestampType(9) for unit ns and TimeType(6) for time64[us]. types.py:1642-1660 accepts only DECIMAL(38,18), TIME(0) and TIMESTAMP(3). from_pandas calls _to_java_type(result_type). test_from_pandas_with_names drops the f10-f15 columns.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Empty DataFrame raises ValueError in from_pandas",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1183,
+            "trigger": "from_pandas(pdf) where len(pdf) == 0, e.g. a filtered-out result (with column dtypes that infer a supported type).",
+            "wrong_behavior": "step = -(-0 // 1) = 0, so range(0, 0, 0) raises 'range() arg 3 must not be zero' instead of returning an empty table. splits_num=0 raises ZeroDivisionError.",
+            "evidence": "table_environment.py: step = -(-len(pdf) // splits_num); pdf_slices = [... for start in range(0, len(pdf), step)].",
+            "confidence": 0.95
+          },
+          {
+            "title": "A names or types list shorter than the DataFrame silently drops columns",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1160,
+            "trigger": "A 3-column pdf with from_pandas(pdf, ['a','b']), a 2-element DataType list, or a RowType with 2 fields.",
+            "wrong_behavior": "zip truncates the RowType, and pandas_to_arrow iterates only over len(schema), so the third column is discarded without error. A longer list is also truncated by zip, so extra names are ignored.",
+            "evidence": "table_environment.py uses zip(schema, arrow_schema) and zip(arrow_schema.names, schema) with no length check. utils.py builds arrays for range(0, len(schema)).",
+            "confidence": 0.85
+          },
+          {
+            "title": "from_arrow_type's unsupported-type branch references undefined `dt`",
+            "file": "flink-python/pyflink/table/types.py",
+            "line": 2341,
+            "trigger": "A DataFrame with a uint8/uint32 column, an all-None column (arrow null) or a categorical column (dictionary).",
+            "wrong_behavior": "NameError: name 'dt' is not defined, instead of the intended TypeError naming the unsupported type.",
+            "evidence": "from_arrow_type's parameter is arrow_type; the else branch does str(dt).",
+            "confidence": 0.97
+          },
+          {
+            "title": "from_pandas passes the Java zone id to pytz, which rejects custom offset ids",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1182,
+            "trigger": "table_config.set_local_timezone('GMT-8:00'), a documented format, followed by from_pandas of any DataFrame, even one with no timestamp columns.",
+            "wrong_behavior": "pytz.timezone('GMT-08:00') raises UnknownTimeZoneError, so the conversion fails.",
+            "evidence": "table_config.py:53-73 documents 'GMT-8:00' and returns ZoneId.getId(). from_pandas calls pytz.timezone(...) unconditionally. coders.py uses pytz too, but only for Python UDF execution.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Legacy stream planner: the Row source emits java.sql.Timestamp for LocalZonedTimestamp columns typed as Instant",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/RowArrowSourceFunction.java",
+            "line": 52,
+            "trigger": "Old-planner StreamTableEnvironment with from_pandas(pdf, schema with TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)).",
+            "wrong_behavior": "The declared type is Types.INSTANT, but the reader produces java.sql.Timestamp, so a ClassCastException is expected in the serializer, or the legacy planner rejects the type at planning time.",
+            "evidence": "_to_java_type maps LZT(3) to Types.INSTANT. LegacyTypeInfoDataTypeConverter:108 bridges it to Instant. ArrowUtils.createRowArrowFieldReader:444-445 always returns TimestampFieldReader, which yields Timestamp. Not executed, and how the old planner handles INSTANT is unverified.",
+            "confidence": 0.4
+          },
+          {
+            "title": "splits_num docstring promises default parallelism but the default is one split",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1125,
+            "trigger": "from_pandas(pdf) with splits_num omitted in a job with parallelism greater than 1.",
+            "wrong_behavior": "A single batch is produced and only source subtask 0 emits data. The other subtasks idle, contrary to 'If not specified, the default parallelism will be used'.",
+            "evidence": "The signature has splits_num: int = 1. initializeState assigns batches by i = taskIdx; i += parallelism.",
+            "confidence": 0.6
+          },
+          {
+            "title": "cancel() before open() is overwritten by running = true",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+            "line": 118,
+            "trigger": "Task cancellation reaches the source's cancel() before open() executes.",
+            "wrong_behavior": "open() sets running=true again, so run() emits all remaining data despite the cancel.",
+            "evidence": "The field is `private transient volatile boolean running`, set true in open() and false in cancel(). Whether the StreamTask lifecycle allows this ordering here was not verified.",
+            "confidence": 0.2
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Legacy BIG_DEC type from _to_java_type has no Arrow mapping on the Java side",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/ArrowUtils.java",
+            "line": 700,
+            "reason": "LogicalTypeToArrowTypeConverter.defaultMethod handles a LegacyTypeInformationType with type class BigDecimal as Decimal(38,18)."
+          },
+          {
+            "title": "Removing the coder's static tz and batch helpers breaks other callers",
+            "file": "flink-python/pyflink/fn_execution/coder_impl.py",
+            "line": 434,
+            "reason": "A repo-wide grep finds tz_convert_* only in the new table/utils.py, with no remaining references to the old members or to ROOT_ALLOCATOR."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 15435,
+        "cache_read_input_tokens": 529098,
+        "cache_creation_input_tokens": 84999,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 15435,
+            "cacheReadInputTokens": 529098,
+            "cacheCreationInputTokens": 84999,
+            "webSearchRequests": 0,
+            "costUSD": 0.5472838,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7486,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 84999,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5472838,
+        "estimated_cost_usd": null,
+        "duration_s": 98.309
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "coder_impl.py ArrowCoderImpl.encode_to_stream / _decode_one_batch_from_stream",
+            "checked": "Still one batch per element, output buffer cleared each time; the refactor to utils adds no state or lifecycle change."
+          },
+          {
+            "location": "serializers.py ArrowSerializer.__init__/__repr__",
+            "checked": "Holds only schema, field types and timezone; nothing shared."
+          },
+          {
+            "location": "serializers.py ArrowSerializer.dump_to_stream / load_from_stream",
+            "checked": "Writer is closed in finally; with an empty iterator nothing is written; load_from_stream has no caller on this path."
+          },
+          {
+            "location": "table_environment.py _from_elements",
+            "checked": "The `with temp_file` form closes the file the same way the old try/finally did; unlink is still in the outer finally."
+          },
+          {
+            "location": "table_environment.py from_pandas",
+            "checked": "Temp file lifetime, slicing with empty input, and failures before the try block."
+          },
+          {
+            "location": "types.py create_arrow_schema / from_arrow_type, _from_java_type decimal",
+            "checked": "Pure functions with no lifecycle or state; type correctness is left to the other reviewers."
+          },
+          {
+            "location": "utils.py pandas_to_arrow / arrow_to_pandas / tz_convert_*",
+            "checked": "Stateless; arrow_to_pandas consumes the batch immediately."
+          },
+          {
+            "location": "ArrowUtils.getRootAllocator",
+            "checked": "Synchronized lazy init, shared by all callers as the old static field was."
+          },
+          {
+            "location": "ArrowUtils.checkArrowUsable",
+            "checked": "Calling it twice from two static blocks is harmless once the property is set."
+          },
+          {
+            "location": "ArrowUtils.createArrowTableSource",
+            "checked": "FileInputStream is closed by try-with-resources; all bytes are copied to heap before Python unlinks the file."
+          },
+          {
+            "location": "ArrowUtils.readArrowBatches / readNextBatch / readFully",
+            "checked": "Terminates on null metadata; EOF raises; output holds heap arrays only, no native buffers."
+          },
+          {
+            "location": "AbstractArrowSourceFunction static block, fields, constructor",
+            "checked": "Thread access to running, root, allocator and indexesToEmit."
+          },
+          {
+            "location": "AbstractArrowSourceFunction.open / close",
+            "checked": "Allocator and root release order; close before or after a failed open; close while run() is still active."
+          },
+          {
+            "location": "AbstractArrowSourceFunction.initializeState / snapshotState",
+            "checked": "Fresh start, restore, empty state and rescale redistribution of (batch,row) tuples; updates and snapshot both happen under the checkpoint lock."
+          },
+          {
+            "location": "AbstractArrowSourceFunction.run",
+            "checked": "Offset update is atomic with emit; restore at rowCount pops cleanly; cancellation checks; record batch release."
+          },
+          {
+            "location": "AbstractArrowSourceFunction.cancel / loadBatch",
+            "checked": "The volatile flag is read only by the outer loop; loadBatch allocates from the per-subtask child allocator."
+          },
+          {
+            "location": "AbstractArrowTableSource (constructor, isBounded, getTableSchema, getProducedDataType)",
+            "checked": "Immutable accessors."
+          },
+          {
+            "location": "ArrowSourceFunction / RowArrowSourceFunction (createArrowReader, getProducedType)",
+            "checked": "RowData reader reuses one row object over the live vectors; Row reader allocates a new Row for each read."
+          },
+          {
+            "location": "ArrowTableSource / RowArrowTableSource getDataStream",
+            "checked": "Parallel source at default parallelism; splits may be fewer than subtasks."
+          },
+          {
+            "location": "ArrowPythonScalarFunctionFlatMap/Operator, RowData variant, AbstractArrowPythonScalarFunctionRunner",
+            "checked": "Only switched to getRootAllocator() and the shared usability check; child allocator lifecycle unchanged."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Source emit loop ignores cancel, so close() can free Arrow buffers while the source thread is still reading them",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+            "line": 192,
+            "trigger": "Cancel or failover while run() is inside `while (nextRowId < rowCount)`. With the default splits_num=1 the whole DataFrame is one batch. StreamTask.cancel() calls cancelTask(), which sets running=false and interrupts the source thread, then allActionsCompleted(). The task thread does not join the source thread and goes on to dispose the operators.",
+            "wrong_behavior": "The inner loop never checks `running`, so the cancelled task keeps emitting the rest of the batch. Meanwhile close() runs root.close()/allocator.close() on the task thread, and the source thread reads released off-heap buffers. This can cause spurious IllegalState/NPE errors, garbage records or a native crash of the TaskManager. An interrupt only stops the thread if it happens to block.",
+            "evidence": "AbstractArrowSourceFunction.java:192-198 has no `running` check, and close() frees root and allocator without coordinating with run(). StreamTask.java:596-606 (cancel), 487-495 and 580 (disposeAllOperators). SourceStreamTask.cleanup() is empty and nothing joins sourceThread. AbstractUdfStreamOperator.dispose closes the function.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Stop-with-savepoint does not stop emission within the current batch",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+            "line": 192,
+            "trigger": "Stop-with-savepoint while a large batch is being emitted. After the savepoint completes, finishTask() calls cancelTask(), which sets running=false.",
+            "wrong_behavior": "The source keeps emitting every remaining row of the batch after the savepoint offset. Those rows reach non-transactional sinks and are emitted again on restore from the savepoint, giving duplicates. The stop is also delayed until the whole batch has drained.",
+            "evidence": "SourceStreamTask.java:157-161 finishTask calls cancelTask; AbstractArrowSourceFunction.java:192-198 does not check running. Open step: the exact ordering of the lock and mailbox between savepoint completion and finishTask was not traced.",
+            "confidence": 0.5
+          },
+          {
+            "title": "from_pandas crashes on an empty DataFrame",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1184,
+            "trigger": "t_env.from_pandas(pdf) where len(pdf) == 0, for example a filtered-out frame with typed columns.",
+            "wrong_behavior": "step = -(-0 // 1) = 0, so range(0, 0, 0) raises `ValueError: range() arg 3 must not be zero` instead of returning an empty table. The temp file created just before is also left behind, because this line is outside the try block.",
+            "evidence": "table_environment.py from_pandas: `step = -(-len(pdf) // splits_num)` followed by `range(0, len(pdf), step)`; NamedTemporaryFile(delete=False) is created earlier and unlink is only in the later try/finally.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Default single split leaves other source subtasks finishing at once, which stops checkpointing",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/ArrowTableSource.java",
+            "line": 38,
+            "trigger": "Streaming job with parallelism > 1 and checkpointing enabled, using from_pandas with the default splits_num=1, joined or unioned with an unbounded source.",
+            "wrong_behavior": "All but one Arrow source subtask get no splits and finish immediately. In this Flink version checkpoints cannot be triggered once a task has finished, so the long-running job never checkpoints again.",
+            "evidence": "table_environment.py from_pandas has splits_num=1. AbstractArrowSourceFunction.initializeState assigns batches i = taskIdx, taskIdx+p, ..., so subtasks >= the batch count get nothing and run() returns. This is a general bounded-source limitation (InputFormatSourceFunction with empty splits behaves similarly). CheckpointCoordinator was not re-read for this.",
+            "confidence": 0.25
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 12507,
+        "cache_read_input_tokens": 413990,
+        "cache_creation_input_tokens": 74496,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 12507,
+            "cacheReadInputTokens": 413990,
+            "cacheCreationInputTokens": 74496,
+            "webSearchRequests": 0,
+            "costUSD": 0.464477,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6647,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 74496,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.464477,
+        "estimated_cost_usd": null,
+        "duration_s": 82.009
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "coder_impl.py ArrowCoderImpl.encode_to_stream / _decode_one_batch_from_stream",
+            "checked": "Compared with the removed _create_batch and tz helpers; the moved logic behaves the same, including the list of series returned."
+          },
+          {
+            "location": "serializers.py ArrowSerializer (__init__, dump_to_stream, load_from_stream)",
+            "checked": "Traced a normal multi-slice write and an empty iterator; the writer is closed and no schema or batch is written for empty input."
+          },
+          {
+            "location": "table_environment.py _from_elements temp-file change",
+            "checked": "`with temp_file` closes the file exactly as the old try/finally did."
+          },
+          {
+            "location": "table_environment.py from_pandas: schema handling",
+            "checked": "RowType, name list, type list, None, empty list, length mismatch and inferred dtypes."
+          },
+          {
+            "location": "table_environment.py from_pandas: timezone, slicing, Java hand-off",
+            "checked": "Empty frame, splits_num, index types, timezone ids, temp-file cleanup, legacy type round trip (INSTANT maps to LTZ(3), SQL_TIMESTAMP to TIMESTAMP(3))."
+          },
+          {
+            "location": "types.py _from_java_type BIG_DEC",
+            "checked": "Now DECIMAL(38,18), which matches the Arrow default and _to_java_type."
+          },
+          {
+            "location": "types.py create_arrow_schema / from_arrow_type",
+            "checked": "Each Arrow type branch, its round trip through _to_java_type, and the error branch."
+          },
+          {
+            "location": "utils.py pandas_to_arrow / arrow_to_pandas / tz_convert_*",
+            "checked": "Naive and tz-aware series, null masks, column count against schema."
+          },
+          {
+            "location": "ArrowUtils getRootAllocator / checkArrowUsable",
+            "checked": "Synchronized lazy init; the property check was moved unchanged."
+          },
+          {
+            "location": "ArrowUtils createArrowTableSource / readArrowBatches / readNextBatch / readFully",
+            "checked": "Buffer size 8+metadata+body, the schema-message skip, EOF handling and the planner branch."
+          },
+          {
+            "location": "AbstractArrowSourceFunction open/close/initializeState/snapshotState/run/cancel/loadBatch",
+            "checked": "Resume offset, checkpoint-lock use, state copying of the mutated Tuple2, resource release, cancellation."
+          },
+          {
+            "location": "AbstractArrowTableSource, ArrowTableSource, RowArrowTableSource, ArrowSourceFunction, RowArrowSourceFunction",
+            "checked": "Constructors, boundedness, schema and produced type, reader creation."
+          },
+          {
+            "location": "ArrowPythonScalarFunctionFlatMap, both Arrow operators, AbstractArrowPythonScalarFunctionRunner",
+            "checked": "Only the allocator accessor and static-block refactor; equivalent."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "from_pandas slices rows by label on a float index, silently dropping or duplicating data",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1184,
+            "trigger": "A DataFrame with a Float64Index, e.g. index=[10.0, 11.0, 12.0], with the default splits_num=1; this gives step=3 and pdf[0:3].",
+            "wrong_behavior": "pandas treats [] slicing on a Float64Index as label-based, so pdf[0:3] selects labels 0..3 and returns nothing here. The table is silently empty. With other float indexes and splits_num>1, rows are lost or repeated, because label bounds are inclusive.",
+            "evidence": "`pdf_slices = [pdf[start:start + step] for start in range(0, len(pdf), step)]` uses positional offsets with `[]` instead of `.iloc`.",
+            "confidence": 0.85
+          },
+          {
+            "title": "from_pandas crashes on an empty DataFrame",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1183,
+            "trigger": "len(pdf) == 0, e.g. a filtered frame that has columns but no rows.",
+            "wrong_behavior": "step is -(-0 // 1) = 0, so range(0, 0, 0) raises 'ValueError: range() arg 3 must not be zero' instead of producing an empty table.",
+            "evidence": "table_environment.py: `step = -(-len(pdf) // splits_num)` followed by `range(0, len(pdf), step)`.",
+            "confidence": 0.97
+          },
+          {
+            "title": "from_pandas without explicit types fails for datetime, time and decimal columns",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1166,
+            "trigger": "from_pandas(pdf) or from_pandas(pdf, names) where pdf has a datetime64[ns] column, a datetime.time column, or Decimal values whose inferred precision and scale are not (38,18).",
+            "wrong_behavior": "from_arrow_type infers TimestampType(9), TimeType(6) or DecimalType(p,s). _to_java_type then raises TypeError ('The precision must be 3 for TimestampType', and so on), so ordinary pandas frames cannot be converted.",
+            "evidence": "types.py from_arrow_type maps unit 'ns' to TimestampType(9) and time64[us] to TimeType(6). _to_java_type accepts only TimestampType precision 3, TimeType precision 0 and Decimal(38,18). The new test drops f10-f15 in the names case.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Unsupported Arrow type raises NameError because `dt` is undefined",
+            "file": "flink-python/pyflink/table/types.py",
+            "line": 2341,
+            "trigger": "from_pandas on a frame with a categorical column (dictionary type), an unsigned integer column, float16, or an all-None column (null type).",
+            "wrong_behavior": "The fallback raises 'NameError: name 'dt' is not defined' instead of a TypeError that names the unsupported type.",
+            "evidence": "`raise TypeError(\"Unsupported data type to convert to Arrow type: \" + str(dt))`; the parameter is arrow_type, and there is no module-level `dt` (only locals near types.py:1377).",
+            "confidence": 0.98
+          },
+          {
+            "title": "from_pandas with a LOCAL_TIME_ZONE timestamp column fails on naive datetimes",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 66,
+            "trigger": "from_pandas(pdf, schema) with a TIMESTAMP_WITH_LOCAL_TIME_ZONE(3) field and an ordinary tz-naive datetime64[ns] column.",
+            "wrong_behavior": "s.dt.tz_localize(None) on an already naive series raises 'TypeError: Already tz-naive', so the conversion fails for the most common timestamp input.",
+            "evidence": "utils.py tz_convert_to_internal: `if is_datetime64_dtype(s.dtype): return s.dt.tz_localize(None)`. The code was moved from coder_impl, but from_pandas is a new caller that passes user data directly to it.",
+            "confidence": 0.8
+          },
+          {
+            "title": "from_pandas rejects timezone ids that Flink accepts",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1182,
+            "trigger": "table_config.set_local_timezone('GMT-8:00') (the documented custom id form), then from_pandas on any frame, even one without timestamps.",
+            "wrong_behavior": "pytz.timezone('GMT-08:00') raises UnknownTimeZoneError, so every from_pandas call fails. It also raises outside the try block, which leaves the temp file behind.",
+            "evidence": "`pytz.timezone(self.get_config().get_local_timezone())`; table_config.py get_local_timezone documents custom ids such as \"GMT-8:00\" and returns the Java ZoneId string.",
+            "confidence": 0.85
+          },
+          {
+            "title": "A schema whose length differs from the column count silently drops columns",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1155,
+            "trigger": "from_pandas(pdf_with_3_columns, ['a','b']), or a 2-element type list or RowType.",
+            "wrong_behavior": "zip truncates, and pandas_to_arrow iterates only range(len(schema)). The table is created without the third column and no error is raised.",
+            "evidence": "table_environment.py zips schema with arrow_schema without a length check; utils.py builds arrays with `for i in range(0, len(schema))`.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Arrow source does not check for cancellation while emitting a batch",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+            "line": 195,
+            "trigger": "A job is cancelled or stopped while the source is emitting a large batch; with the default splits_num=1 the whole DataFrame is one batch.",
+            "wrong_behavior": "cancel() sets running=false, but the inner loop keeps emitting every remaining row. Cancellation is delayed until the batch ends, or until an interrupt happens to hit a blocking call.",
+            "evidence": "run(): `while (running && !indexesToEmit.isEmpty())` checks running, but `while (nextRowId < rowCount)` does not.",
+            "confidence": 0.6
+          },
+          {
+            "title": "from_pandas is unusable on the old-planner batch TableEnvironment",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1197,
+            "trigger": "Calling from_pandas on a BatchTableEnvironment that uses the Flink (legacy) planner.",
+            "wrong_behavior": "A StreamTableSource is passed to fromTableSource, and the legacy batch environment accepts only batch or input-format sources, so the call is expected to fail. I did not open the Java validation to confirm this.",
+            "evidence": "AbstractArrowTableSource implements only StreamTableSource; from_pandas is defined on the common TableEnvironment; the new tests have no legacy batch variant.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Checkpoint state holds Tuple2 objects that run() mutates afterwards",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+            "line": 179,
+            "reason": "Operator list state is deep-copied with its TupleSerializer in the synchronous snapshot phase under the checkpoint lock, and run() mutates the tuple only under that same lock."
+          },
+          {
+            "title": "Java timestamp unit could differ from the unit Python wrote for LOCAL_TIME_ZONE columns",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1190,
+            "reason": "LegacyTypeInfoDataTypeConverter.java:108 maps Types.INSTANT to TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), so both sides use milliseconds."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 12721,
+        "cache_read_input_tokens": 259895,
+        "cache_creation_input_tokens": 78228,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 12721,
+            "cacheReadInputTokens": 259895,
+            "cacheCreationInputTokens": 78228,
+            "webSearchRequests": 0,
+            "costUSD": 0.46612750000000003,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6726,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 78228,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.46612750000000003,
+        "estimated_cost_usd": null,
+        "duration_s": 79.042
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "statements-C1"
+            ],
+            "claim": "When from_pandas is called on a DataFrame with a Float64Index (e.g. index=[10.0, 11.0, 12.0]), table_environment.py slices it with `pdf[start:start + step]` using positional offsets. For a Float64Index, pandas (setup.py allows 0.23.4 to 0.25.3) treats `[]` slices as label-based and inclusive. Rows are therefore silently dropped, or duplicated across splits; in the example the table is empty. `.iloc` is needed.",
+            "reason": "The code uses `[]` with positional offsets, and label-based slicing on a float index is documented pandas behaviour. An ordinary DataFrame reaches it and the result is silent data loss.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "claim": "When from_pandas gets a DataFrame with zero rows (e.g. a filtered frame with typed columns), `step = -(-len(pdf) // splits_num)` is 0. `range(0, len(pdf), step)` then raises `ValueError: range() arg 3 must not be zero` instead of returning an empty table. The temp file created just before is also left behind, because this line is outside the try block.",
+            "reason": "Follows directly from the arithmetic in the changed code. An empty DataFrame is valid input and the error is obscure.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "statements-C3"
+            ],
+            "claim": "When from_pandas(pdf) or from_pandas(pdf, names) is called on a frame with a datetime64[ns] column, a datetime.time column, or Decimals not inferred as (38,18), from_arrow_type returns TIMESTAMP(9), TIME(6) or DECIMAL(p,s). from_pandas passes that to _to_java_type, which accepts only TIMESTAMP(3), TIME(0) and DECIMAL(38,18) and raises TypeError. The documented schema-less and names-only forms therefore fail for any ordinary datetime column.",
+            "reason": "types.py:1641-1660 rejects exactly the precisions that the new from_arrow_type produces, and from_pandas always calls _to_java_type(result_type).",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C7"
+            ],
+            "claim": "When from_pandas is given a list of names, a list of types or a RowType with fewer entries than the DataFrame has columns, `zip` truncates the row type and pandas_to_arrow iterates only `range(len(schema))`. The extra columns are silently discarded with no error. Surplus names or types in a longer list are also silently ignored.",
+            "reason": "The changed code has no length check on any path. A simple user mistake silently loses data.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C4"
+            ],
+            "claim": "When from_pandas infers types for a column whose Arrow type is unsupported (unsigned integer, categorical/dictionary, all-None/null), the final else branch of from_arrow_type evaluates `str(dt)`. `dt` is undefined because the parameter is `arrow_type`. The user gets `NameError: name 'dt' is not defined` instead of the TypeError naming the unsupported type.",
+            "reason": "types.py:2341 references an undefined name in new code, and common pandas dtypes reach it.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C9"
+            ],
+            "claim": "When from_pandas is called on a legacy-planner BatchTableEnvironment, it creates an AbstractArrowTableSource, which implements only StreamTableSource. The legacy batch planner can translate only BatchTableSource or InputFormatTableSource (BatchTableSourceScan.translateToPlan). The resulting table can never be executed, although the method is defined on the common TableEnvironment and documented without this restriction.",
+            "reason": "BatchTableSourceScan.scala:104-115 handles only those two source kinds, and AbstractArrowTableSource is neither. fromTableSource itself does not call validateTableSource, so the failure comes at planning or translation, not from the 'Only BatchTableSource...' check one report cites. The feature is unusable there either way.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C8"
+            ],
+            "claim": "When from_pandas is called without splits_num in a job with parallelism greater than 1, the signature default `splits_num: int = 1` puts the whole DataFrame into one Arrow batch. Only source subtask 0 emits data. The docstring promises that the default parallelism is used when the argument is omitted, so the documented parallel source never happens by default.",
+            "reason": "The signature, the slicing code and the batch assignment in initializeState contradict the documented parameter behaviour. Nothing substitutes the default parallelism.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C1",
+              "runtime-C2",
+              "statements-C8"
+            ],
+            "claim": "When a job is cancelled, fails over or is stopped with a savepoint while AbstractArrowSourceFunction.run() is emitting a batch (by default the whole DataFrame), the inner loop `while (nextRowId < rowCount)` never checks `running`. The source thread keeps emitting the rest of the batch. On cancellation the task thread can meanwhile dispose the operator, and close() releases `root` and `allocator` while the source thread is still reading those Arrow vectors.",
+            "reason": "The missing check is evident, and StreamTask.cancel() leads to disposal without joining the source thread. Still open is whether this has a material consequence beyond a late stop or a suppressed exception. Records emitted between a savepoint and finishTask also occur with other legacy sources.",
+            "route": "verify",
+            "question": "After cancel() or finishTask() sets running=false mid-batch, what happens in the source thread and task thread until both end: can the source thread read Arrow memory already released by close(), or keep emitting long enough to cause a crash, wrong output or a materially blocked stop or cancel?"
+          },
+          {
+            "ids": [
+              "statements-C5"
+            ],
+            "claim": "When from_pandas is called with a TIMESTAMP_WITH_LOCAL_TIME_ZONE(3) field and a tz-naive datetime64[ns] column, tz_convert_to_internal in table/utils.py calls `s.dt.tz_localize(None)` on the naive series. The claim is that pandas raises TypeError ('Already tz-naive'), so the conversion fails for the most common timestamp input.",
+            "reason": "The call is there and from_pandas reaches it, but the outcome depends on pandas library behaviour. The pandas source is not in the checkout and I found no local copy.",
+            "route": "verify",
+            "question": "In pandas 0.23.4 to 0.25.3, does `Series.dt.tz_localize(None)` on a tz-naive datetime64[ns] series raise an exception or return the series unchanged?"
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C6"
+            ],
+            "claim": "When the table config's local time zone is a custom offset id such as 'GMT-08:00', from_pandas calls pytz.timezone() with the Java zone id, and pytz raises UnknownTimeZoneError even for frames without timestamps.",
+            "reason": "This is a rare setup that fails immediately with a clear error and is easily avoided by using a region id. The same limitation already exists in shared code: fn_execution/coders.py:486 and :547 pass the same Java zone id to pytz.timezone, at 486 also regardless of column types.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C7"
+            ],
+            "claim": "On the legacy stream planner, from_pandas with a TIMESTAMP_WITH_LOCAL_TIME_ZONE(3) column declares Types.INSTANT while the Row reader emits java.sql.Timestamp, which would cause a ClassCastException at runtime.",
+            "reason": "The runtime mismatch is not reached. Types.INSTANT is a BasicTypeInfo, so the legacy FlinkTypeFactory treats it as simple and typeInfoToSqlTypeName throws 'Type is not supported' at planning. That is an existing limitation of the old planner for this type, with a clear error.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C9"
+            ],
+            "claim": "If cancel() runs before open(), open() sets running back to true and run() emits all data despite the cancellation.",
+            "reason": "StreamTask.cancel() sets `canceled`, and invoke() checks it after beforeInvoke() (which opens the operators) and throws CancelTaskException before the mailbox loop starts the source thread. run() is never reached in that order.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "claim": "With parallelism greater than 1 and a single split, Arrow source subtasks without data finish immediately, so checkpoints can no longer be triggered in a long-running job.",
+            "reason": "This is a general limitation of every bounded source in this Flink version. Even with evenly distributed splits the Arrow source finishes and has the same effect. The commit does not introduce it.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "statements-D1",
+              "statements-D2"
+            ],
+            "claim": "Dismissed candidates: missing Arrow mapping for legacy BIG_DEC, broken callers of the removed coder helpers, checkpoint state aliasing mutable Tuple2 objects, and a timestamp unit mismatch between Python and Java for local-zoned timestamps.",
+            "reason": "I agree with the dismissals. ArrowUtils.defaultMethod maps the legacy BigDecimal type to Decimal(38,18). A search of the Python timezone code shows the coder using the moved helpers. DefaultOperatorStateBackendSnapshotStrategy deep-copies list state in the synchronous phase. LegacyTypeInfoDataTypeConverter:108 maps INSTANT to precision 3, matching the milliseconds Python writes.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 13914,
+        "cache_read_input_tokens": 497057,
+        "cache_creation_input_tokens": 105078,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 13914,
+            "cacheReadInputTokens": 497057,
+            "cacheCreationInputTokens": 105078,
+            "webSearchRequests": 0,
+            "costUSD": 1.2183633999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5583,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 105078,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.2183633999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 108.403
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Arrow source ignores cancel()/stop until the whole batch has been emitted",
+        "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+        "line": 192,
+        "proof": "AbstractArrowSourceFunction.java:183 checks `running` only between batches. The row loop at 192-198 (`while (nextRowId < rowCount)`) never reads it, and cancel() (207-209) does nothing except set that flag. from_pandas defaults to splits_num=1 (table_environment.py:1125, slicing at 1182-1183), so by default the whole DataFrame is one batch and the flag has no effect once emission starts.\n\nStop with savepoint: StreamTask.notifyCheckpointComplete (StreamTask.java:881-882) calls SourceStreamTask.finishTask (157-161), then cancelTask (146-155), which calls StreamSource.cancel -> userFunction.cancel() and interrupts the source thread. No code between the savepoint and finishTask pauses the source. The task thread leaves its mailbox loop only when the source thread's completion future fires (SourceStreamTask.java:134-141), so the job waits for run() to return. The interrupt ends run() only if the thread reaches a blocking wait. In LocalBufferPool.requestMemorySegmentBlocking (288-300) that wait happens only when no segment is available. If downstream keeps up, every remaining row is emitted after the savepoint offset.\n\nCancel/failover: StreamTask.cancel (596-609) calls cancelTask() and then mailboxProcessor.allActionsCompleted(), so the task thread leaves the loop without waiting for the source thread. invoke() throws CancelTaskException (487-489), and cleanUpInvoke calls disposeAllOperators(true) (580). AbstractUdfStreamOperator.dispose (113-118) closes the function, which runs root.close()/allocator.close() (AbstractArrowSourceFunction.java:125-132). SourceStreamTask.cleanup() (121-123) is empty and nothing joins sourceThread. arrowReader.read(nextRowId) at line 193 runs outside any lock, so it can overlap with or follow the release of the vectors. I did not prove a native crash; Arrow's own checks may turn the access into an exception.\n\nThe SourceFunction contract (SourceFunction.java:34-35) requires the source to break out of its main loop on cancel(). FromElementsFunction.java:152 checks isRunning for every element.",
+        "failure": "The row loop `while (nextRowId < rowCount)` never checks `running`, and with the default `splits_num=1` the whole DataFrame is a single batch. On `flink stop`, `cancel()` is called after the savepoint completes, but the source keeps emitting the remaining rows unless the interrupt happens to hit a blocking buffer request. The stop is therefore delayed until the DataFrame is drained, and those rows are emitted again when the job is restored from the savepoint, which duplicates them in non-transactional sinks. On cancel or failover the task thread does not wait for the source thread, so `close()` can release `root` and `allocator` while the loop is still reading those vectors.",
+        "fix": "Check the flag for every row with `while (running && nextRowId < rowCount)`. Call `indexesToEmit.pop()` only when `nextRowId >= rowCount`, so a partly emitted batch is not removed from the state.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 6106,
+        "cache_read_input_tokens": 140613,
+        "cache_creation_input_tokens": 34938,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 6106,
+            "cacheReadInputTokens": 140613,
+            "cacheCreationInputTokens": 34938,
+            "webSearchRequests": 0,
+            "costUSD": 0.4297786,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2677,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 34938,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4297786,
+        "estimated_cost_usd": null,
+        "duration_s": 50.661
+      }
+    },
+    {
+      "name": "verify-2",
+      "model": "claude-opus-5-6",
+      "output": {
+        "proof": "The claimed path is reached: from_pandas -> ArrowSerializer.dump_to_stream (serializers.py:40) -> pandas_to_arrow (utils.py:34) -> tz_convert_to_internal, where utils.py:65-66 calls `s.dt.tz_localize(None)` on a naive series. pandas does not raise there.\n\nIn DatetimeArray.tz_localize the only 'Already tz-...' TypeError is 'Already tz-aware, use tz_convert to convert.' It is raised only when `self.tz is not None` and the target tz is not None (pandas/core/arrays/datetimes.py:1015-1019 in the locally installed pandas). A naive series takes the else branch (1020-1026) into tzconversion.tz_localize_to_utc, whose guard `if is_utc(tz) or tz is None: return vals` (tzconversion.pyx:136-137) returns the values unchanged. pandas itself labels the `tz is None and self.tz is None` case '# no-op' (datetimes.py:1035-1037). Searching those files for 'Already tz-' found no 'Already tz-naive' message.\n\nLimits of the check: the local pandas copy is newer than the allowed range (setup.py:268, pandas>=0.23.4,<=0.25.3), and I was not permitted to run Python. From my knowledge of 0.23.4-0.25.3, tz_localize has the same structure and the same early return for tz None. The TypeError for naive data belongs to tz_convert, which utils.py:67-68 calls only for tz-aware dtypes. The naive series is therefore returned unchanged, and the conversion does not fail at this line.",
+        "verdict": "refuted",
+        "worth_reporting": false,
+        "severity": "MINOR",
+        "title": "tz_localize(None) on a tz-naive series is a no-op, not a TypeError",
+        "file": "flink-python/pyflink/table/utils.py",
+        "line": 66,
+        "failure": "",
+        "fix": "",
+        "also_found": [
+          {
+            "severity": "MINOR",
+            "title": "from_pandas crashes on an empty DataFrame",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1183,
+            "failure": "Calling from_pandas with a DataFrame that has columns but no rows (e.g. a filter result with no matches) makes `step = -(-len(pdf) // splits_num)` equal to 0 at line 1182. Line 1183 then evaluates `range(0, 0, 0)`, which raises `ValueError: range() arg 3 must not be zero`. No earlier check in from_pandas handles an empty frame, so the user gets an unrelated error instead of an empty table.",
+            "fix": "Handle len(pdf) == 0 explicitly: use `step = max(1, -(-len(pdf) // splits_num))` and, when there are no slices, still write a valid Arrow stream with the schema and zero batches (dump_to_stream currently writes nothing for an empty iterator). Otherwise raise a clear error that empty DataFrames are unsupported."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 3862,
+        "cache_read_input_tokens": 150420,
+        "cache_creation_input_tokens": 22239,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 3862,
+            "cacheReadInputTokens": 150420,
+            "cacheCreationInputTokens": 22239,
+            "webSearchRequests": 0,
+            "costUSD": 0.28527600000000003,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 884,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 22239,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.28527600000000003,
+        "estimated_cost_usd": null,
+        "duration_s": 49.107
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "MAJOR",
+            "title": "from_pandas slices by label on a Float64Index and silently loses or duplicates rows",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1183,
+            "failure": "`pdf[start:start + step]` is given positional offsets, but for a DataFrame with a Float64Index pandas (setup.py allows 0.23.4 to 0.25.3) treats `[]` slices as label-based and inclusive. With index=[10.0, 11.0, 12.0], the slice 0:3 matches no labels, so the resulting table is empty. With other float indexes and several splits, rows at the split boundaries can be duplicated. No error is raised, so the data is silently wrong.",
+            "fix": "Slice by position: `pdf.iloc[start:start + step]`. Add a test with a non-default float index and with splits_num > 1."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "from_pandas without explicit types fails for datetime, time and most Decimal columns",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1191,
+            "failure": "Calling `from_pandas(pdf)` or `from_pandas(pdf, names)` infers types through from_arrow_type. That returns TIMESTAMP(9) for datetime64[ns], TIME(6) for datetime.time and DECIMAL(p, s) with the inferred precision for Decimals. from_pandas then always calls `_to_java_type(result_type)`, which accepts only TIMESTAMP(3), TIME(0) and DECIMAL(38, 18) (types.py:1641-1660) and raises TypeError for anything else. The documented schema-less and names-only forms therefore fail for any ordinary datetime column.",
+            "fix": "Make the inferred types ones that `_to_java_type` supports, e.g. normalise inferred types to TIMESTAMP(3), TIME(0) and DECIMAL(38, 18) and convert the data to match. Alternatively, build the Java DataType without going through the legacy type info so that other precisions work. Add tests for schema inference with datetime, time and Decimal columns."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "from_pandas silently drops columns when the schema length does not match the DataFrame",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1163,
+            "failure": "If the user passes a list of names, a list of types or a RowType with fewer entries than the DataFrame has columns, the extra columns are discarded without an error. For lists, `zip(schema, arrow_schema)` and `zip(arrow_schema.names, schema)` truncate the row type. For a RowType, pandas_to_arrow iterates only over `range(0, len(schema))`. Surplus names or types in a longer list are also silently ignored. A simple user mistake therefore loses data unnoticed.",
+            "fix": "Before building result_type, check that the number of names, types or RowType fields equals `len(arrow_schema)`, and raise a ValueError stating both counts if they differ."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "from_pandas tables cannot be executed on the legacy-planner BatchTableEnvironment",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowTableSource.java",
+            "line": 31,
+            "failure": "from_pandas is defined on the common TableEnvironment and documented without restriction, but it always creates an AbstractArrowTableSource, which implements only StreamTableSource. The legacy batch planner's BatchTableSourceScan.translateToPlan (BatchTableSourceScan.scala:104-115) handles only BatchTableSource and InputFormatTableSource. On a legacy-planner BatchTableEnvironment, fromTableSource accepts the source, but the job then fails at planning or translation, so the table can never be executed.",
+            "fix": "Provide a source the legacy batch planner supports (a BatchTableSource or InputFormatTableSource that reads the Arrow batches) and select it in from_pandas for that environment. Otherwise, raise a clear unsupported-operation error in from_pandas for the legacy batch planner and document the limitation."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Arrow source ignores cancel()/stop until the whole batch has been emitted",
+            "file": "flink-python/src/main/java/org/apache/flink/table/runtime/arrow/sources/AbstractArrowSourceFunction.java",
+            "line": 192,
+            "failure": "The row loop `while (nextRowId < rowCount)` never checks `running`; the flag is read only between batches. With the default `splits_num=1` the whole DataFrame is a single batch, so cancel() has no effect once emission starts. On stop-with-savepoint, cancel() is called after the savepoint completes, but the source keeps emitting the remaining rows unless the interrupt happens to hit a blocking buffer request. The stop is delayed until the DataFrame is drained, and those rows are emitted again when the job is restored from the savepoint, which duplicates them in non-transactional sinks. On cancel or failover the task thread does not wait for the source thread, so `close()` can release `root` and `allocator` while the loop is still reading those vectors.",
+            "fix": "Check the flag for every row with `while (running && nextRowId < rowCount)`. Call `indexesToEmit.pop()` only when `nextRowId >= rowCount`, so that a partly emitted batch is not removed from the state."
+          },
+          {
+            "severity": "MINOR",
+            "title": "from_pandas crashes on a DataFrame with zero rows",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1182,
+            "failure": "For a DataFrame with columns but no rows (e.g. a filter with no matches), `step = -(-len(pdf) // splits_num)` is 0. Line 1183 then evaluates `range(0, 0, 0)` and raises `ValueError: range() arg 3 must not be zero` instead of returning an empty table. The temp file was already created and these lines are outside the try block, so the file is also left behind.",
+            "fix": "Use `step = max(1, -(-len(pdf) // splits_num))` and still write a valid Arrow stream containing the schema when there are no slices, because dump_to_stream currently writes nothing for an empty iterator. Alternatively, raise a clear error that empty DataFrames are unsupported. Compute the slices before creating the temp file, or move that code inside the try block. Add a test for an empty DataFrame."
+          },
+          {
+            "severity": "MINOR",
+            "title": "from_arrow_type raises NameError instead of the intended TypeError for unsupported types",
+            "file": "flink-python/pyflink/table/types.py",
+            "line": 2341,
+            "failure": "The final else branch evaluates `str(dt)`, but `dt` is not defined in this function; the parameter is `arrow_type`. When from_pandas infers types for an unsigned integer, categorical (dictionary) or all-None (null) column, the user gets `NameError: name 'dt' is not defined` instead of a TypeError naming the unsupported type.",
+            "fix": "Use `str(arrow_type)`, and correct the message to say the conversion is from the Arrow type, e.g. `\"Unsupported Arrow type to convert to Flink data type: \" + str(arrow_type)`. Add a test for an unsupported type."
+          },
+          {
+            "severity": "MINOR",
+            "title": "splits_num defaults to 1, not to the default parallelism as documented",
+            "file": "flink-python/pyflink/table/table_environment.py",
+            "line": 1125,
+            "failure": "The docstring says that if splits_num is not specified, the default parallelism will be used. The signature default is `splits_num: int = 1`, and nothing substitutes the default parallelism. When the argument is omitted in a job with parallelism greater than 1, the whole DataFrame is written as one Arrow batch and only source subtask 0 emits data, so the documented parallel source never happens by default.",
+            "fix": "Default to `splits_num: int = None` and, when it is None, use the environment's configured default parallelism. If a single split is the intended default, correct the docstring instead."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 3298,
+        "cache_read_input_tokens": 48298,
+        "cache_creation_input_tokens": 14557,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 3298,
+            "cacheReadInputTokens": 48298,
+            "cacheCreationInputTokens": 14557,
+            "webSearchRequests": 0,
+            "costUSD": 0.1920916,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 299,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 14557,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.1920916,
+        "estimated_cost_usd": null,
+        "duration_s": 25.495
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "from_pandas slices by label on a Float64Index and silently loses or duplicates rows",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "table_environment.py:1183 uses pdf[start:start + step] with positional offsets. setup.py:268 allows pandas 0.23.4 to 0.25.3. From knowledge of those versions (not run here), Float64Index resolves [] slices by label with an inclusive end. Nothing resets the index beforehand, so float-indexed frames silently lose or duplicate rows. The fix is a one-word change to .iloc."
+      },
+      {
+        "title": "from_pandas without explicit types fails for datetime, time and most Decimal columns",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "from_arrow_type (types.py:2303-2331) returns TIMESTAMP(9) for ns timestamps, TIME(6) for time64[us] and DECIMAL with the inferred precision. from_pandas always passes the result to _to_java_type, which raises TypeError unless the type is DECIMAL(38,18), TIME(0) or TIMESTAMP(3) (types.py:1641-1660). test_from_pandas_with_names drops f10-f15, so the author partly knew of the limit. It is undocumented, and it breaks the advertised schema-less form for ordinary datetime64[ns] columns."
+      },
+      {
+        "title": "from_pandas silently drops columns when the schema length does not match the DataFrame",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In table_environment.py from_pandas, zip(schema, arrow_schema) and zip(arrow_schema.names, schema) truncate to the shorter side with no length check. For a shorter RowType, pandas_to_arrow in table/utils.py iterates only range(0, len(schema)), so extra columns are ignored. A simple user mistake loses data silently, and a length check is cheap."
+      },
+      {
+        "title": "from_pandas tables cannot be executed on the legacy-planner BatchTableEnvironment",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "AbstractArrowTableSource implements only StreamTableSource. TableEnvImpl.scala:357-358 fromTableSource creates the operation without calling validateTableSource. BatchTableSourceScan.scala:105-117 accepts only BatchTableSource or InputFormatTableSource and otherwise throws TableException. from_pandas is on the shared TableEnvironment with no guard or documented restriction, so it needs support or an early, clear error."
+      },
+      {
+        "title": "Arrow source ignores cancel()/stop until the whole batch has been emitted",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In AbstractArrowSourceFunction.run, the inner loop `while (nextRowId < rowCount)` never reads `running`; only the outer per-batch loop does. With splits_num=1 the whole DataFrame is one batch. SourceStreamTask.cancelTask only calls cancel() and interrupts the source thread, which does not stop a non-blocking loop. StreamTask.cleanUpInvoke then disposes operators without joining that thread, so close() can free the vectors while they are being read. After stop-with-savepoint, finishTask uses the same cancel path, so rows keep being emitted. The fix is small."
+      },
+      {
+        "title": "from_pandas crashes on a DataFrame with zero rows",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In table_environment.py from_pandas, len(pdf)==0 gives step = 0, so range(0, 0, 0) raises ValueError. No earlier guard handles empty frames. The temp file is created before these lines, which sit outside the try/finally, so it is leaked too. Empty DataFrames are a realistic input and the error message is obscure."
+      },
+      {
+        "title": "from_arrow_type raises NameError instead of the intended TypeError for unsupported types",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "types.py:2341 uses str(dt), but the parameter is arrow_type (types.py:2284) and no `dt` is defined in the function. Unsigned integer, dictionary and null Arrow types match none of the branches and reach this else during schema inference, so users get a NameError. It is a trivial fix to a clear bug."
+      },
+      {
+        "title": "splits_num defaults to 1, not to the default parallelism as documented",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The from_pandas signature in table_environment.py has `splits_num: int = 1`, while its docstring says the default parallelism is used if it is not specified. Nothing in the body substitutes the parallelism. One slice yields one Arrow batch, and AbstractArrowSourceFunction.initializeState assigns it to subtask 0 only. The public API doc contradicts the behavior, so either the default or the docstring should change."
+      }
+    ],
+    "usage": {
+      "input_tokens": 6,
+      "output_tokens": 5069,
+      "cache_read_input_tokens": 160212,
+      "cache_creation_input_tokens": 71040,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 6,
+          "outputTokens": 5069,
+          "cacheReadInputTokens": 160212,
+          "cacheCreationInputTokens": 71040,
+          "webSearchRequests": 0,
+          "costUSD": 0.7017664,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1724,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 71040,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.7017664,
+      "estimated_cost_usd": null,
+      "duration_s": 39.657
+    }
+  },
+  "timestamp": "2026-12-24T18:24:03.365679+00:00"
+}

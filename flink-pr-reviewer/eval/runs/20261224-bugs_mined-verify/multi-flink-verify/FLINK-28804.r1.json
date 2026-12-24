@@ -1,0 +1,1048 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-28804",
+  "subsystem": "formats",
+  "split": "dev",
+  "introducing_sha": "f850f556f7f26f99636058481e57a251a9b654fb",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Compressed files are truncated: compressed split length is applied to decompressed bytes\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java:169`\n\n- **Failure:** A filesystem table with a deserialization-schema format (json, debezium-json, ...) reads a .gz, .deflate, .bz2 or .xz file whose decompressed size exceeds its compressed size. The enumerator leaves the file unsplit, and Reader passes `split.length()` (the compressed file length) into FileInputSplit. FileInputFormat.open wraps the stream in a decompressor but keeps that length, and DelimitedInputFormat.fillBuffer subtracts decompressed bytes from it and sets `overLimit`. `readLine()` then stops early and the remaining rows are silently dropped. This is a regression for JSON: the removed JsonInputFormat went through createInputSplits, which uses READ_WHOLE_SPLIT_FLAG for unsplittable files and read them completely.\n- **Fix:** For files with a registered decompressor (unsplittable compressed files), open the FileInputSplit with length `FileInputFormat.READ_WHOLE_SPLIT_FLAG` (-1) instead of `split.length()`. Add a test that reads a gzip JSON file larger than its compressed size.\n\n## 2. [BLOCKING] readBatch() returns the same mutable ArrayResultIterator for every batch, so batches overwrite each other\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java:190`\n\n- **Failure:** A split has more than one batch (over 100 records). FileSourceSplitReader.fetch wraps the returned iterator directly in FileRecords, and FetchTask enqueues it and fetches again without waiting for the consumer to drain it. The fetcher thread's next `readBatch()` calls `iterator.set(...)` on the same instance while the task thread is still consuming the previous batch or it is still queued. This overwrites records, num, pos and the position in place. Records are lost or duplicated, checkpoint positions are wrong, and the two threads race. A queue capacity of 1 does not help, because the fetch happens before the put.\n- **Fix:** Create a new `ArrayResultIterator` in each `readBatch()` call and remove the shared `iterator` field, or use a Pool and only reuse an iterator after `releaseBatch()` has recycled it.\n\n## 3. [BLOCKING] Restored reader does not count skipped records, so a second recovery emits duplicates\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java:194`\n\n- **Failure:** A job recovers in the middle of a split at record N, takes another checkpoint M records later while still reading that split, then fails again. `restoreReader()` calls `seek(N)`, which consumes N records but leaves `numRead` at 0. `readBatch()` uses `numRead` as the absolute skip count, so the new checkpoint stores M instead of N+M. The second recovery skips N records too few from the split start and re-emits N records as duplicates.\n- **Fix:** Account for the skipped records in `seek()`, for example `numRead += toSkip` before the loop (or increment `numRead` per skipped record). Add a test that restores, checkpoints and restores again within one split.\n\n## 4. [MAJOR] LIMIT on JSON filesystem tables returns too few rows because end-of-batch nulls are counted\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java:137`\n\n- **Failure:** A query such as `LIMIT 200` runs over a JSON file with more than 200 rows. This commit now wraps DeserializationSchemaAdapter in LimitableBulkFormat. `LimitableIterator.next()` (LimitableBulkFormat.java:126-127) increments `numRead` before calling `iterator.next()`, including the call that returns null at the end of a batch. Each exhausted 100-record batch therefore uses up one row of the limit, and the query returns 199 rows instead of 200, with no error. The counting bug is older, but this commit newly routes JSON through it with batches of only 100; the removed JsonInputFormat counted only emitted rows.\n- **Fix:** In `LimitableBulkFormat.LimitableIterator.next()`, call `iterator.next()` first and increment `numRead` only when the result is non-null. Add a test with a limit larger than one batch.\n\n## 5. [MAJOR] Changelog files (debezium-json, canal-json) are split by block and read in parallel, which loses change order\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java:153`\n\n- **Failure:** A streaming query reads a debezium-json or canal-json file that spans several HDFS blocks, with source parallelism above 1. `isSplittable()` returns true even for formats that produce updates and deletes, so FileSource creates one split per block and different subtasks read them concurrently with no ordering. A `-U`/`-D` from a later block can reach a downstream operator before the `+I` for the same key from an earlier block. For example, GroupAggFunction drops a retraction that arrives first and then counts the insert, so a deleted row stays in the result with no error. The added DebeziumJsonFileSystemITCase uses parallelism 1 and one small file, so it does not cover this.\n- **Fix:** Do not split files when the decoding format's ChangelogMode is not insert-only. Pass that flag from FileSystemTableSource into the adapter and return it from `isSplittable()`. That alone is not enough, because `FileSource.DEFAULT_NON_SPLITTABLE_FILE_ENUMERATOR` (FileSource.java:117) also points to `BlockSplittingRecursiveEnumerator::new`; change it to `NonSplittingRecursiveEnumerator::new`, or set that enumerator explicitly on the builder for changelog formats.\n\n## 6. [MAJOR] Null value in a NOT NULL primitive column fails the job with an NPE in convert()\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java:278`\n\n- **Failure:** A JSON filesystem table declares `id INT NOT NULL`, and a line lacks `id` (with the default fail-on-missing-field=false), has it as null, or has an unparsable value with `json.ignore-parse-errors=true`. The JSON format returns a row with null in that field, but `RowData.createFieldGetter` (lines 113-115) omits the `isNullAt` check for non-nullable types, so `convert()` unboxes null and throws a NullPointerException. The job fails even with `json.ignore-parse-errors=true`, which is documented to set bad fields to null, and `table.exec.sink.not-null-enforcer=drop` never gets to drop the row. The removed `JsonInputFormat` copied the field reference, so for example an INSERT into a table with a nullable column completed before this commit.\n- **Fix:** Make the getters null-safe regardless of declared nullability by building them from the nullable type: `RowData.createFieldGetter(schema.getFieldDataType(name).get().getLogicalType().copy(true), formatFields.indexOf(name))`.\n\n## 7. [MAJOR] Invalid cast of the context ClassLoader to UserCodeClassLoader in both schema adapters\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java:130`\n\n- **Failure:** A custom DeserializationSchema or SerializationSchema used through the filesystem connector calls `context.getUserCodeClassLoader()` in `open()`. The InitializationContext casts `Thread.currentThread().getContextClassLoader()` to `UserCodeClassLoader`, an unrelated interface that ordinary class loaders do not implement. This throws ClassCastException, so the reader or writer cannot start. The same cast is in SerializationSchemaAdapter.checkOpened (SerializationSchemaAdapter.java:68). No bundled format under flink-formats calls this method, so it affects custom formats only.\n- **Fix:** In both adapters, return a real `UserCodeClassLoader` that wraps the context class loader, for example `SimpleUserCodeClassLoader.create(Thread.currentThread().getContextClassLoader())`, or an anonymous implementation whose `asClassLoader()` returns it.\n\n## 8. [MAJOR] Invalid format options are swallowed and reported as a missing format\n`flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java:124`\n\n- **Failure:** A user sets an invalid format option, for example a json source with both `json.fail-on-missing-field` and `json.ignore-parse-errors` true, or a csv sink with a multi-character `csv.field-delimiter`. JsonFormatFactory and CsvFormatFactory validate these only inside createDecodingFormat/createEncodingFormat, and FactoryUtil wraps the error in a ValidationException. `discoverOptionalDecodingFormat` and `discoverOptionalEncodingFormat` (line 133) catch every ValidationException and return empty. The user then gets 'Please implement at least one of the following formats...' (json source) or 'Can not find format factory.' (csv sink), and the real option error is lost. The JSON createReader and CSV createEncoder paths removed by this commit used to surface the real error.\n- **Fix:** Treat only 'no factory of this type for the identifier' as empty. First check whether a factory exists with `FactoryUtil.discoverFactory(classLoader, formatFactoryClass, format)` and return `Optional.empty()` if that fails. Then call `helper.discoverDecodingFormat`/`discoverEncodingFormat` outside the try block so option validation errors propagate.",
+  "review_usage": {
+    "input_tokens": 78,
+    "output_tokens": 74890,
+    "cache_read_input_tokens": 2566883,
+    "cache_creation_input_tokens": 525098,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 46,
+        "outputTokens": 47640,
+        "cacheReadInputTokens": 1839964,
+        "cacheCreationInputTokens": 301869,
+        "webSearchRequests": 0,
+        "costUSD": 1.8679644,
+        "thinkingTokens": 21876,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 301869
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 32,
+        "outputTokens": 27250,
+        "cacheReadInputTokens": 726919,
+        "cacheCreationInputTokens": 223229,
+        "webSearchRequests": 0,
+        "costUSD": 2.4763438,
+        "thinkingTokens": 5953,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 223229
+      }
+    },
+    "reported_cost_usd": 4.3443082,
+    "estimated_cost_usd": null,
+    "duration_s": 283.527
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.72,
+    "matched_excerpt": "The InitializationContext casts `Thread.currentThread().getContextClassLoader()` to `UserCodeClassLoader`, an unrelated interface that ordinary class loaders do not implement.",
+    "reasoning": "Finding 7 examines the same code path as the ground-truth bug: the anonymous InitializationContext that both DeserializationSchemaAdapter and SerializationSchemaAdapter pass to open(). It reports that custom schemas fail at startup because of this context, but the cause it gives is the invalid ClassLoader cast in getUserCodeClassLoader(). It never mentions that getMetricGroup() throws UnsupportedOperationException, or that schemas registering metrics would fail. The right area and a closely related symptom are flagged, but the actual failure mechanism is not identified, and no other finding addresses metrics.\n\nNone of the eight findings is clearly stylistic or pedantic, since each describes a concrete failure scenario. Their correctness was not independently checked against the code.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 811,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4693,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 811,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4693,
+          "webSearchRequests": 0,
+          "costUSD": 0.0271641,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 311,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4693,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0271641,
+      "estimated_cost_usd": null,
+      "duration_s": 6.249
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "6b858e5d7a75",
+  "scoring_hash": "09fe0ee25879",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AvroFileFormatFactory (new): encoding format, options, RowDataAvroWriterFactory",
+            "checked": "Moved writer matches the removed one; SPI registered; codec option read with the 'avro.' prefix; the duplicate 'avro' identifier is separated by factory class."
+          },
+          {
+            "location": "AvroFileSystemFormatFactory: removed createEncoder/createBulkWriterFactory",
+            "checked": "The bulk writer replacement is picked first in createWriter; the source and compaction readers are unchanged."
+          },
+          {
+            "location": "avro META-INF/services",
+            "checked": "New factory registered."
+          },
+          {
+            "location": "CsvFileSystemFormatFactory: removed createEncoder",
+            "checked": "The sink now uses CsvFormatFactory serialization, with the same builder options and a line separator of \"\" plus '\\n'. Error handling differs (see concerns)."
+          },
+          {
+            "location": "JsonFileSystemFormatFactory deleted, and json SPI entry",
+            "checked": "Compared the old reader and writer with the new adapters: compressed files, option validation, split behaviour, CR trimming."
+          },
+          {
+            "location": "FileSystemFormatFactory: removed writer methods and WriterContext",
+            "checked": "Searched for implementers and callers; third-party format-factory-only writers no longer work."
+          },
+          {
+            "location": "AbstractFileSystemTable.getFormatDataType",
+            "checked": "Moved from the sink unchanged; excludes partition columns."
+          },
+          {
+            "location": "DeserializationSchemaAdapter constructor",
+            "checked": "Projection and partition index mapping are consistent with getFormatDataType ordering."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.createDeserialization",
+            "checked": "The InitializationContext casts the ClassLoader to UserCodeClassLoader."
+          },
+          {
+            "location": "DeserializationSchemaAdapter createReader/restoreReader/isSplittable/getProducedType",
+            "checked": "Compared with StreamFormatAdapter for position tracking and with FileSource enumerators for splitting."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.Reader",
+            "checked": "Checked the batch size against the array size, the checkpoint position, seek and close."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.LineBytesInputFormat and RecordCollector",
+            "checked": "Checked open, split length handling against DelimitedInputFormat and decompression, convert, RowKind, multi-record collect."
+          },
+          {
+            "location": "FileSystemTableFactory.createDynamicTableSink",
+            "checked": "Argument order matches the new constructor; checked the exception swallowing in the discover helpers."
+          },
+          {
+            "location": "FileSystemTableSink constructor, copy",
+            "checked": "All fields are passed in order; the constructor check still accepts a formatFactory-only setup."
+          },
+          {
+            "location": "FileSystemTableSink.createCompactReaderFactory",
+            "checked": "The JSON and debezium path goes through CompactBulkReader over uncompressed sink files; partition values come from the path."
+          },
+          {
+            "location": "FileSystemTableSink.createWriter",
+            "checked": "Precedence is bulk then serialization; formatFactory is no longer used for writing."
+          },
+          {
+            "location": "FileSystemTableSink.getChangelogMode",
+            "checked": "Matches createWriter precedence; throws for a format-factory-only setup."
+          },
+          {
+            "location": "FileSystemTableSource.getScanRuntimeProvider / createSourceProvider",
+            "checked": "Filter and limit handling preserved; the deserialization path uses the full format type and projected fields."
+          },
+          {
+            "location": "FileSystemTableSource.getChangelogMode",
+            "checked": "Precedence matches the runtime provider."
+          },
+          {
+            "location": "RowDataPartitionComputer RowKind",
+            "checked": "RowKind is copied; the no-partition path returns the input row."
+          },
+          {
+            "location": "SerializationSchemaAdapter",
+            "checked": "Lazy open and delimiter; same UserCodeClassLoader cast as the deserialization adapter."
+          },
+          {
+            "location": "TestCsv factory and Scala/Java tests",
+            "checked": "Test code only; skipped."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Compressed JSON files are silently truncated by the new source path",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 169,
+            "trigger": "A filesystem table with format=json (or debezium-json, canal-json, maxwell-json) reads a data.json.gz (or .deflate/.bz2/.xz) file whose decompressed size exceeds its compressed size.",
+            "wrong_behavior": "Only about compressed-length bytes of decompressed data are read, plus at most one buffered record. The remaining rows are dropped with no error. The old JsonInputFormat read such files completely.",
+            "evidence": "BlockSplittingRecursiveEnumerator does not block-split compressed files; NonSplittingRecursiveEnumerator:109 creates the split with length = file.getLen() (compressed size). The adapter passes that length in FileInputSplit. FileInputFormat:807,820 sets splitLength to it and wraps the stream in a decompressor. DelimitedInputFormat:681-706 counts decompressed bytes against splitLength, sets overLimit, and readLine:542 then stops. The old path used FileInputFormat.createInputSplits, which sets len = READ_WHOLE_SPLIT_FLAG (FileInputFormat:612) for unsplittable files.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Record position is not restored after recovery, so a second failover replays records",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 147,
+            "trigger": "Checkpoint mid-split at N records, fail, restore (seek(N)), checkpoint again after M more records, fail again.",
+            "wrong_behavior": "seek() does not set numRead, so the second checkpoint records M instead of N+M. The next restore skips only M records and emits records again.",
+            "evidence": "restoreReader calls reader.seek(...); seek() only calls inputFormat.nextRecord. numRead (line 165) is only incremented in readBatch (line 189) and is used as skipCount (line 178). The sibling StreamFormatAdapter passes getRecordsAfterOffset() as the initial skip count to its Reader (lines 103-105).",
+            "confidence": 0.9
+          },
+          {
+            "title": "Invalid format option errors are now swallowed and replaced by misleading errors",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 80,
+            "trigger": "A filesystem json source with json.fail-on-missing-field=true and json.ignore-parse-errors=true (or a bad json.timestamp-format-standard), or a csv sink with a two-character csv.field-delimiter.",
+            "wrong_behavior": "The JSON source fails with 'Please implement at least one of the following formats...'. The CSV sink fails with 'Can not find format factory.'. The real option error is lost; before this change the format factory reported it directly.",
+            "evidence": "FactoryUtil:466-473 and 501-509 wrap creation errors in ValidationException. FileSystemTableFactory:120-135 catches and returns empty. The JSON FileSystemFormatFactory that validated in createReader was deleted. CSV keeps its FileSystemFormatFactory, so the sink constructor passes and getChangelogMode/createWriter (FileSystemTableSink:450, 359) throw the generic TableException.",
+            "confidence": 0.85
+          },
+          {
+            "title": "New changelog-capable source splits files and reads them in parallel, losing changelog order",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 152,
+            "trigger": "A debezium-json/canal-json/maxwell-json filesystem source with a file spanning several blocks (or several files) and source parallelism > 1.",
+            "wrong_behavior": "A -U/-D for a key in a later split can reach downstream before its +I or +U from an earlier split, which gives a wrong final materialized result.",
+            "evidence": "isSplittable() returns true unconditionally, so FileSource uses BlockSplittingRecursiveEnumerator and hands splits to any reader. FileSystemTableSource.getChangelogMode now returns the format's changelog mode. Open step: how much ordering users can expect across multiple files; block-splitting one file is what this adapter adds.",
+            "confidence": 0.45
+          },
+          {
+            "title": "InitializationContext.getUserCodeClassLoader casts a ClassLoader to UserCodeClassLoader",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 130,
+            "trigger": "A custom (De)SerializationSchema used through the filesystem connector calls context.getUserCodeClassLoader() (or getMetricGroup()) in open().",
+            "wrong_behavior": "ClassCastException, since the thread context ClassLoader does not implement UserCodeClassLoader. getMetricGroup throws UnsupportedOperationException. The same code is at SerializationSchemaAdapter:68.",
+            "evidence": "DeserializationSchemaAdapter:130 and SerializationSchemaAdapter getUserCodeClassLoader both do (UserCodeClassLoader) Thread.currentThread().getContextClassLoader(). No built-in format was found calling it.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Formats implementing only FileSystemFormatFactory can no longer be used as sinks",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 122,
+            "trigger": "A third-party format that provides only a FileSystemFormatFactory (with createEncoder or createBulkWriterFactory) is used in INSERT INTO.",
+            "wrong_behavior": "The sink constructor still accepts it, but getChangelogMode throws 'Can not find format factory.'. The writer methods were removed from the interface, so existing @Override implementations also stop compiling.",
+            "evidence": "FileSystemTableSink:122-126 accepts formatFactory alone; createWriter:352-361 and getChangelogMode:444-451 never use it. FileSystemFormatFactory.createEncoder and createBulkWriterFactory were removed.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "CSV sink output format changes when moving from the old encoder to CsvFormatFactory",
+            "file": "flink-formats/flink-csv/src/main/java/org/apache/flink/formats/csv/CsvFileSystemFormatFactory.java",
+            "line": 158,
+            "reason": "configureSerializationSchema (CsvFormatFactory:207-231) applies the same options as the removed encoder. The serializer uses withLineSeparator(\"\"), and the adapter appends '\\n'. The old platform-charset String round trip is gone."
+          },
+          {
+            "title": "Avro sink would pick AvroFormatFactory serialization instead of the Avro container writer",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSink.java",
+            "line": 353,
+            "reason": "createWriter checks bulkWriterFormat first, and AvroFileFormatFactory is registered as a BulkWriterFormatFactory for 'avro'."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 15305,
+        "cache_read_input_tokens": 704810,
+        "cache_creation_input_tokens": 109903,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15305,
+            "cacheReadInputTokens": 704810,
+            "cacheCreationInputTokens": 109903,
+            "webSearchRequests": 0,
+            "costUSD": 0.6631750000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6795,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 109903,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6631750000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 99.055
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AvroFileFormatFactory: createEncodingFormat, identifiers, option sets",
+            "checked": "Anonymous EncodingFormat is stateless; codec is read from options and captured in the writer factory."
+          },
+          {
+            "location": "AvroFileFormatFactory.RowDataAvroWriterFactory",
+            "checked": "Moved unchanged: a writer, converter and schema are created per file, with no shared mutable state."
+          },
+          {
+            "location": "AvroFileSystemFormatFactory: removed writer methods",
+            "checked": "Writing now goes through AvroFileFormatFactory, which is registered in the service file."
+          },
+          {
+            "location": "CsvFileSystemFormatFactory: removed createEncoder/createBulkWriterFactory",
+            "checked": "The write path now uses SerializationSchemaAdapter; no lifecycle state lost. Output byte format not assessed."
+          },
+          {
+            "location": "JsonFileSystemFormatFactory: deleted, service entry removed",
+            "checked": "Compared its split, limit and compression behaviour with the replacement path; differences are reported as concerns."
+          },
+          {
+            "location": "FileSystemFormatFactory: removed methods and WriterContext",
+            "checked": "No runtime state or lifecycle involved."
+          },
+          {
+            "location": "AbstractFileSystemTable.getFormatDataType",
+            "checked": "Pure function of schema and partition keys."
+          },
+          {
+            "location": "DeserializationSchemaAdapter: constructor and fields",
+            "checked": "Read-only after construction and shared safely across readers."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.createDeserialization",
+            "checked": "The schema is cloned and opened per reader, so threads do not share it. The class-loader cast is wrong."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.createReader/restoreReader/isSplittable/getProducedType",
+            "checked": "Checked restore against FileSourceSplitReader, and splittability against the enumerator and compressed input."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.Reader constructor/readBatch/seek/close",
+            "checked": "Fresh array per batch and close closes the stream. Skip-count bookkeeping is wrong after restore."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.LineBytesInputFormat open/reachedEnd/readRecord/convert/nextRecord/RecordCollector",
+            "checked": "Split boundaries follow DelimitedInputFormat; multi-record lines are queued and counted per record; row kind is kept; new output row per record."
+          },
+          {
+            "location": "FileSystemTableFactory.createDynamicTableSink",
+            "checked": "Argument order matches the new constructor."
+          },
+          {
+            "location": "FileSystemTableSink: constructor and fields",
+            "checked": "Assignments only."
+          },
+          {
+            "location": "FileSystemTableSink.createCompactReaderFactory (deserialization branch)",
+            "checked": "Full projection; partition values come from the file path; compaction files are read whole from offset 0."
+          },
+          {
+            "location": "FileSystemTableSink.createWriter",
+            "checked": "Serialization adapter is used when there is no bulk writer; the formatFactory writer path is removed."
+          },
+          {
+            "location": "FileSystemTableSink.getChangelogMode/copy",
+            "checked": "Delegates to the format; copy passes all fields in order."
+          },
+          {
+            "location": "FileSystemTableSource.getScanRuntimeProvider/createSourceProvider",
+            "checked": "Filters are still applied before the decoder is created; the deserialization path now goes through FileSource and LimitableBulkFormat."
+          },
+          {
+            "location": "FileSystemTableSource.getChangelogMode",
+            "checked": "Branch order matches the runtime provider."
+          },
+          {
+            "location": "RowDataPartitionComputer.projectColumns",
+            "checked": "Row kind is now set on the reused row for every record."
+          },
+          {
+            "location": "SerializationSchemaAdapter.encode/checkOpened",
+            "checked": "Transient flag gives a lazy open per deserialized instance on the task thread; a failed open is retried. The class-loader cast is wrong."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "restoreReader skips records but does not advance numRead, so later checkpoints store too small a skip count",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 204,
+            "trigger": "A JSON or Debezium filesystem source checkpoints at skip count 500 in a split, fails and restores. seek(500) runs, another 100 records are emitted, a new checkpoint is taken, and the job fails again.",
+            "wrong_behavior": "The second checkpoint stores 100 instead of 600, because positions restart from 0 after restore. The next restore re-reads and re-emits records 101-600, so data is duplicated.",
+            "evidence": "seek() (DeserializationSchemaAdapter.java:204-209) only calls inputFormat.nextRecord and never changes numRead. readBatch() uses skipCount = numRead and passes it to ArrayResultIterator.set (:187-201). ArrayResultIterator.set (:68-73) uses it as the base of each record's checkpoint position.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Compressed (.gz/.deflate) JSON files are silently truncated",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 174,
+            "trigger": "Read a filesystem table with 'format'='json' containing a .gz file whose decompressed size is well above its compressed size and the read buffer.",
+            "wrong_behavior": "Reading stops after roughly the compressed file length of decompressed bytes (plus one buffer), and the remaining rows are dropped without an error. The deleted JsonInputFormat read such files completely.",
+            "evidence": "BlockSplittingRecursiveEnumerator does not split compressed files but gives the split length = file.getLen(). The adapter passes split.length() into FileInputSplit. FileInputFormat.open (:807, :820) keeps splitLength as the compressed length while wrapping the stream in an inflater. DelimitedInputFormat.fillBuffer (:681-702) subtracts decompressed bytes and sets overLimit, after which readLine (:542) returns false. The old createInputSplits path used READ_WHOLE_SPLIT_FLAG (FileInputFormat.java:611-613).",
+            "confidence": 0.93
+          },
+          {
+            "title": "LIMIT pushdown now returns too few rows for JSON, because LimitableBulkFormat counts the end-of-batch null as a record",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 137,
+            "trigger": "SELECT * FROM json_fs_table LIMIT 200 over a single split with at least 200 rows. The adapter returns batches of 100.",
+            "wrong_behavior": "The first batch advances the counter to 101 (100 records plus the null), so the second batch emits only 99 and the query returns 199 rows. Larger limits lose about one row per batch. The previous JsonInputFormat path enforced the limit exactly.",
+            "evidence": "LimitableBulkFormat.LimitableIterator.next (:122-127) calls numRead.incrementAndGet() before iterator.next(), including the call that returns null. createSourceProvider (FileSystemTableSource.java:136-138) wraps the new DeserializationSchemaAdapter in it, and the adapter uses BATCH_SIZE = 100. The counting code is older, but this commit newly routes JSON through it.",
+            "confidence": 0.9
+          },
+          {
+            "title": "InitializationContext.getUserCodeClassLoader casts a ClassLoader to UserCodeClassLoader",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 144,
+            "trigger": "A DeserializationSchema or SerializationSchema used with the filesystem connector calls context.getUserCodeClassLoader() in open().",
+            "wrong_behavior": "ClassCastException, so the reader or writer fails to start. The same cast is in SerializationSchemaAdapter.java:68. No built-in format was shown to call it.",
+            "evidence": "Both anonymous contexts return (UserCodeClassLoader) Thread.currentThread().getContextClassLoader(). UserCodeClassLoader is a Flink interface (see SimpleUserCodeClassLoader) that ordinary class loaders do not implement.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Shared DeserializationSchema used concurrently by several readers",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 132,
+            "reason": "createDeserialization() clones the schema with InstantiationUtil.clone for every LineBytesInputFormat, so each reader has its own instance."
+          },
+          {
+            "title": "Records retained in a batch are overwritten by object reuse",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 282,
+            "reason": "convert() allocates a new GenericRowData per record through newOutputRow(), and readBatch() allocates a new array per batch."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 13611,
+        "cache_read_input_tokens": 403681,
+        "cache_creation_input_tokens": 87548,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 13611,
+            "cacheReadInputTokens": 403681,
+            "cacheCreationInputTokens": 87548,
+            "webSearchRequests": 0,
+            "costUSD": 0.5266941,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5910,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 87548,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5266941,
+        "estimated_cost_usd": null,
+        "duration_s": 84.464
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "AvroFileFormatFactory (encoding format, options, RowDataAvroWriterFactory)",
+            "checked": "Writer body is identical to the removed one. toRowDataType() is notNull, so the schema is still a record. The codec option is read with the same prefix, and the SPI entry is registered."
+          },
+          {
+            "location": "AvroFileSystemFormatFactory / CsvFileSystemFormatFactory removals",
+            "checked": "Compared CSV encoder options and newline handling with CsvFormatFactory: same builder options, line separator is empty, one '\\n' is added. Avro writing moved to the bulk factory."
+          },
+          {
+            "location": "JsonFileSystemFormatFactory deletion and SPI entry",
+            "checked": "Compared with JsonFormatFactory plus the adapter: schema without partition columns and CR stripping are kept. Compression handling, null/NOT NULL fields and limit behave differently (see concerns)."
+          },
+          {
+            "location": "FileSystemFormatFactory interface",
+            "checked": "Encoder/BulkWriter methods removed. All in-repo writers have a BulkWriter or Serialization factory."
+          },
+          {
+            "location": "AbstractFileSystemTable.getFormatDataType",
+            "checked": "Moved unchanged; excludes partition columns."
+          },
+          {
+            "location": "DeserializationSchemaAdapter constructor, createDeserialization, getters",
+            "checked": "Projection index maps, empty projection, serializability of getters, the classloader cast and NOT NULL getters."
+          },
+          {
+            "location": "DeserializationSchemaAdapter createReader/restoreReader/isSplittable/getProducedType",
+            "checked": "Split, skip count and compression handling."
+          },
+          {
+            "location": "DeserializationSchemaAdapter.Reader (readBatch, seek, close)",
+            "checked": "Iterator reuse, skip-count accounting after restore, end of input."
+          },
+          {
+            "location": "LineBytesInputFormat and RecordCollector",
+            "checked": "open, partition values, CR strip, multi-record collect, row kind, end handling."
+          },
+          {
+            "location": "FileSystemTableFactory.createDynamicTableSink",
+            "checked": "Argument order matches the constructor."
+          },
+          {
+            "location": "FileSystemTableSink constructor/copy",
+            "checked": "Field order and copy arguments are consistent."
+          },
+          {
+            "location": "FileSystemTableSink.createCompactReaderFactory",
+            "checked": "Deserialization branch: full schema, all fields, context has createTypeInformation."
+          },
+          {
+            "location": "FileSystemTableSink.createWriter and getChangelogMode",
+            "checked": "Precedence of bulk writer over serialization; formatFactory-only throws, and no in-repo format is in that state."
+          },
+          {
+            "location": "FileSystemTableSource.getScanRuntimeProvider/createSourceProvider/getChangelogMode",
+            "checked": "Precedence is consistent, filters are still applied to bulk formats, limit wrapper now also covers deserialization formats."
+          },
+          {
+            "location": "RowDataPartitionComputer.projectColumnsToWrite",
+            "checked": "Row kind is now set on the reused row."
+          },
+          {
+            "location": "SerializationSchemaAdapter",
+            "checked": "Lazy open with transient flag, delimiter, initialization context."
+          },
+          {
+            "location": "TestCsvFileSystemFormatFactory / ITCases",
+            "checked": "Test code, not reviewed for defects."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Reader reuses one ArrayResultIterator while earlier batches may still be queued",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 190,
+            "trigger": "A JSON or debezium-json filesystem source split with more than 100 records. The fetcher thread calls readBatch() again before the task thread has drained the previous batch (the handover queue holds more than one element).",
+            "wrong_behavior": "set() overwrites records, num, pos and the position of the iterator object the consumer is still holding or has queued. Records are lost or duplicated, checkpoint positions are wrong, and the two threads race.",
+            "evidence": "DeserializationSchemaAdapter.java:164 has a single `iterator` field and :190-191 resets and returns it. BulkFormat.java:138-143 says the returned iterator must not be immediately reused and suggests a Pool. FileSourceSplitReader.java:70 passes the returned object on directly; ArrayResultIterator.set (:68-73) mutates it in place.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Compressed text files are truncated when read through the adapter",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 169,
+            "trigger": "A JSON filesystem table over a .gz (or other known compressed) file whose decompressed size exceeds its compressed size.",
+            "wrong_behavior": "Only about as many decompressed bytes as the compressed file length are read, plus the completion of the current line. The remaining rows are silently lost, or a partial line fails to parse. The deleted JsonInputFormat read such files whole.",
+            "evidence": "The enumerator leaves compressed files unsplit, with length equal to the file length (BlockSplittingRecursiveEnumerator.java:91-93). The adapter passes split.length() into FileInputSplit (:169). FileInputFormat.open sets splitLength to it and wraps the stream in a decompressor (FileInputFormat.java:807, 846-848). DelimitedInputFormat.fillBuffer (:666-702) then counts decompressed bytes against splitLength; only READ_WHOLE_SPLIT_FLAG (-1, set by createInputSplits at FileInputFormat.java:612) reads to EOF.",
+            "confidence": 0.9
+          },
+          {
+            "title": "restoreReader does not carry the skipped count into numRead",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 147,
+            "trigger": "Restore a split at records-after-offset = N, take another checkpoint after M more records, then fail again.",
+            "wrong_behavior": "The second checkpoint records M instead of N+M, so the next restore skips too few records and re-emits N records (duplicates).",
+            "evidence": "restoreReader calls reader.seek(N) (:147), and seek (:194-199) only consumes records without updating numRead, which stays 0. readBatch uses skipCount = numRead (:178) as the absolute position passed to set() (:190).",
+            "confidence": 0.97
+          },
+          {
+            "title": "LIMIT on JSON sources now returns fewer rows than requested",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 137,
+            "trigger": "SELECT * FROM json_table LIMIT 150 over a file with 1000 lines, so the limit is pushed down.",
+            "wrong_behavior": "The source stops after 149 rows: the exhausted 100-record batch counts one phantom record against the limit, and in general one row is lost per completed batch. The query returns too few rows.",
+            "evidence": "The deserialization path now wraps the format in LimitableBulkFormat (:136-138). LimitableIterator.next increments numRead before calling iterator.next(), even when that returns null (LimitableBulkFormat.java:121-127). BATCH_SIZE is 100. The old JsonInputFormat counted only emitted rows (`emitted >= limit`). The wrapper bug is older, but JSON newly depends on it.",
+            "confidence": 0.85
+          },
+          {
+            "title": "NPE for null or missing values in NOT NULL columns",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 278,
+            "trigger": "A JSON table with `id INT NOT NULL` and a line that lacks `id` or has `\"id\": null`, with default fail-on-missing-field=false.",
+            "wrong_behavior": "The getter unboxes null and the job fails with a NullPointerException. The old reader copied the object reference (jsonRow.getField) and passed null through.",
+            "evidence": "RowData.createFieldGetter skips the isNullAt check for non-nullable types (RowData.java:310-312). convert() calls these getters on the deserialized GenericRowData (:275-278). The deleted JsonInputFormat.readRecord used getField/setField.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Changelog source (debezium-json) is read with block splitting, losing change order",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 153,
+            "trigger": "A debezium-json file spanning several filesystem blocks, read with source parallelism above 1.",
+            "wrong_behavior": "Different subtasks read different blocks of one change log concurrently, so a delete or update for a key can be emitted before its insert. Downstream materialized results are then wrong.",
+            "evidence": "isSplittable() returns true unconditionally (:153), so FileSource uses BlockSplittingRecursiveEnumerator (FileSource.java:208-209). The adapter is also used for formats whose ChangelogMode contains updates and deletes (FileSystemTableSource.java:123-128, 201-209).",
+            "confidence": 0.5
+          },
+          {
+            "title": "InitializationContext.getUserCodeClassLoader always throws ClassCastException",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 130,
+            "trigger": "A (de)serialization schema whose open() calls context.getUserCodeClassLoader(), for example a third-party format.",
+            "wrong_behavior": "The context class loader is a plain ClassLoader, not a UserCodeClassLoader, so the cast throws and the reader or writer fails to open. SerializationSchemaAdapter.java:68 has the same cast. getMetricGroup() also throws.",
+            "evidence": "DeserializationSchemaAdapter.java:130 and SerializationSchemaAdapter.java:68 cast Thread.currentThread().getContextClassLoader() to the UserCodeClassLoader interface. No bundled format under flink-formats calls it.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Avro sink schema could become a nullable union because the row type now comes from TableSchema",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroFileFormatFactory.java",
+            "line": 81,
+            "reason": "TableSchema.toRowDataType() returns ROW(fields).notNull() (TableSchema.java:244-250), so the schema is still a record."
+          },
+          {
+            "title": "CSV writes could change output now that the serialization schema replaces the old encoder",
+            "file": "flink-formats/flink-csv/src/main/java/org/apache/flink/formats/csv/CsvFileSystemFormatFactory.java",
+            "line": 155,
+            "reason": "CsvFormatFactory.configureSerializationSchema (:207-231) applies the same options, the schema uses an empty line separator, and the adapter adds '\\n'."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 18724,
+        "cache_read_input_tokens": 731473,
+        "cache_creation_input_tokens": 104418,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 18724,
+            "cacheReadInputTokens": 731473,
+            "cacheCreationInputTokens": 104418,
+            "webSearchRequests": 0,
+            "costUSD": 0.6780953,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 9171,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 104418,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6780953,
+        "estimated_cost_usd": null,
+        "duration_s": 118.728
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "claim": "When a filesystem table with a deserialization-schema format (json, debezium-json, ...) reads a compressed file (.gz, .deflate, .bz2, .xz) whose decompressed size exceeds its compressed size, DeserializationSchemaAdapter.Reader passes split.length() (the compressed file length) into FileInputSplit. DelimitedInputFormat.fillBuffer counts decompressed bytes against that length and sets overLimit, so readLine stops early. The remaining rows are silently dropped. The deleted JsonInputFormat went through createInputSplits, which uses READ_WHOLE_SPLIT_FLAG for unsplittable files and read them completely.",
+            "reason": "I read the whole chain. BlockSplittingRecursiveEnumerator leaves compressed files unsplit, FileInputFormat.open keeps splitLength and wraps the stream in a decompressor, and fillBuffer subtracts decompressed bytes and sets overLimit. This is silent data loss and a regression for JSON.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C3"
+            ],
+            "claim": "After a failover, DeserializationSchemaAdapter.restoreReader calls seek(N), which consumes N records but never sets numRead. readBatch then uses numRead (starting at 0) as the skip count, so a checkpoint taken M records after the restore stores M instead of N+M. A second failover skips too few records and re-emits N records as duplicates.",
+            "reason": "The diff shows seek() does not touch numRead and readBatch passes it as skipCountOfFirst. ArrayResultIterator.set uses that value as the absolute checkpoint position.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C1"
+            ],
+            "claim": "When a split has more than one batch (over 100 records), DeserializationSchemaAdapter.Reader.readBatch resets and returns the same ArrayResultIterator instance every time. The fetcher thread calls readBatch for the next batch while the previous batch is still queued or being consumed by the task thread. set() then overwrites records, num, pos and the position in place, so records are lost or duplicated, checkpoint positions are wrong, and the two threads race.",
+            "reason": "FileSourceSplitReader.fetch wraps the returned iterator directly in FileRecords. FetchTask.run enqueues it and calls fetch() again on its next run without waiting for the consumer to drain it. Even a queue capacity of 1 does not prevent this, because fetch happens before put. ArrayResultIterator.set mutates in place, and the adapter uses no pool or recycler.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "claim": "With LIMIT pushed down on a JSON filesystem table (for example LIMIT 200 over a file with more than 200 rows), FileSystemTableSource now wraps DeserializationSchemaAdapter in LimitableBulkFormat. Its LimitableIterator.next increments numRead before calling iterator.next(), including the call that returns null at the end of each batch. Each exhausted 100-record batch uses up one row of the limit, so the query returns fewer rows than requested (199 instead of 200). The old JsonInputFormat counted only emitted rows.",
+            "reason": "I read LimitableBulkFormat.LimitableIterator.next and FileRecords.nextRecordFromSplit, which passes the null-returning call through as the end-of-batch signal. The counting bug is older, but this commit newly routes JSON through it with batches of 100, which gives silently wrong results.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3"
+            ],
+            "claim": "When a format option is invalid (a json source with both json.fail-on-missing-field and json.ignore-parse-errors true, or a csv sink with a multi-character csv.field-delimiter), FileSystemTableFactory's discoverOptionalDecodingFormat/discoverOptionalEncodingFormat catch the ValidationException and return empty. With the FileSystemFormatFactory reader/writer paths that used to validate these options removed, the user now gets 'Please implement at least one of the following formats...' (json source) or 'Can not find format factory.' (csv sink). The real option error is lost.",
+            "reason": "FactoryUtil wraps creation errors in ValidationException, FileSystemTableFactory ignores it, and JsonFormatFactory/CsvFormatFactory validate only inside createDecodingFormat/createEncodingFormat. The deleted JSON createReader and CSV createEncoder used to surface the real error. An ordinary user mistake now gives an actively misleading message with no cause.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C4",
+              "statements-C7"
+            ],
+            "claim": "When a custom SerializationSchema or DeserializationSchema used through the filesystem connector calls context.getUserCodeClassLoader() in open(), the InitializationContext in DeserializationSchemaAdapter.createDeserialization and SerializationSchemaAdapter.checkOpened casts the thread's context ClassLoader to the unrelated interface UserCodeClassLoader. This throws ClassCastException, so the reader or writer cannot start.",
+            "reason": "The invalid cast is visible in both new classes, and ordinary class loaders do not implement UserCodeClassLoader. This commit opens the connector to any pluggable (de)serialization format, and such formats may use this public context method. No bundled format under flink-formats calls it, so it affects custom formats only. The unsupported getMetricGroup is an explicit limitation and not part of this case.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C6"
+            ],
+            "claim": "When a debezium-json, canal-json or similar changelog file spans several filesystem blocks and the source parallelism is above 1, DeserializationSchemaAdapter.isSplittable() returns true unconditionally. FileSource therefore splits the file by block and different subtasks read the parts concurrently. A delete or update for a key can be emitted before its earlier insert, which gives wrong materialized results downstream.",
+            "reason": "The unconditional isSplittable and the exposure of the format's changelog mode are confirmed in the code. Whether out-of-order changes actually lead to wrong results depends on split assignment, on how the planner and downstream operators treat such a source, and on any documented ordering expectation. I have not read those.",
+            "route": "verify",
+            "question": "For one multi-block debezium-json file read with source parallelism above 1, can two subtasks process different blocks of that file at the same time so that changes for the same key reach a downstream stateful operator or sink out of file order and produce a wrong final result, or does something in split assignment, planning or documentation rule this out?"
+          },
+          {
+            "ids": [
+              "statements-C5"
+            ],
+            "claim": "When a JSON filesystem table declares a primitive column NOT NULL (for example id INT NOT NULL) and a line lacks that field or has it as null, with default fail-on-missing-field=false, DeserializationSchemaAdapter.LineBytesInputFormat.convert uses RowData.createFieldGetter. For non-nullable types that getter skips the isNullAt check and unboxes null, so the job fails with a NullPointerException. The old JsonInputFormat copied the field reference with getField/setField and did not fail there.",
+            "reason": "The getter behavior and the null left in the row by the JSON converter are confirmed. It is open whether such a query worked before this commit, because downstream code for a NOT NULL primitive column may have failed on the null anyway.",
+            "route": "verify",
+            "question": "Before this commit, did a query reading a JSON filesystem table with a NOT NULL primitive column and a missing or null value for it complete (for example SELECT * with collect, an insert into another table, or a query that projects the column), or did it already fail downstream on the same null?"
+          },
+          {
+            "ids": [
+              "contracts-C6"
+            ],
+            "claim": "A third-party format that provides only a FileSystemFormatFactory can no longer be used as a sink: createEncoder and createBulkWriterFactory were removed from the interface, and FileSystemTableSink.getChangelogMode/createWriter throw 'Can not find format factory.' although the constructor still accepts such a format.",
+            "reason": "FileSystemFormatFactory is annotated @Internal and the writer methods were removed on purpose in favor of BulkWriterFormatFactory/SerializationFormatFactory. Old implementations already fail at compile time, and in-repo formats have replacements. What remains is a loose constructor check that fails immediately.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "runtime-D1",
+              "runtime-D2",
+              "statements-D1",
+              "statements-D2"
+            ],
+            "claim": "Dismissed candidates: CSV sink output changing with CsvFormatFactory, the Avro sink picking the wrong writer, a DeserializationSchema shared between readers, records in a batch overwritten by object reuse, and the Avro sink schema becoming a nullable union.",
+            "reason": "The named code rules these out. createWriter checks bulkWriterFormat first and AvroFileFormatFactory is registered for 'avro'. createDeserialization clones the schema for each input format. convert() allocates a new row per record and readBatch a new array per batch. The specialists cite toRowDataType() returning a NOT NULL row, and CsvFormatFactory applying the same options with an empty line separator while the adapter adds the newline.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 10828,
+        "cache_read_input_tokens": 246687,
+        "cache_creation_input_tokens": 86974,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 10828,
+            "cacheReadInputTokens": 246687,
+            "cacheCreationInputTokens": 86974,
+            "webSearchRequests": 0,
+            "costUSD": 0.9617214,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3103,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 86974,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9617214,
+        "estimated_cost_usd": null,
+        "duration_s": 82.564
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Changelog files (debezium-json, canal-json) are split by block and read in parallel, which loses change order",
+        "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+        "line": 153,
+        "proof": "1. The commit makes this reachable. FileSystemTableSource.getScanRuntimeProvider previously threw UnsupportedOperationException for deserializationFormat; it now builds a FileSource over DeserializationSchemaAdapter (FileSystemTableSource.java:123-128). getChangelogMode now returns the format's mode (:205-206) instead of insertOnly.\n2. DeserializationSchemaAdapter.isSplittable() returns true regardless of changelog mode (:152-154), and LimitableBulkFormat.java:71-72 delegates to it. FileSourceBuilder then selects BlockSplittingRecursiveEnumerator (FileSource.java:208-210).\n3. BlockSplittingRecursiveEnumerator.java:96-107 creates one FileSourceSplit per block. HadoopFileSystem.getFileBlockLocations (HadoopFileSystem.java:90-115) returns the real HDFS blocks.\n4. StaticFileSplitEnumerator.assignNextEvents (:111-122) gives the next split to whichever subtask asks. LocalityAwareSplitAssigner keeps splits in a HashSet (:61) and picks by locality, with no file affinity or offset order. Even a single reader can therefore get the blocks out of order.\n5. The planner does not prevent it. CommonPhysicalTableSourceScan.scala:86 calls env.fromSource with no parallelism restriction. DynamicSourceUtils.validateScanSourceForStreaming (:240-271) accepts a changelog with UPDATE_BEFORE and UPDATE_AFTER; only batch mode rejects it (:288). A search of filesystem.md, debezium.md and canal.md found no ordering restriction.\n6. The result is wrong downstream. GroupAggFunction.java:143-149 drops a retraction that arrives before any accumulator exists for the key, so the later insert is counted and never retracted.\nThe added DebeziumJsonFileSystemITCase uses setParallelism(1) (:87) and one small file, so it does not cover this.",
+        "failure": "A streaming query reads a debezium-json or canal-json file that spans several HDFS blocks, with source parallelism above 1. `isSplittable()` returns true even for formats that produce updates and deletes, so FileSource creates one split per block and different subtasks read them concurrently with no ordering. A `-U`/`-D` from a later block can reach a downstream operator before the `+I` for the same key from an earlier block. For example, GroupAggFunction drops a retraction that arrives first and then counts the insert, so a deleted row stays in the result with no error.",
+        "fix": "Do not split files when the decoding format's ChangelogMode is not insert-only. Pass that flag from FileSystemTableSource into the adapter and return it from `isSplittable()`. That alone is not enough, because `FileSource.DEFAULT_NON_SPLITTABLE_FILE_ENUMERATOR` (FileSource.java:117) also points to `BlockSplittingRecursiveEnumerator::new`; change it to `NonSplittingRecursiveEnumerator::new`, or set that enumerator explicitly on the builder for changelog formats.",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "Restored reader does not count skipped records, so a second recovery emits duplicates",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 194,
+            "failure": "A job recovers in the middle of a split, takes another checkpoint while still reading that split, then fails again. `restoreReader()` calls `seek(n)`, which skips n records but leaves `numRead` at 0, so `readBatch()` reports positions starting from 0 (`skipCount = numRead`, lines 178-190). FileSourceRecordEmitter.java:46 stores that position with NO_OFFSET, so the next checkpoint holds only the records read since the first recovery. The second recovery skips n records too few from the split start and emits them again, which gives duplicate rows.",
+            "fix": "Add the skipped records to `numRead` in `seek()`, for example `numRead += toSkip` before the loop."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 7047,
+        "cache_read_input_tokens": 283008,
+        "cache_creation_input_tokens": 66963,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 7047,
+            "cacheReadInputTokens": 283008,
+            "cacheCreationInputTokens": 66963,
+            "webSearchRequests": 0,
+            "costUSD": 0.7332936,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 961,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 66963,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7332936,
+        "estimated_cost_usd": null,
+        "duration_s": 53.436
+      }
+    },
+    {
+      "name": "verify-2",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Null value in a NOT NULL primitive column fails the job with an NPE in convert()",
+        "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+        "line": 278,
+        "proof": "Settled by reading the code; no job was run.\n\nNew path:\n- JsonToRowDataConverters.convertField returns null for a missing field when failOnMissingField=false. wrapIntoNullableConverter returns null for a JSON null, and also for an unparsable value when ignoreParseErrors=true. Neither looks at the column's nullability, so the GenericRowData holds null.\n- DeserializationSchemaAdapter:113-115 builds the getters with RowData.createFieldGetter(<declared type>, pos). For a non-nullable type, createFieldGetter returns the raw getter without the isNullAt wrapper (`if (!fieldType.isNullable()) return fieldGetter;`).\n- For INT the raw getter is row.getInt(pos), and GenericRowData.java:149 does `return (int) this.fields[pos]`, which throws an NPE on null.\n- convert() (line 278) is called from nextRecord() (line 290), outside deserialize(). No ignore-parse-errors handling covers it, so the source fails.\n\nOld path, which completed:\n- JsonInputFormat.readRecord copied the reference with returnRecord.setField(.., jsonRow.getField(..)), with no unboxing.\n- Downstream, `INSERT INTO sink SELECT * FROM json_src` with a nullable sink column is null-safe. RowDataSerializer.copyRowData (line 156) and toBinaryRow (line 194) check isNullAt before calling the getter. Generated field access also checks isNullAt (GenerateUtils.scala:692).\n- SinkNotNullEnforcer checks only the sink table's NOT NULL columns (CommonPhysicalSink.scala:82-87), so a nullable sink column accepts the null. With table.exec.sink.not-null-enforcer=drop, a NOT NULL sink drops the row instead of failing.\n- The CSV writer (RowDataToCsvConverters:95) checks isNullAt, and other writers use the nullable sink type.\n\nSo such inserts completed before this commit and now fail in the source.",
+        "failure": "A JSON filesystem table declares `id INT NOT NULL`, and a line lacks `id`, has it as null, or has an unparsable value with `json.ignore-parse-errors=true`. The JSON format returns a row with null in that field, but `RowData.createFieldGetter` omits the `isNullAt` check for non-nullable types, so `convert()` unboxes null and throws a NullPointerException. The job fails even with `json.ignore-parse-errors=true`, which is documented to set bad fields to null, and `table.exec.sink.not-null-enforcer=drop` never gets to drop the row. The removed `JsonInputFormat` copied the field reference, so for example an INSERT into a table with a nullable column completed before this commit.",
+        "fix": "Make the getters null-safe regardless of declared nullability by building them from the nullable type: `RowData.createFieldGetter(schema.getFieldDataType(name).get().getLogicalType().copy(true), formatFields.indexOf(name))`.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 5269,
+        "cache_read_input_tokens": 148123,
+        "cache_creation_input_tokens": 48435,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 5269,
+            "cacheReadInputTokens": 148123,
+            "cacheCreationInputTokens": 48435,
+            "webSearchRequests": 0,
+            "costUSD": 0.5225166,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1670,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 48435,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5225166,
+        "estimated_cost_usd": null,
+        "duration_s": 44.671
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Compressed files are truncated: compressed split length is applied to decompressed bytes",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 169,
+            "failure": "A filesystem table with a deserialization-schema format (json, debezium-json, ...) reads a .gz, .deflate, .bz2 or .xz file whose decompressed size exceeds its compressed size. The enumerator leaves the file unsplit, and Reader passes `split.length()` (the compressed file length) into FileInputSplit. FileInputFormat.open wraps the stream in a decompressor but keeps that length, and DelimitedInputFormat.fillBuffer subtracts decompressed bytes from it and sets `overLimit`. `readLine()` then stops early and the remaining rows are silently dropped. This is a regression for JSON: the removed JsonInputFormat went through createInputSplits, which uses READ_WHOLE_SPLIT_FLAG for unsplittable files and read them completely.",
+            "fix": "For files with a registered decompressor (unsplittable compressed files), open the FileInputSplit with length `FileInputFormat.READ_WHOLE_SPLIT_FLAG` (-1) instead of `split.length()`. Add a test that reads a gzip JSON file larger than its compressed size."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "readBatch() returns the same mutable ArrayResultIterator for every batch, so batches overwrite each other",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 190,
+            "failure": "A split has more than one batch (over 100 records). FileSourceSplitReader.fetch wraps the returned iterator directly in FileRecords, and FetchTask enqueues it and fetches again without waiting for the consumer to drain it. The fetcher thread's next `readBatch()` calls `iterator.set(...)` on the same instance while the task thread is still consuming the previous batch or it is still queued. This overwrites records, num, pos and the position in place. Records are lost or duplicated, checkpoint positions are wrong, and the two threads race. A queue capacity of 1 does not help, because the fetch happens before the put.",
+            "fix": "Create a new `ArrayResultIterator` in each `readBatch()` call and remove the shared `iterator` field, or use a Pool and only reuse an iterator after `releaseBatch()` has recycled it."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Restored reader does not count skipped records, so a second recovery emits duplicates",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 194,
+            "failure": "A job recovers in the middle of a split at record N, takes another checkpoint M records later while still reading that split, then fails again. `restoreReader()` calls `seek(N)`, which consumes N records but leaves `numRead` at 0. `readBatch()` uses `numRead` as the absolute skip count, so the new checkpoint stores M instead of N+M. The second recovery skips N records too few from the split start and re-emits N records as duplicates.",
+            "fix": "Account for the skipped records in `seek()`, for example `numRead += toSkip` before the loop (or increment `numRead` per skipped record). Add a test that restores, checkpoints and restores again within one split."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "LIMIT on JSON filesystem tables returns too few rows because end-of-batch nulls are counted",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableSource.java",
+            "line": 137,
+            "failure": "A query such as `LIMIT 200` runs over a JSON file with more than 200 rows. This commit now wraps DeserializationSchemaAdapter in LimitableBulkFormat. `LimitableIterator.next()` (LimitableBulkFormat.java:126-127) increments `numRead` before calling `iterator.next()`, including the call that returns null at the end of a batch. Each exhausted 100-record batch therefore uses up one row of the limit, and the query returns 199 rows instead of 200, with no error. The counting bug is older, but this commit newly routes JSON through it with batches of only 100; the removed JsonInputFormat counted only emitted rows.",
+            "fix": "In `LimitableBulkFormat.LimitableIterator.next()`, call `iterator.next()` first and increment `numRead` only when the result is non-null. Add a test with a limit larger than one batch."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Changelog files (debezium-json, canal-json) are split by block and read in parallel, which loses change order",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 153,
+            "failure": "A streaming query reads a debezium-json or canal-json file that spans several HDFS blocks, with source parallelism above 1. `isSplittable()` returns true even for formats that produce updates and deletes, so FileSource creates one split per block and different subtasks read them concurrently with no ordering. A `-U`/`-D` from a later block can reach a downstream operator before the `+I` for the same key from an earlier block. For example, GroupAggFunction drops a retraction that arrives first and then counts the insert, so a deleted row stays in the result with no error. The added DebeziumJsonFileSystemITCase uses parallelism 1 and one small file, so it does not cover this.",
+            "fix": "Do not split files when the decoding format's ChangelogMode is not insert-only. Pass that flag from FileSystemTableSource into the adapter and return it from `isSplittable()`. That alone is not enough, because `FileSource.DEFAULT_NON_SPLITTABLE_FILE_ENUMERATOR` (FileSource.java:117) also points to `BlockSplittingRecursiveEnumerator::new`; change it to `NonSplittingRecursiveEnumerator::new`, or set that enumerator explicitly on the builder for changelog formats."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Null value in a NOT NULL primitive column fails the job with an NPE in convert()",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 278,
+            "failure": "A JSON filesystem table declares `id INT NOT NULL`, and a line lacks `id` (with the default fail-on-missing-field=false), has it as null, or has an unparsable value with `json.ignore-parse-errors=true`. The JSON format returns a row with null in that field, but `RowData.createFieldGetter` (lines 113-115) omits the `isNullAt` check for non-nullable types, so `convert()` unboxes null and throws a NullPointerException. The job fails even with `json.ignore-parse-errors=true`, which is documented to set bad fields to null, and `table.exec.sink.not-null-enforcer=drop` never gets to drop the row. The removed `JsonInputFormat` copied the field reference, so for example an INSERT into a table with a nullable column completed before this commit.",
+            "fix": "Make the getters null-safe regardless of declared nullability by building them from the nullable type: `RowData.createFieldGetter(schema.getFieldDataType(name).get().getLogicalType().copy(true), formatFields.indexOf(name))`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Invalid cast of the context ClassLoader to UserCodeClassLoader in both schema adapters",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DeserializationSchemaAdapter.java",
+            "line": 130,
+            "failure": "A custom DeserializationSchema or SerializationSchema used through the filesystem connector calls `context.getUserCodeClassLoader()` in `open()`. The InitializationContext casts `Thread.currentThread().getContextClassLoader()` to `UserCodeClassLoader`, an unrelated interface that ordinary class loaders do not implement. This throws ClassCastException, so the reader or writer cannot start. The same cast is in SerializationSchemaAdapter.checkOpened (SerializationSchemaAdapter.java:68). No bundled format under flink-formats calls this method, so it affects custom formats only.",
+            "fix": "In both adapters, return a real `UserCodeClassLoader` that wraps the context class loader, for example `SimpleUserCodeClassLoader.create(Thread.currentThread().getContextClassLoader())`, or an anonymous implementation whose `asClassLoader()` returns it."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Invalid format options are swallowed and reported as a missing format",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/FileSystemTableFactory.java",
+            "line": 124,
+            "failure": "A user sets an invalid format option, for example a json source with both `json.fail-on-missing-field` and `json.ignore-parse-errors` true, or a csv sink with a multi-character `csv.field-delimiter`. JsonFormatFactory and CsvFormatFactory validate these only inside createDecodingFormat/createEncodingFormat, and FactoryUtil wraps the error in a ValidationException. `discoverOptionalDecodingFormat` and `discoverOptionalEncodingFormat` (line 133) catch every ValidationException and return empty. The user then gets 'Please implement at least one of the following formats...' (json source) or 'Can not find format factory.' (csv sink), and the real option error is lost. The JSON createReader and CSV createEncoder paths removed by this commit used to surface the real error.",
+            "fix": "Treat only 'no factory of this type for the identifier' as empty. First check whether a factory exists with `FactoryUtil.discoverFactory(classLoader, formatFactoryClass, format)` and return `Optional.empty()` if that fails. Then call `helper.discoverDecodingFormat`/`discoverEncodingFormat` outside the try block so option validation errors propagate."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 4106,
+        "cache_read_input_tokens": 49101,
+        "cache_creation_input_tokens": 20857,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 4106,
+            "cacheReadInputTokens": 49101,
+            "cacheCreationInputTokens": 20857,
+            "webSearchRequests": 0,
+            "costUSD": 0.2588122,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 219,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 20857,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2588122,
+        "estimated_cost_usd": null,
+        "duration_s": 28.799
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Compressed files are truncated: compressed split length is applied to decompressed bytes",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "DeserializationSchemaAdapter.Reader builds FileInputSplit with split.length(). BlockSplittingRecursiveEnumerator.java:91-93 keeps compressed files as one split. FileInputFormat.decorateInputStream (line 844) wraps the stream in a decompressor, while splitLength stays at the compressed size (line 807). DelimitedInputFormat.fillBuffer (681-702) subtracts decompressed bytes from splitLength and then sets overLimit, and readLine (542) returns false. The remaining rows are silently dropped. The removed JSON path used createInputSplits, which sets READ_WHOLE_SPLIT_FLAG for unsplittable files (FileInputFormat.java:601-612), so this is a regression."
+      },
+      {
+        "title": "readBatch() returns the same mutable ArrayResultIterator for every batch",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Reader holds one final ArrayResultIterator and calls set() on it in every readBatch(). ArrayResultIterator.set (68-73) overwrites records, num, pos and position in place. FileSourceSplitReader.fetch (70-71) wraps that iterator without copying it. FetchTask.run (57-67) enqueues the batch and fetches again without waiting for the consumer to finish. Any split with more than 100 records can therefore lose or duplicate rows, with a data race between the two threads."
+      },
+      {
+        "title": "Restored reader does not count skipped records, so a second recovery emits duplicates",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "DeserializationSchemaAdapter.Reader.seek() consumes records but never updates numRead. readBatch() then passes numRead (0 after a restore) as skipCount with NO_OFFSET. FileSourceRecordEmitter.java:46 stores that value as the split position. After a restore at N, the next checkpoint records M instead of N+M, and a second restore re-emits N records. This breaks exactly-once."
+      },
+      {
+        "title": "LIMIT on JSON filesystem tables returns too few rows because end-of-batch nulls are counted",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "LimitableBulkFormat.java:123-127 increments numRead before calling iterator.next(), including the call that returns null at the end of a batch. FileSystemTableSource.createSourceProvider (line 137) now wraps DeserializationSchemaAdapter in this format, and its batches hold 100 records. LIMIT 200 on a single large file therefore yields 199 rows. The counting bug is older, but this commit newly exposes JSON to it. The removed JsonInputFormat counted only emitted rows."
+      },
+      {
+        "title": "Changelog files are split by block and read in parallel, which loses change order",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "DeserializationSchemaAdapter.isSplittable() always returns true, and FileSystemTableSource.getChangelogMode now exposes the update/delete modes of the deserialization format. BlockSplittingRecursiveEnumerator.java:100-107 creates one split per block, and different subtasks can read them concurrently. For a multi-block debezium-json file with parallelism above 1, a delete can overtake its insert and give silently wrong results. FileSource.java:117 also uses the block-splitting enumerator as the non-splittable default, as the review says. Order across separate files is not guaranteed either, but order within one file should be kept."
+      },
+      {
+        "title": "Null value in a NOT NULL primitive column fails the job with an NPE in convert()",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "RowData.createFieldGetter (310-312) returns the getter without an isNullAt check for non-nullable types. JsonToRowDataConverters.convertField (352-380) can return null for missing or bad fields, so convert() unboxes null. The trigger needs input data that violates the NOT NULL constraint the user declared. Null-unchecked access is the normal contract for non-nullable types, and the failure is loud, not silent. Making the getter tolerant is optional hardening."
+      },
+      {
+        "title": "Invalid cast of the context ClassLoader to UserCodeClassLoader in both schema adapters",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "DeserializationSchemaAdapter.java:130 and SerializationSchemaAdapter.java:68 cast Thread.getContextClassLoader() to UserCodeClassLoader. That is a separate interface, and its implementations in the repo are wrappers such as SimpleUserCodeClassLoader (line 25), not ClassLoaders. Any custom schema that calls getUserCodeClassLoader() in open() gets a ClassCastException. No bundled format under flink-formats calls it, but it is a public API contract and the fix is one line with SimpleUserCodeClassLoader.create."
+      },
+      {
+        "title": "Invalid format options are swallowed and reported as a missing format",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "FileSystemTableFactory.java:122-135 catches every ValidationException and returns empty. FactoryUtil (466-474, 501-509) wraps option errors in ValidationException, and JsonFormatFactory.java:64 and CsvFormatFactory.java:97 validate options inside those calls. The catch is older, but this commit removed JsonFileSystemFormatFactory.createReader and the CSV createEncoder, which validated options again and surfaced the real error. JSON sources now fail with 'Please implement at least one of the following formats' and CSV sinks with 'Can not find format factory', which hides the cause."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 8196,
+      "cache_read_input_tokens": 219221,
+      "cache_creation_input_tokens": 79357,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 8196,
+          "cacheReadInputTokens": 219221,
+          "cacheCreationInputTokens": 79357,
+          "webSearchRequests": 0,
+          "costUSD": 0.8426522000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 2121,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 79357,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.8426522000000001,
+      "estimated_cost_usd": null,
+      "duration_s": 64.767
+    }
+  },
+  "timestamp": "2026-12-24T18:18:00.585833+00:00"
+}

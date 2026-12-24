@@ -1,0 +1,704 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-22982",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "febce3597bc927a839bcd7dae679c531401b6ad7",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] PythonMapMergeRule merges general and pandas Python UDFs into one calc\n`flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:95`\n\n- **Failure:** Trigger: `t.map(general_row_udf).map(pandas_row_udf)`, or the reverse order. `matches()` and `onMatch()` never compare the PythonFunctionKind of the top and bottom Python calls, so they are nested into one calc such as `pandas(general(...))`. The rule runs after SPLIT_PANDAS_IN_PROJECT, so nothing separates them again. CommonExecPythonCalc then selects the Arrow operator for the whole calc because one expression contains a PANDAS call. The general UDF is therefore called with pandas Series/DataFrames instead of row values. The job fails or silently computes wrong results, whereas before this commit the two functions ran in separate operators.\n- **Fix:** In `matches()`, return false unless the top and bottom Python calls have the same PythonFunctionKind (both GENERAL or both PANDAS), e.g. by checking `PythonUtil.isPythonCall(node, kind)` on both. Add plan tests for general-then-pandas and pandas-then-general map chains.\n\n## 2. [BLOCKING] Unchecked cast to RexCall in PythonMapMergeRule.matches() fails planning with ClassCastException\n`flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:67`\n\n- **Failure:** Trigger: three stacked FlinkLogicalCalcs whose top one projects a single non-call expression, e.g. `SELECT pyRowFunc(a).f0 FROM t WHERE b > 1`. SPLIT_REX_FIELD and PUSH_CONDITION turn this into Calc(f0.f0) / Calc(pyRowFunc(a)) / Calc(a where b > 1). The guard only rejects the top project when `PythonUtil.isNonPythonCall` is true, but that returns false for RexFieldAccess, RexInputRef and literals. `(RexCall) topProjects.get(0)` is then executed on a RexFieldAccess. Planning fails with ClassCastException for a valid query that has nothing to do with chained maps and that planned before this commit.\n- **Fix:** Use a positive check: return false unless `PythonUtil.isPythonCall(topProjects.get(0))` holds, before casting. Apply the same positive check to the bottom project at line 76, which has the same `isNonPythonCall` guard. Add a plan test for the query above.\n\n## 3. [MAJOR] PythonMapMergeRule.matches() dereferences the middle calc's first input field as a struct without checking its type\n`flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java:89`\n\n- **Failure:** Trigger: a row-based map over a single column computed by a non-Python expression on a scalar Python UDF, e.g. `t.select((int_py_udf(t.a) + 1).alias('x')).map(row_udf)`. SPLIT_PROJECT yields Calc(row_udf($0)) / Calc($0 + 1) / Calc(int_py_udf(a)), which passes all earlier guards. `matches()` then calls `middleProgram.getInputRowType().getFieldList().get(0).getValue().getFieldList().size()` unconditionally. For the INT column, `getFieldList()` asserts or returns null, so planning fails with AssertionError or NullPointerException instead of the rule simply not matching.\n- **Fix:** Check that the first input field's type is a struct (`getValue().isStruct()`) and return false if it is not, before reading its field list. Add a plan test for a row-based map over a non-ROW scalar Python UDF result wrapped in an expression.\n\n## 4. [MAJOR] wrap_inputs_as_row unwraps a genuine single ROW column, changing what row-based functions receive\n`flink-python/pyflink/fn_execution/operation_utils.py:51`\n\n- **Failure:** Trigger: a table with exactly one column of ROW type, `t(r ROW<x, y>)`, used with `t.map(f)`, `flat_map` or a row-based aggregate that takes the whole row as input. The new branch returns a single Row/tuple/DataFrame argument unchanged. It cannot distinguish a merged upstream map result from a real ROW column passed as `value[0]`. `f` used to receive `Row(r)`, where `row[0]` is column r. It now receives r itself, so `row[0]` is `r.x`. This silently gives wrong values or an error, and is inconsistent with multi-column tables. It also affects table and aggregate functions, which use the same helper but are never touched by the merge rule.\n- **Fix:** Do not decide by runtime type. Decide when generating the function call: skip the wrapping only when the single input is itself a chained row-based Python function call, and keep wrapping when the input is a column reference. Leave the table and aggregate function paths always wrapping. Add tests for map, flat_map and aggregate on a table with a single ROW column.\n\n## 5. [MAJOR] Merged map chain hands the inner function's raw result to the outer one, ignoring the declared ROW type\n`flink-python/pyflink/fn_execution/operation_utils.py:51`\n\n- **Failure:** Trigger: `t.map(f).map(g)` with both functions of the same kind, where f's raw return value differs from its declared ROW type. The merged code calls `g(wrap_inputs_as_row(f(...)))`, and `wrap_inputs_as_row` never applies the declared type. If a general f declared as `ROW<c, d>` returns None for a row, g now receives the one-field `Row(None)` instead of `Row(None, None)`, so `x[1]` raises IndexError and fails the job. If a pandas f returns an int8 column for a field declared BIGINT, as `func` in `test_map_with_pandas_udf` does with `x.a`, g now computes in int8. There `x * 2` with a = 100 silently gives -56, where the separate operators cast to int64 first and gave 200.\n- **Fix:** Normalize the inner result to its declared ROW type before passing it to the outer function. For example, wrap the function in `Table.map`, where the result type is known, so that None becomes a Row with one None per declared field and each DataFrame column is cast to its declared type. Add chained-map tests for a None result and for a TINYINT column declared as BIGINT that overflows int8.",
+  "review_usage": {
+    "input_tokens": 60,
+    "output_tokens": 60232,
+    "cache_read_input_tokens": 1400710,
+    "cache_creation_input_tokens": 328406,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 38647,
+        "cacheReadInputTokens": 797245,
+        "cacheCreationInputTokens": 171921,
+        "webSearchRequests": 0,
+        "costUSD": 1.1539465,
+        "thinkingTokens": 22261,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 171921
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 26,
+        "outputTokens": 21585,
+        "cacheReadInputTokens": 603465,
+        "cacheCreationInputTokens": 156485,
+        "webSearchRequests": 0,
+        "costUSD": 1.804377,
+        "thinkingTokens": 7904,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 156485
+      }
+    },
+    "reported_cost_usd": 2.9583235,
+    "estimated_cost_usd": null,
+    "duration_s": 274.976
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.85,
+    "matched_excerpt": "The guard only rejects the top project when `PythonUtil.isNonPythonCall` is true, but that returns false for RexFieldAccess, RexInputRef and literals. `(RexCall) topProjects.get(0)` is then executed on a RexFieldAccess.",
+    "reasoning": "Finding 2 identifies the primary root cause exactly: the negated isNonPythonCall check lets non-call expressions such as RexInputRef through, so the RexCall cast throws ClassCastException. It also notes that the bottom project has the same flawed guard and proposes a positive isPythonCall check. The trigger query differs from the ground-truth example, but the mechanism is the same.\n\nThe review misses the second part of the ground truth: filter conditions on the top and bottom Calcs are ignored, so a top filter is silently dropped on merge. The core defect is still clearly identified, so the verdict is caught, with slightly reduced confidence for that omission.\n\nThe other four findings describe concrete failure scenarios and are not stylistic. They have not been verified here, but none is clearly noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 688,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3494,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 688,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3494,
+          "webSearchRequests": 0,
+          "costUSD": 0.0211381,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 165,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3494,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0211381,
+      "estimated_cost_usd": null,
+      "duration_s": 5.05
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "9cf9c7e492f9",
+  "scoring_hash": "fa83fe1b21b1",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "operation_utils.py wrap_inputs_as_row",
+            "checked": "Both callers (scalar/table extract at line 117-119, aggregate at 196-198) and the pyflink Row type; the new single-arg passthrough changes what existing row-based functions receive."
+          },
+          {
+            "location": "PythonMapMergeRule constructor/operands",
+            "checked": "Matches any three stacked FlinkLogicalCalc, Python or not, in both batch and stream LOGICAL_REWRITE."
+          },
+          {
+            "location": "PythonMapMergeRule.matches",
+            "checked": "Checked cast safety against isNonPythonCall semantics, the struct assumption on the middle input, function kind (general/pandas), and conditions on each calc."
+          },
+          {
+            "location": "isTopCalcTakesWholeMiddleCalcAsInputs / isFlattenCalc",
+            "checked": "Operand order and count and field index order are verified; the inputs must be exact refs 0..n-1."
+          },
+          {
+            "location": "PythonMapMergeRule.onMatch",
+            "checked": "Operand replaced by bottom field 0, mergePrograms keeps the bottom condition, output name f0 does not affect type equivalence; the top condition is not copied."
+          },
+          {
+            "location": "FlinkBatchRuleSets / FlinkStreamRuleSets",
+            "checked": "Rule is appended after the split rules; RULE_SEQUENCE uses one RuleInstance per rule, so the splits do not run again on merged calls. The legacy planner has no counterpart."
+          },
+          {
+            "location": "PythonUtil.takesRowAsInput",
+            "checked": "Operator match covers the same three operator types as FunctionFinder; it is only guarded by !isNonPythonCall, which does not exclude non-call nodes."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "ClassCastException when the top Calc of a three-Calc stack projects a single non-call expression",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 66,
+            "trigger": "Any three stacked FlinkLogicalCalcs whose top has one RexFieldAccess or RexInputRef projection, e.g. select(f(g(a).f0).x) with Python f and g returning ROW. SPLIT_REX_FIELD yields Calc(f0.x) over Calc(f(f0.f0)) over Calc(g(a)).",
+            "wrong_behavior": "isNonPythonCall returns false for non-call nodes, so the guard falls through to (RexCall) topProjects.get(0) and planning fails with ClassCastException. These queries planned before the commit.",
+            "evidence": "PythonUtil.scala:72,157-162: FunctionFinder.visitNode returns false. PythonMapMergeRule.java:66-67 casts after only that check. PythonCalcSplitRule.scala:175-208,391-401 produces field access over Python calc, recursively. The rule is last in FlinkStreamRuleSets.scala:390 and FlinkBatchRuleSets.scala:387.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Merge nests general and pandas UDFs into one Calc",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 81,
+            "trigger": "t.map(general_udf).map(pandas_udf), or the reverse order.",
+            "wrong_behavior": "matches() never compares PythonFunctionKind, so it builds pandas_f(general_g(...)). The exec node selects the Arrow operator if any expression is PANDAS, so the general function is run vectorized on pandas Series/DataFrames (or a mixed chain is otherwise invalid), giving errors or wrong results. Before the commit the two ran in separate operators.",
+            "evidence": "CommonExecPythonCalc.scala:113-120 sets isArrow via exists(containsPythonCall(_, PANDAS)). PythonMapMergeRule.java:55-103 has no kind check. SPLIT_PANDAS_IN_PROJECT runs earlier and, with RULE_SEQUENCE (FlinkHepRuleSetProgram.scala:77-78), is not re-applied.",
+            "confidence": 0.9
+          },
+          {
+            "title": "AssertionError/NPE in matches() when the middle Calc's input first field is not a struct",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 93,
+            "trigger": "Three stacked Calcs where the top is a row-based Python call and the bottom projects one plain non-struct column (input ref, which passes the isNonPythonCall check at line 78), e.g. a map over a single-column INT projection that remains as separate Calcs.",
+            "wrong_behavior": "getFieldList().get(0).getValue().getFieldList() is called on a non-struct type, which asserts or returns null and then NPEs on size(), failing planning instead of returning false.",
+            "evidence": "PythonMapMergeRule.java:78 accepts non-call bottom projects; lines 93-97 assume a struct with no isStruct() check. Open step: showing that such a three-Calc stack survives FlinkCalcMergeRule and the split rules.",
+            "confidence": 0.35
+          },
+          {
+            "title": "Merged chain passes the inner function's raw Python return value to the outer function",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "trigger": "t.map(f).map(g) where f (declared ROW<c,d>) returns None for some row, returns a list, or returns values whose Python types or DataFrame column names differ from the declared schema.",
+            "wrong_behavior": "Previously f's result was serialized with the declared ROW type and flattened before g saw it. Now g gets the raw object: None or a list becomes Row(None) or Row([c,d]), a one-field row, so row[1] raises. Types are not coerced, and a pandas g sees f's own DataFrame column names.",
+            "evidence": "operation_utils.py:49-54 returns only DataFrame/Row/tuple as is and wraps everything else in Row(*args). PythonMapMergeRule.java:159-168 removes the flatten and the operator boundary, and lines 118-120 generate direct nesting func(wrap_inputs_as_row(inner(...))).",
+            "confidence": 0.65
+          },
+          {
+            "title": "Row-based functions on a single ROW or tuple column now receive the inner value instead of a one-field Row",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "trigger": "A table with exactly one column r ROW<x,y>, using t.map(f) or another takes_row_as_input operation (flat_map or aggregate) where f reads row[0] expecting column r.",
+            "wrong_behavior": "Before, f received Row(Row(x,y)) and row[0] was r. Now it receives r itself, so row[0] is x. Existing jobs silently produce different results or fail. The same helper is used for aggregate inputs.",
+            "evidence": "operation_utils.py:51-52 passes a single Row/tuple argument through with no way to tell a merged map result from a genuine single ROW column. It is used at lines 117-119 and 196-198.",
+            "confidence": 0.8
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "onMatch drops the top Calc's filter condition",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 163,
+            "reason": "The rule requires a Python call as the top projection. PUSH_CONDITION, run earlier in the same sequence, matches every Calc with a condition and a Python projection and moves the condition into a lower Calc (PythonCalcSplitRule.scala:293-312), so the top has no condition when the merge runs."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 13794,
+        "cache_read_input_tokens": 358187,
+        "cache_creation_input_tokens": 65684,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 13794,
+            "cacheReadInputTokens": 358187,
+            "cacheCreationInputTokens": 65684,
+            "webSearchRequests": 0,
+            "costUSD": 0.43652270000000004,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7296,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 65684,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.43652270000000004,
+        "estimated_cost_usd": null,
+        "duration_s": 93.479
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "operation_utils.py:46 wrap_inputs_as_row",
+            "checked": "Runs per record on the Python worker and uses no shared state. Compared the pass-through with the old Row(*args) for single Row, tuple, DataFrame, list and None inputs, on both the scalar (line 119) and aggregate (line 198) paths."
+          },
+          {
+            "location": "PythonMapMergeRule.java:45-52 INSTANCE/constructor",
+            "checked": "The singleton is stateless, so it is safe across planner invocations. The operand matches any three stacked calcs."
+          },
+          {
+            "location": "PythonMapMergeRule.java:55-116 matches",
+            "checked": "Cast safety for non-call projects, struct assumption on the middle input, and Python function kind compatibility. None of these is guarded."
+          },
+          {
+            "location": "PythonMapMergeRule.java:118-137 isTopCalcTakesWholeMiddleCalcAsInputs",
+            "checked": "Requires ordered input refs 0..n-1 with a matching count."
+          },
+          {
+            "location": "PythonMapMergeRule.java:139-163 isFlattenCalc",
+            "checked": "Requires ordered field accesses on input 0 with a count equal to the struct arity."
+          },
+          {
+            "location": "PythonMapMergeRule.java:147-179 onMatch",
+            "checked": "The bottom condition is preserved by mergePrograms. The top condition is not carried over. Each firing removes calcs, so the HEP fixpoint terminates."
+          },
+          {
+            "location": "FlinkBatchRuleSets.scala / FlinkStreamRuleSets.scala LOGICAL_REWRITE",
+            "checked": "The rule runs last in a sequential HEP program, so split rules do not run again after the merge."
+          },
+          {
+            "location": "PythonUtil.scala:105 takesRowAsInput",
+            "checked": "The operator match is non-exhaustive, but it is only meant for Python calls. The caller's guard does not ensure that (see concerns)."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "ClassCastException when the top calc's single projection is not a RexCall",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 66,
+            "trigger": "Three or more stacked calcs where the top one projects a single field access or input ref, for example t.map(f).map(g).select(<one output column>). After the split rules this gives [f0.f0] over [g($0,$1)] over [flatten] over [f(...)].",
+            "wrong_behavior": "isNonPythonCall returns false for a RexFieldAccess or RexInputRef, so the guard passes it and (RexCall) topProjects.get(0) throws ClassCastException. Query planning fails.",
+            "evidence": "PythonUtil.scala:72 and 157-162: FunctionFinder.visitNode returns false for non-calls. PythonMapMergeRule.java:66-67 then casts. PythonCalcSplitRule.scala:175-207 (SPLIT_REX_FIELD) produces calcs whose top is a lone field access. The exact stack shape was traced by hand, not executed.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Merge ignores function kind and combines general and pandas UDFs in one calc",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 64,
+            "trigger": "t.map(general_row_udf).map(pandas_row_udf), or the reverse order.",
+            "wrong_behavior": "The calc becomes pandas(general(...)). CommonExecPythonCalc sees a PANDAS call and picks the Arrow operator for the whole chain, so the general UDF is run on pandas Series/DataFrames. The job fails or returns wrong results. Before this commit the two ran in separate operators.",
+            "evidence": "matches() (lines 55-115) never checks getPythonFunctionKind. The rule runs after SPLIT_PANDAS_IN_PROJECT (FlinkStreamRuleSets.scala:386-390), so nothing re-splits. CommonExecPythonCalc.scala:120 sets isArrow if any expression contains a PANDAS call.",
+            "confidence": 0.93
+          },
+          {
+            "title": "matches() assumes the middle calc's first input column is a struct",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 93,
+            "trigger": "A scalar-returning Python UDF followed by an expression and then a map, for example t.select((int_py_udf(t.a) + 1).alias('x')).map(row_udf). This splits into [row_udf(+($0,1))] or an equivalent stack over [+($0,1)] over [int_py_udf(a)].",
+            "wrong_behavior": "getFieldList() is called on an INTEGER type before isFlattenCalc. Calcite asserts isStruct(), or returns null without assertions, so planning fails with AssertionError or NPE.",
+            "evidence": "Lines 93-97 run once the top is a row-taking Python call, the bottom is a single Python call and the middle has no condition. None of these guarantees a ROW result. The split plan shape was derived from PythonCalcSplitRule.scala:215-229, not executed.",
+            "confidence": 0.7
+          },
+          {
+            "title": "In-process chaining skips conversion of the inner result to the declared ROW type",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "trigger": "t.map(f).map(g) where general UDF f, declared to return ROW<a,b>, returns a list, a dict or None.",
+            "wrong_behavior": "Before the merge, f's output was serialized against its declared type and flattened, so g received Row(a, b). Now g receives whatever f returned. A list or dict fails the isinstance check and is wrapped as Row([a, b]), a one-field row. None becomes Row(None) instead of a row of n nulls. g then fails or computes wrong values.",
+            "evidence": "operation_utils.py:119 nests f2(wrap_inputs_as_row(f1(...))) directly, and lines 51-54 pass through only DataFrame, Row and tuple.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Chained pandas map sees the inner function's own column names and dtypes",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 52,
+            "trigger": "A pandas f declared as ROW<c,d> returns pd.concat([x.a, x.c + x.d], axis=1), with columns 'a' and 0. A following pandas g addresses columns by the field names of its input.",
+            "wrong_behavior": "The DataFrame is handed to g without an Arrow round trip through the declared schema, so names and dtypes are whatever f produced. g can raise KeyError or compute with the wrong dtype.",
+            "evidence": "operation_utils.py:51-52 returns args[0] unchanged, and line 119 composes the calls in-process. The exact column names g saw before this change were not verified.",
+            "confidence": 0.45
+          },
+          {
+            "title": "A single ROW-typed input column is no longer wrapped for row-based functions",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "trigger": "A table with exactly one column of ROW type (or a pandas struct column), then t.map(f), flat_map or aggregate with takes_row_as_input.",
+            "wrong_behavior": "f used to receive Row(inner_row), with row[0] being the column value. It now receives the inner row or DataFrame itself, so row[0] is the first nested field. This silently changes results and also affects the aggregate path.",
+            "evidence": "operation_utils.py:51-52 cannot tell a chained UDF result from a column value (value[0]). It is used at lines 119 and 198, and table.py:789, 821 and 858 set takes_row_as_input.",
+            "confidence": 0.85
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "onMatch drops the top calc's filter condition",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 163,
+            "reason": "The rule only fires when the top project is a Python call. PUSH_CONDITION, which runs earlier in the same sequential HEP program, matches every calc with a Python projection and a condition (PythonCalcSplitRule.scala:296-312). It moves the condition to the bottom calc, so such a top calc has no condition."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 10777,
+        "cache_read_input_tokens": 214755,
+        "cache_creation_input_tokens": 54042,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10777,
+            "cacheReadInputTokens": 214755,
+            "cacheCreationInputTokens": 54042,
+            "webSearchRequests": 0,
+            "costUSD": 0.3454335,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6073,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 54042,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3454335,
+        "estimated_cost_usd": null,
+        "duration_s": 77.052
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "operation_utils.py:46 wrap_inputs_as_row",
+            "checked": "Traced pandas Series, a single DataFrame, a single Row or tuple, None, a list, and a real single ROW column. Also followed its callers for scalar, table and aggregate functions."
+          },
+          {
+            "location": "PythonMapMergeRule constructor",
+            "checked": "The operand is any three stacked FlinkLogicalCalc nodes, so matches() runs on non-map plans too."
+          },
+          {
+            "location": "PythonMapMergeRule.matches: top checks",
+            "checked": "Traced a top projection that is a Python call, non-Python call, input ref or field access, using FunctionFinder."
+          },
+          {
+            "location": "PythonMapMergeRule.matches: bottom and middle checks",
+            "checked": "Traced a bottom input ref, a middle condition, a non-ROW middle input field and Python kinds."
+          },
+          {
+            "location": "isTopCalcTakesWholeMiddleCalcAsInputs",
+            "checked": "Operand count and ordered input refs are correct."
+          },
+          {
+            "location": "isFlattenCalc",
+            "checked": "Count, field index order and reference to input 0 are correct once field 0 is known to be a ROW."
+          },
+          {
+            "location": "PythonMapMergeRule.onMatch",
+            "checked": "Checked clone, the new program, mergePrograms argument order, preservation of the bottom condition, the dropped top condition and the combined function kinds."
+          },
+          {
+            "location": "FlinkBatchRuleSets / FlinkStreamRuleSets LOGICAL_REWRITE",
+            "checked": "The rule runs after all PythonCalcSplitRules and therefore sees their stacked calcs for every query."
+          },
+          {
+            "location": "PythonUtil.takesRowAsInput",
+            "checked": "The match has no default, but callers reach it with a Python call except when the node is not a RexCall, which fails earlier at the cast."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "matches() casts a non-call top projection to RexCall (ClassCastException)",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 66,
+            "trigger": "`SELECT pyRowFunc(a).f0 FROM t WHERE b > 1`. SPLIT_REX_FIELD yields Calc(f0.f0) over Calc(pyRowFunc(a), where), and PUSH_CONDITION then splits the lower one. The result is three stacked calcs whose top has a single field-access projection. Any other three-calc stack with a single input-ref, field-access or literal top projection does the same.",
+            "wrong_behavior": "Planning fails with ClassCastException (RexFieldAccess or RexInputRef cannot be cast to RexCall) for a query unrelated to map chaining.",
+            "evidence": "isNonPythonCall uses FunctionFinder(false, None, false), whose visitNode returns false (PythonUtil.scala, FunctionFinder), so non-call nodes pass the second term and reach `(RexCall) topProjects.get(0)` at PythonMapMergeRule.java:66-67. The three-calc shape follows from PythonCalcSplitRule.scala:175-200 and 289-313 with the rule order in FlinkStreamRuleSets.scala:383-390. The plan was derived by reading the code, not run.",
+            "confidence": 0.85
+          },
+          {
+            "title": "matches() assumes the middle calc's first input field is a ROW",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 91,
+            "trigger": "A row-as-input Python function over a single column, above a calc, above a calc with one non-ROW projection. For example, t.select(pyScalar(t.a)).select(javaFunc(col('_c0'))).map(rowFunc) stacks Calc(rowFunc) / Calc(javaFunc) / Calc(pyScalar returning BIGINT).",
+            "wrong_behavior": "getFieldList() on a non-struct type trips an assertion or returns null, and .size() then throws NPE, so planning crashes.",
+            "evidence": "PythonMapMergeRule.java computes middleProgram.getInputRowType().getFieldList().get(0).getValue().getFieldList().size() before isFlattenCalc, with no isStruct check. The earlier checks require only a single top row-as-input Python call, a single bottom projection that is not a non-Python call, and no middle condition.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Merge ignores Python function kind and recombines general and pandas functions",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 156,
+            "trigger": "t.map(general_row_udf).map(pandas_row_udf), or the reverse order.",
+            "wrong_behavior": "The two are nested into one Python calc, pandas(general(...)). That is a mix the split rules exist to prevent. The calc runs in a single mode, so one function receives the wrong input form (scalars instead of Series, or the reverse), or the job fails.",
+            "evidence": "Neither matches() nor onMatch() checks getPythonFunctionKind. PythonCalcSplitPandasInProjectionRule (PythonCalcSplitRule.scala:231-254) separates the kinds, and this rule runs after it (FlinkStreamRuleSets.scala:383-390).",
+            "confidence": 0.85
+          },
+          {
+            "title": "Chained map passes the first function's raw return value to the second",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "trigger": "t.map(f).map(g) where f returns (a) None, (b) a list such as [x, y] for a ROW result, or (c) in pandas, a DataFrame whose column names differ from the declared ROW fields (for example built with pd.concat) while g accesses x.c.",
+            "wrong_behavior": "(a) g receives Row(None), a one-field row, instead of a row of null fields, so x[1] raises IndexError. (b) g receives Row([x, y]), so x[0] is the whole list. (c) g cannot find x.c because it sees f's own column names, not the declared ones. Values are also not coerced to the declared types. All of these worked unmerged, because the result went through the Java/Arrow round trip.",
+            "evidence": "Merged func_str is g(wrap_inputs_as_row(f(...))) (operation_utils.py:105-121). wrap_inputs_as_row only passes through DataFrame, Row and tuple, and applies no declared schema. Only the Arrow decode renames columns to the declared field names (pyflink/table/utils.py:62-64).",
+            "confidence": 0.7
+          },
+          {
+            "title": "A genuine single ROW argument is now unwrapped",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "trigger": "A table with exactly one column of ROW type, t(r ROW<x,y>), used with t.map(f), flat_map or a row-based general aggregate.",
+            "wrong_behavior": "Before this change f received Row(r), a one-column input row, so x[0] was r. Now f receives r itself, so x[0] is r.x. Existing functions return wrong values or raise. This also affects aggregate and table functions, which the merge rule never touches.",
+            "evidence": "The new branch `len(args) == 1 and isinstance(args[0], (pd.DataFrame, Row, Tuple))` cannot tell a merged upstream result from a real ROW column value[0]. It is used by all takes_row_as_input paths (operation_utils.py:117-119 and 196-198).",
+            "confidence": 0.8
+          },
+          {
+            "title": "Bottom calc may be a plain input ref or field access yet is merged as a Python calc",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 74,
+            "trigger": "Calc(rowFunc(x, y)) over Calc(f0.x, f0.y) over a calc whose single projection is a ROW field access or input ref, not a Python call.",
+            "wrong_behavior": "The merged Python call takes a field access or whole-row ref as its argument. A field-access operand is not a supported Python calc input, so translation would fail.",
+            "evidence": "The bottom check is `bottomProjects.size() != 1 || isNonPythonCall(...)`, and isNonPythonCall is false for non-call nodes. Open step: I did not construct a plan that keeps such a bottom calc unmerged, or verify how the exec node handles the operand.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "onMatch drops the top calc's condition",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 150,
+            "reason": "PythonCalcPushConditionRule (PythonCalcSplitRule.scala:289-313) moves the condition off every calc with Python projections. It runs before this rule in the RULE_SEQUENCE program, and a matching top calc always has a Python projection."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14076,
+        "cache_read_input_tokens": 224303,
+        "cache_creation_input_tokens": 52195,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14076,
+            "cacheReadInputTokens": 224303,
+            "cacheCreationInputTokens": 52195,
+            "webSearchRequests": 0,
+            "costUSD": 0.3719903,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8892,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 52195,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3719903,
+        "estimated_cost_usd": null,
+        "duration_s": 98.728
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "Trigger: three stacked FlinkLogicalCalcs whose top projects a single non-call expression, e.g. `SELECT pyRowFunc(a).f0 FROM t WHERE b > 1`. SPLIT_REX_FIELD gives Calc(f0.f0) over Calc(pyRowFunc(a) where b > 1), and PUSH_CONDITION splits the lower one, giving Calc(f0.f0) / Calc(pyRowFunc(a)) / Calc(a where b > 1). Faulty code: PythonMapMergeRule.matches() (line 66) only rejects the top project if PythonUtil.isNonPythonCall is true, but that returns false for RexFieldAccess, RexInputRef and literals, so `(RexCall) topProjects.get(0)` is executed. Wrong behavior: planning fails with ClassCastException for a valid query unrelated to chained maps that planned before this commit. The check should be a positive isPythonCall.",
+            "reason": "Proven from code read: FunctionFinder.visitNode returns false, the cast follows directly, and SPLIT_REX_FIELD (keeps the condition in the bottom calc) followed by PUSH_CONDITION yields the three-calc stack before PythonMapMergeRule runs last in LOGICAL_REWRITE.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C3"
+            ],
+            "claim": "Trigger: `t.map(general_row_udf).map(pandas_row_udf)` or the reverse order. Faulty code: PythonMapMergeRule.matches()/onMatch() never compare the PythonFunctionKind of the top and bottom Python calls, so they are nested into one calc, pandas(general(...)). The rule runs after SPLIT_PANDAS_IN_PROJECT, so nothing separates them again. Wrong behavior: CommonExecPythonCalc selects the Arrow operator for the whole calc if any expression contains a PANDAS call, so the general UDF is called with pandas Series/DataFrames instead of row values. The job fails or silently computes wrong results, whereas before the commit the two ran in separate operators.",
+            "reason": "Proven: there is no kind check in the rule, it is placed last in the rule set, and CommonExecPythonCalc.scala:120 sets isArrow via exists(PANDAS). Mixed map chains are ordinary use of the API.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "claim": "Trigger: a row-based map over a single column computed by a non-Python expression on a scalar Python UDF, e.g. `t.select((int_py_udf(t.a) + 1).alias('x')).map(row_udf)`. SPLIT_PROJECT, applied repeatedly, yields Calc(row_udf($0)) / Calc($0 + 1) / Calc(int_py_udf(a)). Faulty code: PythonMapMergeRule.matches() (lines 93-97) calls middleProgram.getInputRowType().getFieldList().get(0).getValue().getFieldList().size() without checking that the first input field is a struct. Wrong behavior: for the INT column getFieldList() asserts or returns null, so planning fails with AssertionError or NullPointerException instead of the rule not matching.",
+            "reason": "Traced through PythonCalcSplitProjectionRule: the first pass extracts the '+' call because no top-level project is a non-Python call, and the second pass extracts int_py_udf. All earlier guards in matches() pass, and the non-struct dereference is then unconditional.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C6",
+              "statements-C5"
+            ],
+            "claim": "Trigger: a table with exactly one column of ROW type, t(r ROW<x,y>), used with t.map(f), flat_map or a row-based aggregate that takes the whole row as input. Faulty code: the new branch in wrap_inputs_as_row (operation_utils.py:51-52) returns a single Row/tuple/DataFrame argument unchanged and cannot distinguish a merged upstream map result from a genuine ROW column value[0]. Wrong behavior: f used to receive Row(r), with row[0] being column r; it now receives r itself, so row[0] is r.x. This silently gives wrong values or an error, and is inconsistent with multi-column tables. It also affects table and aggregate functions, which the merge rule never touches.",
+            "reason": "Proven: extract_user_defined_function generates wrap_inputs_as_row(value[0]) for a single column, RowCoderImpl decodes nested ROW values as Row, and the aggregate path at lines 196-198 uses the same helper. table.py sets takes_row_as_input for all these operations.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "runtime-C5",
+              "statements-C4"
+            ],
+            "claim": "Trigger: `t.map(f).map(g)` with both functions of the same kind, where f's raw Python return value differs from its declared ROW type: a general f returning None or a list, or a pandas f returning a DataFrame whose column names or dtypes differ from the declared fields. Faulty code: PythonMapMergeRule removes the operator boundary and the flatten calc, and the generated code is g(wrap_inputs_as_row(f(...))). wrap_inputs_as_row (operation_utils.py:46-54) passes through only DataFrame/Row/tuple, wraps everything else in a one-field Row, and applies no declared schema. Wrong behavior: g receives Row(None) or Row([x, y]) instead of a row with the declared number of fields, or a DataFrame with f's own column names and dtypes, so g fails or computes different results than when the maps ran separately.",
+            "reason": "The merged call shape is clear, and the row coder would accept a list by index. Still unread is how a None ROW result and pandas column names travelled through the operators, Java flattening and g's input before the merge. The flatten calc names its fields f0, f1, so the claimed loss of declared pandas names is doubtful.",
+            "route": "verify",
+            "question": "For f returning None, a list, or a DataFrame with undeclared column names or dtypes, what exactly did g receive in `t.map(f).map(g)` when the two maps ran as separate Python calcs with a flatten calc between them, and what does it receive after the merge?"
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "claim": "Trigger: Calc(rowFunc(x, y)) over Calc(f0.x, f0.y) over a calc whose single projection is a ROW input ref or field access rather than a Python call. Suspected code: the bottom check in PythonMapMergeRule.matches() uses isNonPythonCall, which is false for non-call nodes. Alleged behavior: the calc is merged and the Python call gets an unsupported operand.",
+            "reason": "No plan reaches this. FlinkCalcMergeRule only leaves calcs unmerged when the bottom has a non-deterministic projection, which a plain ref or field access is not. EXPAND_PROJECT puts field accesses and any condition into one calc directly above the input; a Python condition produces a two-column bottom calc and a conditioned middle calc, both rejected by matches(). The reporter also constructed no plan.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "claim": "PythonMapMergeRule.onMatch() builds the merged program with a null condition, so a filter condition on the top calc would be lost.",
+            "reason": "Dismissal confirmed: PythonCalcPushConditionRule matches every calc with a condition and a Python call in its projection and moves the condition to a lower calc. It runs before PythonMapMergeRule in the sequential rule set, and the merge requires a Python call as the top projection, so the matched top calc has no condition.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 11051,
+        "cache_read_input_tokens": 244679,
+        "cache_creation_input_tokens": 71969,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 11051,
+            "cacheReadInputTokens": 244679,
+            "cacheCreationInputTokens": 71969,
+            "webSearchRequests": 0,
+            "costUSD": 0.8457478,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5234,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 71969,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8457478,
+        "estimated_cost_usd": null,
+        "duration_s": 91.264
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Merged map chain hands the inner function's raw result to the outer one, ignoring the declared ROW type",
+        "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+        "line": 51,
+        "proof": "Established by reading the code; nothing was executed.\n\nAFTER THE MERGE: PythonMapMergeRule.onMatch replaces g's operands with a single reference to f's ROW output, drops the flatten calc and merges the programs. extract_user_defined_function then generates `g(wrap_inputs_as_row(f(wrap_inputs_as_row(value[0],...))))` (\"%s(wrap_inputs_as_row(%s))\"). wrap_inputs_as_row (operation_utils.py:46-54) returns a DataFrame/Row/tuple unchanged and otherwise returns Row(*args). It has no access to the declared result type.\n\nBEFORE THE MERGE, f returns None:\n- The scalar operation returns [None]. FlattenRowCoderImpl only sets the null bit for that field (coder_impl_fast.pyx, _write_mask and `if item is not None` in _encode_one_row_to_buffer).\n- Java RowDataSerializer.deserialize sets the ROW field to null.\n- The flatten calc runs ExprCodeGenerator.visitFieldAccess (lines 416-422), which yields null for every field when the referenced row is null.\n- g is therefore called as wrap_inputs_as_row(None, None) and gets Row(None, None). After the merge it gets Row(None), so x[1] raises IndexError in Row.__getitem__ (common/types.py:157-159).\n\nBEFORE THE MERGE, pandas f:\n- pandas_to_arrow (table/utils.py:46-49) builds each struct child with create_array(s[s.columns[j]], field.type), i.e. cast to the declared Arrow type (BIGINT -> pa.int64, table/types.py:2362-2363).\n- g's input is decoded from Arrow with those types. After the merge g gets f's own DataFrame.\n- The commit's own test function has this mismatch: test_row_based_operation.py:68-90 returns x.a (TINYINT, int8) for a field declared BIGINT, then func2 does x * 2. The test values are 1 and 2, so it passes. With a = 100, int8 arithmetic wraps to -56, which is then encoded as a valid BIGINT; previously the result was 200.\n\nCORRECTIONS TO THE CLAIM:\n- Lists: the compiled coder reads item._row_kind when encoding a ROW (coder_impl_fast.pyx:696), so a list result was not properly supported there before. Only the pure-Python slow coder accepted it.\n- Column names: the flatten outputs were named f0, f1 by PythonCalcSplitRuleBase (`\"f\" + _`, lines 70-73), not by the declared field names, so `x.c` did not work before either. The None and dtype cases are the real regressions.",
+        "failure": "In `t.map(f).map(g)` the merged code calls `g(wrap_inputs_as_row(f(...)))`, and `wrap_inputs_as_row` never applies f's declared ROW type. If a general f declared as `ROW<c, d>` returns None for a row, g now receives the one-field `Row(None)` instead of `Row(None, None)`, so `x[1]` raises IndexError and fails the job. If a pandas f returns an int8 column for a field declared BIGINT, as `func` in `test_map_with_pandas_udf` does with `x.a`, g now computes in int8. There `x * 2` with a = 100 silently gives -56, where the separate operators cast to int64 first and gave 200.",
+        "fix": "Normalize the inner result to its declared ROW type before passing it to the outer function. For example, wrap the function in `Table.map`, where the result type is known, so that None becomes a Row with one None per declared field and each DataFrame column is cast to its declared type. Add chained-map tests for a None result and for a TINYINT column declared as BIGINT that overflows int8.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 7977,
+        "cache_read_input_tokens": 311983,
+        "cache_creation_input_tokens": 73404,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 7977,
+            "cacheReadInputTokens": 311983,
+            "cacheCreationInputTokens": 73404,
+            "webSearchRequests": 0,
+            "costUSD": 0.8092166,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2618,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 73404,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8092166,
+        "estimated_cost_usd": null,
+        "duration_s": 65.814
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "PythonMapMergeRule merges general and pandas Python UDFs into one calc",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 95,
+            "failure": "Trigger: `t.map(general_row_udf).map(pandas_row_udf)`, or the reverse order. `matches()` and `onMatch()` never compare the PythonFunctionKind of the top and bottom Python calls, so they are nested into one calc such as `pandas(general(...))`. The rule runs after SPLIT_PANDAS_IN_PROJECT, so nothing separates them again. CommonExecPythonCalc then selects the Arrow operator for the whole calc because one expression contains a PANDAS call. The general UDF is therefore called with pandas Series/DataFrames instead of row values. The job fails or silently computes wrong results, whereas before this commit the two functions ran in separate operators.",
+            "fix": "In `matches()`, return false unless the top and bottom Python calls have the same PythonFunctionKind (both GENERAL or both PANDAS), e.g. by checking `PythonUtil.isPythonCall(node, kind)` on both. Add plan tests for general-then-pandas and pandas-then-general map chains."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Unchecked cast to RexCall in PythonMapMergeRule.matches() fails planning with ClassCastException",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 67,
+            "failure": "Trigger: three stacked FlinkLogicalCalcs whose top one projects a single non-call expression, e.g. `SELECT pyRowFunc(a).f0 FROM t WHERE b > 1`. SPLIT_REX_FIELD and PUSH_CONDITION turn this into Calc(f0.f0) / Calc(pyRowFunc(a)) / Calc(a where b > 1). The guard only rejects the top project when `PythonUtil.isNonPythonCall` is true, but that returns false for RexFieldAccess, RexInputRef and literals. `(RexCall) topProjects.get(0)` is then executed on a RexFieldAccess. Planning fails with ClassCastException for a valid query that has nothing to do with chained maps and that planned before this commit.",
+            "fix": "Use a positive check: return false unless `PythonUtil.isPythonCall(topProjects.get(0))` holds, before casting. Apply the same positive check to the bottom project at line 76, which has the same `isNonPythonCall` guard. Add a plan test for the query above."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "PythonMapMergeRule.matches() dereferences the middle calc's first input field as a struct without checking its type",
+            "file": "flink-table/flink-table-planner-blink/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PythonMapMergeRule.java",
+            "line": 89,
+            "failure": "Trigger: a row-based map over a single column computed by a non-Python expression on a scalar Python UDF, e.g. `t.select((int_py_udf(t.a) + 1).alias('x')).map(row_udf)`. SPLIT_PROJECT yields Calc(row_udf($0)) / Calc($0 + 1) / Calc(int_py_udf(a)), which passes all earlier guards. `matches()` then calls `middleProgram.getInputRowType().getFieldList().get(0).getValue().getFieldList().size()` unconditionally. For the INT column, `getFieldList()` asserts or returns null, so planning fails with AssertionError or NullPointerException instead of the rule simply not matching.",
+            "fix": "Check that the first input field's type is a struct (`getValue().isStruct()`) and return false if it is not, before reading its field list. Add a plan test for a row-based map over a non-ROW scalar Python UDF result wrapped in an expression."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "wrap_inputs_as_row unwraps a genuine single ROW column, changing what row-based functions receive",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "failure": "Trigger: a table with exactly one column of ROW type, `t(r ROW<x, y>)`, used with `t.map(f)`, `flat_map` or a row-based aggregate that takes the whole row as input. The new branch returns a single Row/tuple/DataFrame argument unchanged. It cannot distinguish a merged upstream map result from a real ROW column passed as `value[0]`. `f` used to receive `Row(r)`, where `row[0]` is column r. It now receives r itself, so `row[0]` is `r.x`. This silently gives wrong values or an error, and is inconsistent with multi-column tables. It also affects table and aggregate functions, which use the same helper but are never touched by the merge rule.",
+            "fix": "Do not decide by runtime type. Decide when generating the function call: skip the wrapping only when the single input is itself a chained row-based Python function call, and keep wrapping when the input is a column reference. Leave the table and aggregate function paths always wrapping. Add tests for map, flat_map and aggregate on a table with a single ROW column."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Merged map chain hands the inner function's raw result to the outer one, ignoring the declared ROW type",
+            "file": "flink-python/pyflink/fn_execution/operation_utils.py",
+            "line": 51,
+            "failure": "Trigger: `t.map(f).map(g)` with both functions of the same kind, where f's raw return value differs from its declared ROW type. The merged code calls `g(wrap_inputs_as_row(f(...)))`, and `wrap_inputs_as_row` never applies the declared type. If a general f declared as `ROW<c, d>` returns None for a row, g now receives the one-field `Row(None)` instead of `Row(None, None)`, so `x[1]` raises IndexError and fails the job. If a pandas f returns an int8 column for a field declared BIGINT, as `func` in `test_map_with_pandas_udf` does with `x.a`, g now computes in int8. There `x * 2` with a = 100 silently gives -56, where the separate operators cast to int64 first and gave 200.",
+            "fix": "Normalize the inner result to its declared ROW type before passing it to the outer function. For example, wrap the function in `Table.map`, where the result type is known, so that None becomes a Row with one None per declared field and each DataFrame column is cast to its declared type. Add chained-map tests for a None result and for a TINYINT column declared as BIGINT that overflows int8."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 2557,
+        "cache_read_input_tokens": 46803,
+        "cache_creation_input_tokens": 11112,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 2557,
+            "cacheReadInputTokens": 46803,
+            "cacheCreationInputTokens": 11112,
+            "webSearchRequests": 0,
+            "costUSD": 0.1494126,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 52,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 11112,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.1494126,
+        "estimated_cost_usd": null,
+        "duration_s": 19.17
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T18:17:46.402375+00:00"
+}

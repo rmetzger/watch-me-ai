@@ -4,6 +4,10 @@ The structure follows Sashiko (https://sashiko.dev): each specialist has a singl
 and reports both concerns and the candidates it dismissed, and the judge accepts neither
 without proof from the code. A skill directory contains ``shared.md``, ``judge.md`` and
 one file per specialist in ``specialists/``.
+
+With ``verify_path`` set, three stages replace the judge: triage sorts the claims into
+cases, every open case gets its own verification agent, and a report stage merges the
+confirmed ones.
 """
 
 from __future__ import annotations
@@ -78,6 +82,20 @@ SPECIALIST_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_FINDING: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "severity": {"type": "string", "enum": ["BLOCKING", "MAJOR", "MINOR"]},
+        "title": {"type": "string"},
+        "file": {"type": "string"},
+        "line": {"type": "integer"},
+        "failure": {"type": "string"},
+        "fix": {"type": "string"},
+    },
+    "required": ["severity", "title", "file", "line", "failure", "fix"],
+    "additionalProperties": False,
+}
+
 JUDGE_REVIEW_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -97,24 +115,61 @@ JUDGE_REVIEW_SCHEMA: dict[str, Any] = {
         },
         "findings": {
             "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "severity": {"type": "string", "enum": ["BLOCKING", "MAJOR", "MINOR"]},
-                    "title": {"type": "string"},
-                    "file": {"type": "string"},
-                    "line": {"type": "integer"},
-                    "failure": {"type": "string"},
-                    "fix": {"type": "string"},
-                },
-                "required": ["severity", "title", "file", "line", "failure", "fix"],
-                "additionalProperties": False,
-            },
+            "items": _FINDING,
         },
     },
     "required": ["decisions", "findings"],
     "additionalProperties": False,
 }
+
+
+TRIAGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "cases": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "ids": {"type": "array", "items": {"type": "string"}},
+                    "claim": {"type": "string"},
+                    "reason": {"type": "string", "description": "Why this route."},
+                    "route": {"type": "string", "enum": ["report", "drop", "verify"]},
+                    "question": {"type": "string", "description": "Empty unless verify."},
+                },
+                "required": ["ids", "claim", "reason", "route", "question"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["cases"],
+    "additionalProperties": False,
+}
+
+VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        # First, so that the evidence is written before the verdict.
+        "proof": {"type": "string"},
+        "verdict": {"type": "string", "enum": ["confirmed", "refuted", "unproven"]},
+        "worth_reporting": {"type": "boolean"},
+        **_FINDING["properties"],
+        "also_found": {"type": "array", "items": _FINDING},
+    },
+    "required": ["proof", "verdict", "worth_reporting", *_FINDING["required"], "also_found"],
+    "additionalProperties": False,
+}
+
+REPORT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"findings": {"type": "array", "items": _FINDING}},
+    "required": ["findings"],
+    "additionalProperties": False,
+}
+
+# Where the runner puts the files of VariantConfig.verify_path inside the skill copy.
+VERIFY_DIR = "verify"
+MAX_PARALLEL_VERIFIERS = 6
 
 
 def _to_usage(res: EvalResult) -> UsageRecord:
@@ -136,15 +191,21 @@ def _payload(res: EvalResult, required_key: str) -> dict[str, Any]:
     return payload
 
 
+def _candidate_lines(name: str, out: dict[str, Any]) -> dict[str, str]:
+    """One line per concern and dismissal, keyed by an id the later stages can refer to."""
+    lines = {}
+    for i, c in enumerate(out["concerns"], 1):
+        lines[f"{name}-C{i}"] = f"- **{name}-C{i}** {json.dumps(c, ensure_ascii=False)}"
+    for i, d in enumerate(out["dismissed"], 1):
+        lines[f"{name}-D{i}"] = f"- {name}-D{i} (dismissed) {json.dumps(d, ensure_ascii=False)}"
+    return lines
+
+
 def format_candidates(outputs: dict[str, dict[str, Any]]) -> str:
-    """Number every concern and dismissal so the judge can refer to them."""
     parts = []
     for name, out in outputs.items():
         parts.append(f"### Specialist `{name}`")
-        for i, c in enumerate(out["concerns"], 1):
-            parts.append(f"- **{name}-C{i}** {json.dumps(c, ensure_ascii=False)}")
-        for i, d in enumerate(out["dismissed"], 1):
-            parts.append(f"- {name}-D{i} (dismissed) {json.dumps(d, ensure_ascii=False)}")
+        parts.extend(_candidate_lines(name, out).values())
         if not out["concerns"] and not out["dismissed"]:
             parts.append("- nothing reported")
     return "\n".join(parts)
@@ -224,6 +285,7 @@ class MultiAgentReviewer:
         self,
         *,
         commit_prompt: str,
+        commit_brief: str | None = None,
         skill_dir: Path,
         variant: VariantConfig,
         workdir: Path,
@@ -254,20 +316,105 @@ class MultiAgentReviewer:
         with ThreadPoolExecutor(max_workers=len(specialists)) as pool:
             stages = list(pool.map(run_specialist, specialists))
 
-        candidates = format_candidates({s.name: s.output for s in stages})
-        judge_text = (skill_dir / "judge.md").read_text(encoding="utf-8").strip()
-        judge = self._stage(
-            "judge",
-            prompt=f"{commit_prompt}\n\n{judge_text}\n\n## Specialist reports\n\n{candidates}\n",
-            model=variant.judge_model or variant.model,
-            effort=variant.judge_effort or variant.effort,
-            schema=JUDGE_REVIEW_SCHEMA,
-            required_key="findings",
-            workdir=workdir,
-            variant=variant,
-            salt=str(repeat),
-        )
-        stage_list = [*stages, judge]
+        def run_judge_stage(
+            name: str,
+            text: str,
+            schema: dict[str, Any],
+            key: str,
+            context: str = commit_prompt,
+        ) -> StageRecord:
+            return self._stage(
+                name,
+                prompt=f"{context}\n\n{text}\n",
+                model=variant.judge_model or variant.model,
+                effort=variant.judge_effort or variant.effort,
+                schema=schema,
+                required_key=key,
+                workdir=workdir,
+                variant=variant,
+                salt=str(repeat),
+            )
+
+        # Specialists run in parallel, so wall time is the slowest one plus the later stages.
+        duration = max(s.usage.duration_s for s in stages)
+        outputs = {s.name: s.output for s in stages}
+        reports = f"## Specialist reports\n\n{format_candidates(outputs)}"
+        if variant.verify_path is None:
+            judge_text = (skill_dir / "judge.md").read_text(encoding="utf-8").strip()
+            final = run_judge_stage(
+                "judge", f"{judge_text}\n\n{reports}", JUDGE_REVIEW_SCHEMA, "findings"
+            )
+            stage_list = [*stages, final]
+        else:
+            texts = {
+                name: (skill_dir / VERIFY_DIR / f"{name}.md").read_text(encoding="utf-8").strip()
+                for name in ("triage", "verify", "report")
+            }
+            triage = run_judge_stage(
+                "triage", f"{texts['triage']}\n\n{reports}", TRIAGE_SCHEMA, "cases"
+            )
+            lines = {
+                k: v for n, out in outputs.items() for k, v in _candidate_lines(n, out).items()
+            }
+            cases = triage.output["cases"]
+            seen = {i for c in cases for i in c["ids"]}
+            # A concern triage forgot must not vanish silently.
+            cases = cases + [
+                {
+                    "ids": [i],
+                    "claim": "See the specialist report.",
+                    "route": "verify",
+                    "question": "Is this defect real, reachable and due to this commit?",
+                }
+                for i in lines
+                if i not in seen and "-C" in i
+            ]
+            # A large diff would dominate the cost of every verifier.
+            brief = commit_brief or commit_prompt
+            open_cases = [c for c in cases if c["route"] == "verify"]
+
+            def run_verifier(item: tuple[int, dict[str, Any]]) -> StageRecord:
+                n, case = item
+                sources = "\n".join(lines[i] for i in case["ids"] if i in lines)
+                return run_judge_stage(
+                    f"verify-{n}",
+                    f"{texts['verify']}\n\n## The claim\n\n{case['claim']}\n\n"
+                    f"Question that decides it: {case['question']}\n\n"
+                    f"## What the specialists wrote\n\n{sources or '- nothing'}",
+                    VERIFY_SCHEMA,
+                    "verdict",
+                    brief,
+                )
+
+            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_VERIFIERS) as pool:
+                verifiers = list(pool.map(run_verifier, enumerate(open_cases, 1)))
+            settled = [
+                {"case": c["claim"], "verdict": "confirmed at triage", "proof": c["reason"]}
+                for c in cases
+                if c["route"] == "report"
+            ] + [
+                {"case": c["claim"], **v.output}
+                for c, v in zip(open_cases, verifiers, strict=True)
+                if (v.output["verdict"] == "confirmed" and v.output["worth_reporting"])
+                or v.output["also_found"]
+            ]
+            settled_text = "\n".join(f"- {json.dumps(c, ensure_ascii=False)}" for c in settled)
+            duration += triage.usage.duration_s
+            duration += max((v.usage.duration_s for v in verifiers), default=0.0)
+            if settled:
+                final = run_judge_stage(
+                    "report",
+                    f"{texts['report']}\n\n## Settled cases\n\n{settled_text}",
+                    REPORT_SCHEMA,
+                    "findings",
+                    brief,
+                )
+            else:
+                final = StageRecord(
+                    name="report", model="none", output={"findings": []}, usage=UsageRecord()
+                )
+            stage_list = [*stages, triage, *verifiers, final]
+        duration += final.usage.duration_s
         usages = [s.usage for s in stage_list]
         model_usage: dict[str, dict[str, Any]] = {}
         for s in stage_list:
@@ -277,8 +424,8 @@ class MultiAgentReviewer:
                     if isinstance(v, int | float) and k not in ("contextWindow", "maxOutputTokens"):
                         total[k] = total.get(k, 0) + v
         result = EvalResult(
-            text=render_findings(judge.output["findings"]),
-            structured_output=judge.output,
+            text=render_findings(final.output["findings"]),
+            structured_output=final.output,
             usage=TokenUsage(
                 input_tokens=sum(u.input_tokens for u in usages),
                 output_tokens=sum(u.output_tokens for u in usages),
@@ -287,7 +434,6 @@ class MultiAgentReviewer:
             ),
             model_usage=model_usage,
             reported_cost_usd=sum(u.reported_cost_usd or 0.0 for u in usages),
-            # Specialists run in parallel, so wall time is the slowest one plus the judge.
-            duration_s=max(s.usage.duration_s for s in stages) + judge.usage.duration_s,
+            duration_s=duration,
         )
         return result, stage_list

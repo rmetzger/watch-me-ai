@@ -1,0 +1,1095 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23120",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "079bbacd1754a766198e4b7e22644845baaef51b",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Reused mutable ByteArrayWrapper is stored as the map key in the heap state backend\n`flink-python/src/main/java/org/apache/flink/streaming/api/runners/python/beam/BeamPythonFunctionRunner.java:816`\n\n- **Failure:** handleMapAppendRequest passes the single mutable `reuseByteArrayWrapper` to `mapState.put` for both SET_NONE (line 809) and SET_VALUE (line 816). With the default heap backend, HeapMapState.put stores that reference in a HashMap without copying. As soon as a MapView writes a second distinct key, or any later GET/APPEND calls setData/setOffset/setLimit on the same object, all stored keys change under stale hashes. Lookups miss, entries duplicate, and checkpoints contain the wrong key bytes, giving silently wrong aggregates and lost state.\n- **Fix:** Pass a fresh key to `put`, e.g. `mapState.put(ByteArrayWrapperSerializer.INSTANCE.copy(reuseByteArrayWrapper), ...)`, in both the SET_NONE and SET_VALUE branches. The reused wrapper is only safe for get/contains/remove.\n\n## 2. [BLOCKING] ByteArrayWrapperSerializer writes the length as one byte but reads it as a four-byte int\n`flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java:71`\n\n- **Failure:** `serialize()` (line 71) and `copy(DataInputView, DataOutputView)` (line 97) write the length with `target.write(int)`, which emits a single byte, while both `deserialize()` methods and `copy()` read it with `readInt()`. When map state keys are deserialized, e.g. on restoring a heap-backend checkpoint or savepoint, key bytes are interpreted as part of the length, so restore fails or corrupts state and the job cannot recover. Lengths above 255 are also truncated.\n- **Fix:** Use `target.writeInt(...)` for the length in both `serialize()` and `copy(DataInputView, DataOutputView)`, and add a serializer test based on SerializerTestBase.\n\n## 3. [BLOCKING] put_all iterates over the dict's keys instead of its items\n`flink-python/pyflink/fn_execution/state_impl.py:346`\n\n- **Failure:** `InternalSynchronousMapRuntimeState.put_all` runs `for map_key, map_value in dict_value` without `.items()`, although the API is typed `Dict[K, V]` and the MapView wrapper forwards the dict unchanged. On a state-backed MapView (DataTypes.MAP_VIEW), `put_all({'Hi': 1})` silently stores 'H' -> 'i', strings of other lengths raise ValueError, and int keys raise TypeError. The requested mapping is never stored. The existing test declares DataTypes.MAP and does not cover this path.\n- **Fix:** Iterate over `dict_value.items()`, and add a test that calls `put_all` on a state-backed MAP_VIEW.\n\n## 4. [BLOCKING] Evicting a missing or deleted key from CachedMapState raises KeyError\n`flink-python/pyflink/fn_execution/state_impl.py:132`\n\n- **Failure:** `CachedMapState.put` adds a key to `_existed_keys` only when it exists, but lookups of missing keys and flushed removals also cache `(False, None)`. Once more than `python.map-state.read.cache.size` keys are cached and such an entry is evicted, `on_evict` calls `self._existed_keys.remove(key)` for a key that was never added and raises KeyError. Inside `get()`/`contains()` this looks like 'key not found', so `contains()` returns False for a key that exists. Inside `extend()` it aborts the flush after `commit()` has already cleared the write cache, failing the bundle. A count-distinct style membership check on more keys than the cache size reaches this.\n- **Fix:** Use `self._existed_keys.discard(key)` in `on_evict`.\n\n## 5. [BLOCKING] Deleted keys stay in _existed_keys, so is_empty() returns False for an empty map\n`flink-python/pyflink/fn_execution/state_impl.py:143`\n\n- **Failure:** When a key cached as existing is removed and the removal is flushed, `extend()` calls `cached_map_state.put(map_key, (False, None))`, but `CachedMapState.put` never discards the key from `_existed_keys`. A following `is_empty()` with `_is_empty` unset reaches `check_empty`, which sees a non-empty `_existed_keys` and returns False without asking Java, although the map is empty. The wrong answer is then cached in `_is_empty`.\n- **Fix:** In `CachedMapState.put`, call `self._existed_keys.discard(key)` when `exists_and_value[0]` is False.\n\n## 6. [BLOCKING] is_empty() after remove() ignores buffered writes and a pending clear\n`flink-python/pyflink/fn_execution/state_impl.py:367`\n\n- **Failure:** `remove()` resets `_is_empty` to None, and `is_empty()` then asks the handler cache or Java state without flushing or consulting `_write_cache` or `_cleared`. With default buffering: (a) backend empty, `put(a)`, `remove(b)`: `is_empty()` returns True although a exists; (b) backend holds only k, `remove(k)`: `is_empty()` returns False; (c) backend non-empty, `clear()`, `remove(x)`: `is_empty()` returns False. The wrong answer stays cached in `_is_empty`, so ordinary UDAF call sequences compute wrong results.\n- **Fix:** When `_is_empty` is None, call `self.commit()` before `check_empty(...)` so pending clears, writes and deletes are applied first. Alternatively, evaluate `_write_cache` and `_cleared` before falling back to the backend.\n\n## 7. [MAJOR] ByteArrayWrapperSerializer uses read() instead of readFully(), so keys can be partially read\n`flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java:79`\n\n- **Failure:** Both `deserialize()` methods (lines 79, 87) and `copy(DataInputView, DataOutputView)` (line 96) call `source.read(result)` and ignore the returned count. `read` may return fewer bytes than requested, for example when restoring from a stream. The key is then left zero-padded, and the remaining bytes are misread as the following data, corrupting restored state.\n- **Fix:** Replace `source.read(result)` with `source.readFully(result)` in all three places.\n\n## 8. [MAJOR] With python.state.cache.size=0, buffered state writes of all but the last key are lost\n`flink-python/pyflink/fn_execution/state_impl.py:576`\n\n- **Failure:** `RemoteKeyedStateBackend.set_current_key` replaces each state's internal state, but the put into `_internal_state_cache` is guarded by `if self._state_cache_size > 0` with no else branch. With cache size 0 and a bundle containing records for more than one key, the old internal state is neither cached nor committed. `commit()` later flushes only the cache and the last key's states, so buffered accumulator, list and map writes for all earlier keys are silently lost.\n- **Fix:** Add an else branch that calls `self.commit_internal_state(state_obj._internal_state)` before the internal state is replaced (skipping the initial None key if needed), or drop the guard so `LRUCache.put` at size 0 evicts and commits immediately.\n\n## 9. [MAJOR] Looking up a missing tuple key raises TypeError instead of KeyError\n`flink-python/pyflink/fn_execution/state_impl.py:337`\n\n- **Failure:** `InternalSynchronousMapRuntimeState.get` builds its errors with `\"Map key %s not found!\" % map_key` (lines 329, 331, 337). A multi-element tuple key is treated as the format arguments, so TypeError is raised instead of KeyError. `contains()` catches only KeyError, so a plain membership test such as `('a', 1) in view` for an absent key on a state-backed MapView crashes the job. Tuple keys are accepted because map keys go through PickleCoder.\n- **Fix:** Format safely in all three places, e.g. `\"Map key %s not found!\" % (map_key,)` or `\"Map key {} not found!\".format(map_key)`.\n\n## 10. [MAJOR] CachingMapStateHandler.extend() drops the append future, so map state commits never wait for the write\n`flink-python/pyflink/fn_execution/state_impl.py:223`\n\n- **Failure:** `extend()` does not return the future of `_append_raw()`, so `InternalSynchronousMapRuntimeState.commit()` sets `to_await` to None, also discarding the future of a preceding `clear()`, and waits for nothing. The last commit runs in `finish()`, right before the worker reports the bundle as complete, and state requests travel on a different gRPC stream than that report. If the bundle response overtakes the append, Java can finish the bundle and take the checkpoint before the map state write is applied, or reject the late request because the bundle's state handler is already deregistered. A failed or late write is then silently missing from the state, since nobody looks at the response.\n- **Fix:** Return the future in `extend()`: `return self._append_raw(state_key, items, map_key_coder, map_value_coder)`. State requests are sent in order on one stream, so awaiting the append also covers a preceding clear. To surface Java-side failures as well, check the `error` field of the awaited response in `commit()` if Beam's future does not raise it.\n\n## 11. [MINOR] deserialize(reuse, source) does not reset offset and limit of the reused wrapper\n`flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java:88`\n\n- **Failure:** `deserialize(ByteArrayWrapper reuse, DataInputView source)` only calls `reuse.setData(result)`. The wrapper keeps its previous offset and limit, so it describes the wrong range of the new array: an instance from `createInstance()` still has limit 0 and looks empty, and others are truncated or out of bounds. `copy(from, reuse)` in the same class resets these fields correctly.\n- **Fix:** After `setData(result)`, call `reuse.setOffset(0)` and `reuse.setLimit(result.length)`.",
+  "review_usage": {
+    "input_tokens": 64,
+    "output_tokens": 69775,
+    "cache_read_input_tokens": 2272619,
+    "cache_creation_input_tokens": 459692,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 40,
+        "outputTokens": 56649,
+        "cacheReadInputTokens": 1692540,
+        "cacheCreationInputTokens": 292497,
+        "webSearchRequests": 0,
+        "costUSD": 1.9058119999999996,
+        "thinkingTokens": 28499,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 292497
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 24,
+        "outputTokens": 21819,
+        "cacheReadInputTokens": 580079,
+        "cacheCreationInputTokens": 167195,
+        "webSearchRequests": 0,
+        "costUSD": 1.8900518,
+        "thinkingTokens": 7407,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 167195
+      }
+    },
+    "reported_cost_usd": 3.7958638,
+    "estimated_cost_usd": null,
+    "duration_s": 578.8879999999999
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`serialize()` (line 71) and `copy(DataInputView, DataOutputView)` (line 97) write the length with `target.write(int)`, which emits a single byte, while both `deserialize()` methods and `copy()` read it with `readInt()`.",
+    "reasoning": "Finding 2 states the exact root cause: the length is written as one byte via write(int) but read with readInt(), in both serialize() and copy(DataInputView, DataOutputView). It also gives the consequence, which is corrupted or failed restore, and the correct fix. Findings 7 and 11 cover the secondary issues in the ground truth: read() versus readFully(), and offset and limit not being reset on reuse.\n\nThere are 11 distinct findings. The others describe concrete mechanisms in related Python and Java map state code. I could not verify them against the source, but each gives a specific failure scenario and none looks stylistic or pedantic. Finding 10, about the dropped append future and the resulting race, depends on an ordering assumption between separate gRPC streams, so I count it as speculative.",
+    "total_findings": 11,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 518,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4802,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 518,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4802,
+          "webSearchRequests": 0,
+          "costUSD": 0.0246701,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4802,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0246701,
+      "estimated_cost_usd": null,
+      "duration_s": 3.935
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "863b9466f748",
+  "scoring_hash": "71daf5e34e24",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "PythonOptions / python_configuration.html: MAP_STATE_READ/WRITE_CACHE_SIZE",
+            "checked": "Traced option to operator constructor, proto, beam_operations and backend; defaults and argument order match. Size 0 for read cache hits the on_evict KeyError."
+          },
+          {
+            "location": "common/state.py MapState",
+            "checked": "Compared the interface with the implementations; put_all takes a Dict, and the runtime implementation does not honour that."
+          },
+          {
+            "location": "aggregate.py extract_data_view_specs",
+            "checked": "HasField on the oneof is correct; matches the specs written by PythonOperatorUtils."
+          },
+          {
+            "location": "aggregate.py StateMapView / StateDataViewStore / SimpleAggsHandleFunction.open",
+            "checked": "Compared with StateListView and MapView; items/keys/values are stubs; delegation is otherwise complete. DataViewFilterCoder nulls the fields before pickling."
+          },
+          {
+            "location": "beam_operations_fast.pyx / _slow.py backend construction",
+            "checked": "Argument order matches the RemoteKeyedStateBackend constructor on both paths."
+          },
+          {
+            "location": "coder_impl_fast pxd/pyx _write_mask",
+            "checked": "Both call sites pass field_count; the nested-row byte counts passed at pyx:606 are inconsistent with the decoder."
+          },
+          {
+            "location": "flink_fn_execution_pb2.py / .proto",
+            "checked": "Field renumbering is regenerated on both sides and is transient, not persisted."
+          },
+          {
+            "location": "state_impl.py CachedMapState",
+            "checked": "Eviction and existed_keys bookkeeping."
+          },
+          {
+            "location": "state_impl.py CachingMapStateHandler",
+            "checked": "Compared with Beam's CachingStateHandler use: cache token, get/append/clear, futures, wire format (nested encoding is consistent between GET and APPEND)."
+          },
+          {
+            "location": "state_impl.py InternalSynchronousMapRuntimeState",
+            "checked": "get/put/put_all/remove/is_empty/clear/commit against the MapState contract."
+          },
+          {
+            "location": "state_impl.py SynchronousMapRuntimeState",
+            "checked": "Plain delegation; the iteration methods raise NotImplementedError."
+          },
+          {
+            "location": "state_impl.py RemoteKeyedStateBackend (get_*_state, validate_*, set_current_key, commit)",
+            "checked": "LRU caching and commit on key switch; `not in` on LRUCache iterates values, so current states are committed twice, which is harmless."
+          },
+          {
+            "location": "table/__init__.py, data_view.py MapView",
+            "checked": "Export is fine; MapView does not subclass DataView, unlike ListView."
+          },
+          {
+            "location": "types.py MapViewType, _to_java_type, _from_java_type, _to_java_data_type, MAP_VIEW",
+            "checked": "Every ListViewType site has a MapViewType counterpart; the Java constructors and getters exist."
+          },
+          {
+            "location": "BeamPythonFunctionRunner SimpleStateRequestHandler",
+            "checked": "Dispatch, key setup, descriptor cache, map get/append/clear, and the reuse of the wrapper with the heap backend."
+          },
+          {
+            "location": "ByteArrayWrapper",
+            "checked": "equals and hashCode honour offset and limit."
+          },
+          {
+            "location": "ByteArrayWrapperSerializer",
+            "checked": "serialize/deserialize/copy/snapshot symmetry."
+          },
+          {
+            "location": "PythonStreamGroupAggregateOperator",
+            "checked": "Fields are initialised from the same config and set in the proto builder."
+          },
+          {
+            "location": "CommonPythonAggregate.extractDataViewSpecs",
+            "checked": "MapViewSpec gets the MAP data type as ListViewSpec gets the ARRAY type; PythonOperatorUtils already handles MapViewSpec."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Heap backend stores the reused, mutable ByteArrayWrapper as the MapState key",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/runners/python/beam/BeamPythonFunctionRunner.java",
+            "line": 808,
+            "trigger": "Default heap state backend; a Python map state gets puts for two or more distinct keys (in one append or across requests).",
+            "wrong_behavior": "Every HashMap entry's key is the same reuseByteArrayWrapper instance, which is mutated by each later get or put, across all Flink keys and map states. Snapshots serialize or copy the last content for every entry, so checkpoint and restore give wrong or merged map keys and lose data.",
+            "evidence": "BeamPythonFunctionRunner.java:795 and :812 pass reuseByteArrayWrapper to mapState.put; HeapMapState.java:104 does userMap.put(userKey, userValue) with no copy.",
+            "confidence": 0.95
+          },
+          {
+            "title": "ByteArrayWrapperSerializer writes a 1-byte length but reads a 4-byte int",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java",
+            "line": 77,
+            "trigger": "Restoring a heap-backend checkpoint or savepoint that contains Python map state, or any other deserialization of the key.",
+            "wrong_behavior": "serialize uses target.write(int), which writes one byte, while deserialize uses readInt(). Restore reads key bytes as part of the length and fails or corrupts state. Keys over 255 bytes also get a truncated length. copy(DataInputView, DataOutputView) has the same error.",
+            "evidence": "ByteArrayWrapperSerializer.java:76-78 versus :82-86 and :95-101. The deserialize(reuse) overload also never updates offset or limit.",
+            "confidence": 0.97
+          },
+          {
+            "title": "put_all iterates the dict's keys as (key, value) pairs",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 346,
+            "trigger": "A state-backed MapView (accumulator type MAP_VIEW) calls put_all({'Hi': 1}).",
+            "wrong_behavior": "A string of length 2 is unpacked into the wrong entry ('H' -> 'i'). Other lengths and int keys raise ValueError or TypeError. MapView.put_all uses dict.update.",
+            "evidence": "state_impl.py:346 is `for map_key, map_value in dict_value:`. StateMapView.put_all passes the dict straight through (aggregate.py). test_map_view declares DataTypes.MAP, not MAP_VIEW, so this path is not exercised.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Evicting a cached 'not exists' entry raises KeyError",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 132,
+            "trigger": "More distinct map keys than python.map-state.read.cache.size, where the evicted entry is (False, None) because it was a miss or a delete.",
+            "wrong_behavior": "_existed_keys.remove raises KeyError because the key was never added. Inside get(), contains() catches it and returns False even for a key that exists, so results are wrong. From commit or extend, the bundle fails.",
+            "evidence": "state_impl.py:131-133 removes unconditionally; :143-146 adds only when exists is True; :358-363 contains catches KeyError.",
+            "confidence": 0.95
+          },
+          {
+            "title": "is_empty stays False after keys are removed (stale existed_keys)",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 144,
+            "trigger": "A key is cached as existing, then remove(key) is committed, and then is_empty() is called.",
+            "wrong_behavior": "put() with (False, None) does not discard the key from _existed_keys, so check_empty returns False for an empty map.",
+            "evidence": "state_impl.py:143-146 and :239-240.",
+            "confidence": 0.92
+          },
+          {
+            "title": "is_empty queries Java without flushing pending removes or clear",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 367,
+            "trigger": "The only entry is committed, then remove(k) is buffered (write cache not full) and is_empty() is called. Likewise clear() followed by remove(x), which resets _is_empty to None.",
+            "wrong_behavior": "remove sets _is_empty to None, and check_empty reads the handler cache or Java state, which does not yet reflect the buffered remove or clear. It returns False for an empty map.",
+            "evidence": "state_impl.py:352-356 and :365-368 do no commit and do not consult _write_cache or _cleared.",
+            "confidence": 0.92
+          },
+          {
+            "title": "extend drops the append future, unlike Beam's state handler and the clear path",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 223,
+            "trigger": "A map state append fails on the Java side, or commit() does clear followed by extend.",
+            "wrong_behavior": "extend returns None, so commit() overwrites the clear future with None and awaits neither. Append errors are never observed and the bundle can finish with lost writes.",
+            "evidence": "state_impl.py:223-227 has no return, although _append_raw returns the underlying future (:297); :391-394 expects a future. I did not read Beam's GrpcStateHandler source (not available), so whether errors surface another way is open.",
+            "confidence": 0.6
+          },
+          {
+            "title": "state.cache.size=0 drops buffered writes on a key switch",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 576,
+            "trigger": "python.state.cache.size=0: an element for key A writes accumulator or map state, then an element for key B arrives in the same bundle.",
+            "wrong_behavior": "The old internal state is neither cached nor committed, and commit() only sees the current key's states, so A's updates are lost. The previous code also lost writes at size 0 (it evicted and committed at creation, before any write).",
+            "evidence": "state_impl.py:576-579 and :594-599.",
+            "confidence": 0.7
+          },
+          {
+            "title": "State-backed MapView cannot be iterated",
+            "file": "flink-python/pyflink/fn_execution/aggregate.py",
+            "line": 109,
+            "trigger": "A UDAF with a MAP_VIEW accumulator calls items(), keys(), values() or `for k in view`.",
+            "wrong_behavior": "NotImplementedError, although the public MapView and MapState APIs expose these and the Java MapView supports iteration. This may be a deliberate staged delivery (ITERATE_FLAG is defined but unused).",
+            "evidence": "aggregate.py:109-116; state_impl.py:419-426; Java handleMapGetRequest has no ITERATE case.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Nested-row null mask byte count is inconsistent between encoder and decoder (pre-existing, on the changed call)",
+            "file": "flink-python/pyflink/fn_execution/coder_impl_fast.pyx",
+            "line": 606,
+            "trigger": "Encoding a nested ROW with 7 or 8 fields using the fast coder.",
+            "wrong_behavior": "The encoder computes the mask byte counts without ROW_KIND_BIT_SIZE and writes fewer bytes than the decoder reads, which misaligns the data. This commit fixes field_count on the same call but leaves these counts.",
+            "evidence": "coder_impl_fast.pyx:606-607 versus :418-419 and _write_mask :684-705. Lines 606-607 are unchanged by this commit.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Proto field renumbering of state_cache_size and state_cleaning_enabled",
+            "file": "flink-python/pyflink/proto/flink-fn-execution.proto",
+            "line": 148,
+            "reason": "The message is built by PythonStreamGroupAggregateOperator.getUserDefinedFunctionsProto for each job run and is never persisted; the pb2 file is regenerated in the same commit."
+          },
+          {
+            "title": "MapViewSpec not serialized to the Python worker",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/PythonOperatorUtils.java",
+            "line": 83,
+            "reason": "The existing else branch builds the MapView proto with key and value types."
+          },
+          {
+            "title": "State-backed data views being pickled into accumulator state",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_coders.py",
+            "line": 343,
+            "reason": "DataViewFilterCoder sets each data view field to None by spec.field_index before pickling, which covers MapViewSpec as well."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 14353,
+        "cache_read_input_tokens": 522561,
+        "cache_creation_input_tokens": 106677,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 17152,
+            "cacheReadInputTokens": 522561,
+            "cacheCreationInputTokens": 106677,
+            "webSearchRequests": 0,
+            "costUSD": 0.6505080999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7149,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 106677,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6505080999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 295.688
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "PythonOptions / python_configuration.html: map-state cache size options",
+            "checked": "Read once in the operator constructor. No time-related issue beyond what the read cache eviction does."
+          },
+          {
+            "location": "common/state.py MapState; table/data_view.py MapView; table/__init__.py; types.py MapViewType",
+            "checked": "In-memory or interface only, no shared state. StateMapView is used only when MAP_VIEW is declared; the tests declare MAP, so they never exercise it."
+          },
+          {
+            "location": "aggregate.py extract_data_view_specs, StateMapView, get_state_map_view, SimpleAggsHandleFunction.open",
+            "checked": "Data views are created in open() before any current key and rebound per key through the backend. cleanup() clears the map state on delete and on timer."
+          },
+          {
+            "location": "beam_operations_fast.pyx / beam_operations_slow.py backend construction",
+            "checked": "New cache sizes are passed through; commit happens at operation finish()."
+          },
+          {
+            "location": "coder_impl_fast.pxd/.pyx _write_mask",
+            "checked": "field_count is now passed per row; no buffering or reuse effect."
+          },
+          {
+            "location": "flink_fn_execution_pb2.py / flink-fn-execution.proto",
+            "checked": "Fields renumbered; the message is built per job and not persisted in state."
+          },
+          {
+            "location": "state_impl.py CachedMapState",
+            "checked": "Eviction and existed_keys bookkeeping are broken (reported)."
+          },
+          {
+            "location": "CachingMapStateHandler.__init__/_get_cache_token/blocking_get",
+            "checked": "Java supplies no user cache token, so the cache is per bundle token. Eviction errors surface here."
+          },
+          {
+            "location": "CachingMapStateHandler.extend/check_empty/clear/_check_empty_raw/_get_raw/_append_raw",
+            "checked": "Futures, emptiness and key encoding. GET and APPEND key encodings match; the append future is dropped (reported)."
+          },
+          {
+            "location": "InternalSynchronousMapRuntimeState",
+            "checked": "Write cache, clear, is_empty and commit ordering (reported: put_all, is_empty, commit await)."
+          },
+          {
+            "location": "SynchronousMapRuntimeState",
+            "checked": "Pure delegation and NotImplementedError stubs."
+          },
+          {
+            "location": "RemoteKeyedStateBackend init/get_*_state/validate_*/_create_*",
+            "checked": "Creation no longer inserts into the LRU; validation is side-effect free."
+          },
+          {
+            "location": "RemoteKeyedStateBackend.set_current_key/commit/commit_internal_state",
+            "checked": "Eviction of the current state and double commit are idempotent. Cache size 0 drops writes (reported)."
+          },
+          {
+            "location": "BeamPythonFunctionRunner map state handlers",
+            "checked": "Reused key wrapper stored by the heap backend (reported). Calls stay under synchronized(keyedStateBackend); shared static response builders are only read by build()."
+          },
+          {
+            "location": "ByteArrayWrapper",
+            "checked": "hashCode and equals honor offset and limit; the object is mutable and reused as a map key."
+          },
+          {
+            "location": "ByteArrayWrapperSerializer",
+            "checked": "Snapshot and restore format mismatch (reported)."
+          },
+          {
+            "location": "PythonStreamGroupAggregateOperator constructor/open/getUserDefinedFunctionsProto",
+            "checked": "Fields are now final and set in the constructor; the proto carries them."
+          },
+          {
+            "location": "CommonPythonAggregate.extractDataViewSpecs",
+            "checked": "Plan-time only; state id is stable by agg index and field name."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Reused ByteArrayWrapper is stored as the key in heap MapState",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/runners/python/beam/BeamPythonFunctionRunner.java",
+            "line": 807,
+            "trigger": "Heap state backend (the default) and a state-backed MapView writing two or more distinct map keys.",
+            "wrong_behavior": "Every entry's key is the same mutable object, later repointed at other request buffers (including GET requests). Earlier entries can't be found, updates create duplicates, and checkpoints copy or serialize the wrong key bytes. Aggregate results are silently wrong.",
+            "evidence": "reuseByteArrayWrapper.setData/setOffset/setLimit, then mapState.put(reuseByteArrayWrapper, ...) at lines 798-815. HeapMapState.put does userMap.put(userKey, userValue) with no copy (HeapMapState.java:96-105). The GET path mutates the same field (lines 757-759).",
+            "confidence": 0.97
+          },
+          {
+            "title": "ByteArrayWrapperSerializer writes a 1-byte length but reads a 4-byte int",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java",
+            "line": 75,
+            "trigger": "Restore from a checkpoint or savepoint of a heap-backend job that has map state, or any deserialization or raw copy of a key.",
+            "wrong_behavior": "readInt consumes the length byte plus three key bytes, giving a huge or garbage length. Restore fails with EOF/OOM or corrupts the state, so the job cannot recover. Lengths over 255 are also truncated. source.read() is used instead of readFully, so short reads are possible.",
+            "evidence": "serialize: target.write(limit - offset), which is DataOutput.write(int) and writes one byte. deserialize: source.readInt(). copy(source,target) has the same mismatch (lines 99-105).",
+            "confidence": 0.97
+          },
+          {
+            "title": "Evicting a cached non-existent key raises KeyError",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 132,
+            "trigger": "A lookup of a missing map key (cached as (False, None)), or a remove, followed by enough other keys to exceed python.map-state.read.cache.size.",
+            "wrong_behavior": "on_evict calls _existed_keys.remove(key) for a key never added. The KeyError crashes get or commit. If it happens inside contains(), it is caught and returns False even for an existing key, giving silently wrong results. In extend() it also aborts before _append_raw, after the write cache was already cleared.",
+            "evidence": "put() adds to _existed_keys only if exists_and_value[0] (lines 143-146). on_evict removes unconditionally (lines 131-132). contains() catches KeyError (lines 358-363).",
+            "confidence": 0.95
+          },
+          {
+            "title": "Removed keys stay in existed_keys, so is_empty returns False",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 144,
+            "trigger": "Put k, remove k (flushed through extend, or already in the read cache), then is_empty() in the same bundle.",
+            "wrong_behavior": "CachedMapState keeps k in _existed_keys after it is overwritten with (False, None). check_empty returns False for an empty map, and InternalSynchronousMapRuntimeState caches that in _is_empty across bundles.",
+            "evidence": "put() has no discard branch for exists=False (lines 143-146). check_empty returns False when len(existed_keys) > 0 (lines 239-240). is_empty caches the result (lines 366-367).",
+            "confidence": 0.93
+          },
+          {
+            "title": "is_empty ignores pending writes and clear, and caches the stale answer",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 367,
+            "trigger": "(a) Map empty in Java: put k1 (unflushed), remove k2, is_empty(). (b) Java holds only k: remove(k), then is_empty() before commit. (c) clear(), remove(x), is_empty().",
+            "wrong_behavior": "(a) returns True although k1 exists. (b) and (c) return False although the map is empty. The value is cached in _is_empty and survives the commit, until another put, remove or clear.",
+            "evidence": "remove() sets _is_empty = None (line 354). is_empty() calls check_empty without consulting _write_cache or _cleared (lines 365-368), and check_empty queries the cache or Java only.",
+            "confidence": 0.93
+          },
+          {
+            "title": "put_all iterates a dict as key/value pairs",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 346,
+            "trigger": "put_all({'Hi': 1}) on a state-backed MapView.",
+            "wrong_behavior": "Iterating a dict yields keys. 'Hi' unpacks to ('H', 'i') and silently stores the wrong entry. Other key types or lengths raise TypeError or ValueError.",
+            "evidence": "`for map_key, map_value in dict_value:` with no .items(). The API is typed Dict[K, V].",
+            "confidence": 0.99
+          },
+          {
+            "title": "extend() drops the append future, so commit never waits for or checks writes",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 223,
+            "trigger": "Any map state commit; especially an append that fails on the Java side, or one still in flight when the bundle finishes.",
+            "wrong_behavior": "to_await is overwritten with None, which also discards the clear future. Append errors are lost, and the bundle can be reported complete before Java has applied the writes. The write can then miss the checkpoint.",
+            "evidence": "extend() calls self._append_raw(...) without return (lines 223-227), although _append_raw returns the future (line 297). commit() assigns to_await = extend(...) (line 391). The open step is whether Beam's Java side orders pending state requests before bundle completion.",
+            "confidence": 0.8
+          },
+          {
+            "title": "With state cache size 0, a key switch discards uncommitted state writes",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 576,
+            "trigger": "python.state.cache.size=0 and a bundle containing records for more than one key.",
+            "wrong_behavior": "The old key's internal states are neither cached nor committed, so their accumulator and map writes are lost. Only the last key's states are committed at finish. The old code also lost writes at size 0, so this is not a new regression.",
+            "evidence": "set_current_key puts the old state into the LRU only if _state_cache_size > 0, with no else commit (lines 576-579). commit() covers only the cache and current states (lines 594-599).",
+            "confidence": 0.8
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "LRU eviction commits a state that is still current, and later writes are lost",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 598,
+            "reason": "commit() also iterates _all_states. The `not in` test compares against cache values, so current states are always committed. commit_internal_state resets the bag flags, and a map commit is idempotent."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 15696,
+        "cache_read_input_tokens": 486831,
+        "cache_creation_input_tokens": 92303,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 16294,
+            "cacheReadInputTokens": 486831,
+            "cacheCreationInputTokens": 92303,
+            "webSearchRequests": 0,
+            "costUSD": 0.5808591,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 10350,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 92303,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5808591,
+        "estimated_cost_usd": null,
+        "duration_s": 296.143
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "PythonOptions / python_configuration.html: new map-state cache options",
+            "checked": "Keys and defaults read in the operator constructor; size 0 traced (read cache 0 hits the CachedMapState eviction crash)."
+          },
+          {
+            "location": "common/state.py MapState",
+            "checked": "Interface and dunder delegation."
+          },
+          {
+            "location": "aggregate.py extract_data_view_specs",
+            "checked": "HasField on the oneof is correct; per-UDF lists stay aligned."
+          },
+          {
+            "location": "aggregate.py StateMapView",
+            "checked": "Each delegate traced; items/keys/values raise; put_all passes a dict straight through."
+          },
+          {
+            "location": "aggregate.py get_state_map_view / SimpleAggsHandleFunction.open",
+            "checked": "View creation before any key is set; PickleCoder used; set_accumulators and cleanup handle MapView; DataViewFilterCoder nulls the view before pickling."
+          },
+          {
+            "location": "beam_operations_fast/slow backend construction",
+            "checked": "Argument order matches the constructor."
+          },
+          {
+            "location": "coder_impl_fast _write_mask",
+            "checked": "Nested rows now pass their own field count; pxd signature matches."
+          },
+          {
+            "location": "flink_fn_execution_pb2 / .proto",
+            "checked": "Renumbered fields 7/8 are consistent with the generated descriptor."
+          },
+          {
+            "location": "state_impl.py CachedMapState",
+            "checked": "put, eviction and existed-key bookkeeping traced for exists True and False."
+          },
+          {
+            "location": "CachingMapStateHandler blocking_get/extend/check_empty/clear",
+            "checked": "Cache hit and miss, return values, futures."
+          },
+          {
+            "location": "CachingMapStateHandler _get_raw/_append_raw/_check_empty_raw",
+            "checked": "Wire format matches the Java parser, including nested length prefixes."
+          },
+          {
+            "location": "InternalSynchronousMapRuntimeState",
+            "checked": "get/put/put_all/remove/contains/is_empty/clear/commit traced."
+          },
+          {
+            "location": "SynchronousMapRuntimeState",
+            "checked": "Delegation; iteration methods are stubs."
+          },
+          {
+            "location": "RemoteKeyedStateBackend __init__/get_*_state/validate_*",
+            "checked": "Coder equality and state type checks."
+          },
+          {
+            "location": "_get_internal_*_state/_create_*/set_current_key/commit",
+            "checked": "LRU put and eviction, key switching, cache size 0 and 1, double commit."
+          },
+          {
+            "location": "table/data_view.py MapView",
+            "checked": "dict semantics, __eq__, dunders."
+          },
+          {
+            "location": "types.py MapViewType and conversions",
+            "checked": "gateway is in scope; MapViewTypeInfo accessors exist."
+          },
+          {
+            "location": "BeamPythonFunctionRunner map handlers",
+            "checked": "Key decoding, request parsing, object reuse with the heap backend, responses, descriptor cache."
+          },
+          {
+            "location": "ByteArrayWrapper",
+            "checked": "hashCode/equals use offset and limit correctly."
+          },
+          {
+            "location": "ByteArrayWrapperSerializer",
+            "checked": "copy, serialize, deserialize and snapshot traced."
+          },
+          {
+            "location": "PythonStreamGroupAggregateOperator",
+            "checked": "Cache sizes read in constructor and set on the proto."
+          },
+          {
+            "location": "CommonPythonAggregate MapViewSpec",
+            "checked": "Mirrors the ListView branch; PythonOperatorUtils already converts MapViewSpec."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Reused mutable ByteArrayWrapper is stored as the map key in heap MapState",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/runners/python/beam/BeamPythonFunctionRunner.java",
+            "line": 810,
+            "trigger": "Heap state backend: a MapView writes two different keys (same append batch or later ones).",
+            "wrong_behavior": "Every stored entry references the single reuseByteArrayWrapper, which is then repointed at other request bytes. Keys mutate inside the HashMap under stale hashes, so lookups miss, entries duplicate, and values are lost or wrong. Later GET requests (setData on the same object) mutate the keys too.",
+            "evidence": "BeamPythonFunctionRunner handleMapAppendRequest reuses reuseByteArrayWrapper for mapState.put (SET_NONE and SET_VALUE); HeapMapState.put at flink-runtime/.../heap/HeapMapState.java:96-105 does userMap.put(userKey, userValue) with no copy.",
+            "confidence": 0.97
+          },
+          {
+            "title": "ByteArrayWrapperSerializer writes a one-byte length but reads a four-byte int",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java",
+            "line": 75,
+            "trigger": "Any deserialization of a map user key, e.g. restoring a heap-backend checkpoint or savepoint containing Python MapState.",
+            "wrong_behavior": "target.write(int) emits only the low byte, while deserialize calls source.readInt(). Restore reads a garbage length and fails or produces corrupt keys. copy(DataInputView, DataOutputView) has the same target.write(length) error, and lengths above 255 are truncated.",
+            "evidence": "Lines 74-76 use target.write(...); lines 81 and 89 use readInt(); line 98 uses target.write(length). DataOutput.write(int) writes one byte. source.read may also short-read where readFully is needed.",
+            "confidence": 0.96
+          },
+          {
+            "title": "put_all iterates the dict's keys as (key, value) pairs",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 354,
+            "trigger": "A state-backed MapView (accumulator declared with MAP_VIEW): map_view.put_all({'Hi': 1}), or put_all({'hello': 1}) or {5: 1}.",
+            "wrong_behavior": "`for map_key, map_value in dict_value` unpacks each key. 'Hi' silently stores key 'H' with value 'i'; longer strings raise ValueError; ints raise TypeError. The in-memory MapView.put_all uses dict.update, so behaviour differs. It needs .items().",
+            "evidence": "state_impl.py put_all; StateMapView.put_all and SynchronousMapRuntimeState.put_all pass the dict through unchanged. test_map_view declares the field as DataTypes.MAP, so the state-backed path is not exercised there.",
+            "confidence": 0.99
+          },
+          {
+            "title": "CachedMapState eviction raises KeyError for a cached non-existent key",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 132,
+            "trigger": "A missing key is looked up (cached as (False, None)) or removed, then enough other keys are cached to evict it (more than python.map-state.read.cache.size, default 1000). Also read cache size 0.",
+            "wrong_behavior": "on_evict calls self._existed_keys.remove(key), but the key was never added because exists was False. KeyError propagates: from get it looks like 'key not found' (contains returns False even for an existing key just fetched), and from extend it aborts the flush, after the write cache was already cleared.",
+            "evidence": "CachedMapState.put adds to _existed_keys only if exists_and_value[0]; on_evict removes unconditionally. LRUCache.put calls on_evict when over capacity.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Removed keys stay in _existed_keys, so is_empty returns False for an empty map",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 145,
+            "trigger": "State cache enabled: put k, flush, remove k, flush, then is_empty() on an internal state with _is_empty None.",
+            "wrong_behavior": "put with (False, None) never discards k from _existed_keys, so check_empty sees a non-empty set and returns False although the map is empty.",
+            "evidence": "CachedMapState.put only adds; CachingMapStateHandler.extend uses put((False, None)) for DELETE; check_empty returns False when len(existed_keys) > 0.",
+            "confidence": 0.95
+          },
+          {
+            "title": "is_empty ignores unflushed writes and clear after a remove",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 371,
+            "trigger": "Default write cache: (a) put 'a' (unflushed), remove 'b', is_empty() on a backend map that is empty; (b) backend holds only 'a', remove('a'), is_empty(); (c) clear(), remove(x), is_empty().",
+            "wrong_behavior": "remove resets _is_empty to None and is_empty asks the backend without flushing or considering _write_cache/_cleared. (a) returns True although 'a' is present; (b) and (c) return False although the map is empty. The wrong answer is then cached in _is_empty.",
+            "evidence": "InternalSynchronousMapRuntimeState.remove sets _is_empty=None; is_empty calls check_empty(state_key) directly.",
+            "confidence": 0.95
+          },
+          {
+            "title": "extend drops the append future, so commit never waits for map writes or for the preceding clear",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 246,
+            "trigger": "Any commit with pending map writes, especially clear() followed by put().",
+            "wrong_behavior": "extend returns None. commit overwrites to_await (the clear future) with None and waits on nothing: append and clear failures are silently ignored, and the bundle can finish before the writes are acknowledged.",
+            "evidence": "extend calls self._append_raw(...) without return; _append_raw returns underlying.append_raw; commit does `to_await = ...extend(...)` then `if to_await: to_await.get()`.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Missing tuple or Row map key raises TypeError instead of KeyError",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 337,
+            "trigger": "MapView with ROW or tuple keys: contains(('a', 1)) or `k in view` for an absent key.",
+            "wrong_behavior": "\"Map key %s not found!\" % map_key treats the tuple as the format arguments and raises TypeError. contains only catches KeyError, so the membership test crashes the job.",
+            "evidence": "state_impl.py get lines ~331-343 format with % map_key; contains catches KeyError only; Row subclasses tuple.",
+            "confidence": 0.9
+          },
+          {
+            "title": "With state_cache_size 0, set_current_key discards unflushed map and bag writes",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 576,
+            "trigger": "python.state.cache.size=0 and two or more keys in a bundle.",
+            "wrong_behavior": "The old internal state is neither cached nor committed before being replaced, so its write cache or added elements are never sent. commit() only flushes the last key's states, losing accumulators and map entries. The old code also never committed writes with size 0 (immediate eviction at creation), so for bag state this may predate the commit.",
+            "evidence": "set_current_key puts the old state into the LRU only if self._state_cache_size > 0, with no else commit; commit() iterates the LRU and _all_states' current states.",
+            "confidence": 0.75
+          },
+          {
+            "title": "State-backed MapView cannot be iterated",
+            "file": "flink-python/pyflink/fn_execution/aggregate.py",
+            "line": 108,
+            "trigger": "An aggregate function calls items(), keys(), values() or iterates the view, e.g. in get_value, with a MAP_VIEW accumulator.",
+            "wrong_behavior": "NotImplementedError is raised, although the public MapView API documents these and the in-memory MapView supports them.",
+            "evidence": "StateMapView.items/keys/values and SynchronousMapRuntimeState raise NotImplementedError; the ITERATE_FLAG is unhandled on the Java side.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "`(name, key) not in self._internal_state_cache` is always true because LRUCache has no __contains__",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 599,
+            "reason": "The membership test iterates values, so current states are committed twice, but commit_internal_state resets the bag fields and the map commit clears _write_cache and _cleared, so the second commit sends nothing."
+          },
+          {
+            "title": "DataViewFilterCoder mutates the accumulators row that is handed to value state",
+            "file": "flink-python/pyflink/fn_execution/beam/beam_coders.py",
+            "line": 343,
+            "reason": "set_accumulators reassigns every data view slot on each element before use, so nulling the slot at encode time does not lose the view."
+          },
+          {
+            "title": "Wire-format mismatch between GET and APPEND map keys",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 282,
+            "reason": "Both encode the key with nested=True, so the Java key bytes match; the APPEND int32 length is framing only and is consumed by Java."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 17907,
+        "cache_read_input_tokens": 683148,
+        "cache_creation_input_tokens": 93517,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 23203,
+            "cacheReadInputTokens": 683148,
+            "cacheCreationInputTokens": 93517,
+            "webSearchRequests": 0,
+            "costUSD": 0.6744448,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 11000,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 93517,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6744448,
+        "estimated_cost_usd": null,
+        "duration_s": 362.496
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "With the heap state backend (the default), a state-backed Python MapView writes two or more distinct map keys. BeamPythonFunctionRunner.handleMapAppendRequest passes the single mutable reuseByteArrayWrapper to mapState.put (SET_NONE and SET_VALUE), and HeapMapState.put stores that reference in a HashMap without copying. Every later GET or APPEND repoints the same object via setData/setOffset/setLimit, so all stored keys change under stale hashes. Lookups miss, entries duplicate, and checkpoints contain the wrong key bytes, giving silently wrong aggregates and lost state.",
+            "reason": "The diff shows the reused wrapper passed to put and mutated in the GET path. HeapMapState.java:96-105 does userMap.put(userKey, userValue) with no copy.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "claim": "When a Python map state key is deserialized, for example on restoring a heap-backend checkpoint or savepoint, ByteArrayWrapperSerializer is not symmetric. serialize() and copy(DataInputView, DataOutputView) write the length with target.write(int), which emits one byte, while deserialize() and copy() read it with readInt(), four bytes. Restore interprets key bytes as part of the length and fails or corrupts state, so the job cannot recover. Lengths above 255 are also truncated. In the same class, deserialize(reuse, source) sets data without resetting offset and limit, and source.read is used where readFully is needed.",
+            "reason": "The mismatch is visible in the new class: DataOutput.write(int) writes a single byte and readInt reads four. Restoring map state from a heap snapshot goes through deserialize.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C6",
+              "statements-C3"
+            ],
+            "claim": "Calling put_all({'Hi': 1}) on a state-backed MapView (accumulator field declared as DataTypes.MAP_VIEW) reaches InternalSynchronousMapRuntimeState.put_all, which runs `for map_key, map_value in dict_value` without .items(). It therefore unpacks each key: 'Hi' silently stores 'H' -> 'i', while strings of other lengths raise ValueError and ints raise TypeError. The requested mapping is never stored.",
+            "reason": "StateMapView.put_all and SynchronousMapRuntimeState.put_all forward the dict unchanged, and the API is typed Dict[K, V]. The existing test declares DataTypes.MAP, so it does not cover this path.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "claim": "A map key that does not exist is looked up, or a key is removed, so CachedMapState caches (False, None). Once more than python.map-state.read.cache.size keys are cached, that entry is evicted and on_evict calls self._existed_keys.remove(key) for a key that was never added, raising KeyError. Inside get()/contains() this looks like 'key not found', so contains() returns False for a key that exists. Inside extend() it aborts the flush after commit() already cleared the write cache, failing the bundle.",
+            "reason": "CachedMapState.put adds to _existed_keys only when exists is True, on_evict removes unconditionally, and LRUCache.put calls on_evict when over capacity. A count-distinct style membership check on more keys than the cache size reaches it.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "claim": "A map key is cached as existing, then removed and the removal is flushed through extend(), then is_empty() is called with _is_empty unset. CachedMapState.put(key, (False, None)) never discards the key from _existed_keys, so CachingMapStateHandler.check_empty sees a non-empty set and returns False although the map is empty. The wrong answer is then cached in _is_empty.",
+            "reason": "put() only ever adds to _existed_keys, extend() uses put for DELETE, and check_empty returns False whenever the set is non-empty. All of this is in the changed file.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C5",
+              "statements-C6"
+            ],
+            "claim": "InternalSynchronousMapRuntimeState.remove() resets _is_empty to None, and is_empty() then asks the handler cache or Java state without flushing or consulting _write_cache or _cleared. With default buffering: (a) the backend is empty, put(a), remove(b), is_empty() returns True although a exists; (b) the backend holds only k, remove(k), is_empty() returns False; (c) the backend is non-empty, clear(), remove(x), is_empty() returns False. The wrong answer stays cached in _is_empty.",
+            "reason": "remove() and is_empty() in state_impl.py show the pending writes and the clear flag are ignored. Ordinary UDAF call sequences reach this with default settings.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C7",
+              "statements-C7"
+            ],
+            "claim": "On any map state commit with pending writes, CachingMapStateHandler.extend() calls self._append_raw(...) without returning its future. InternalSynchronousMapRuntimeState.commit() therefore assigns None to to_await, also overwriting the future of a preceding clear, and waits for nothing. If a Java-side append or clear fails, or is still in flight when the Python bundle finishes, the error may go unnoticed and the writes may be lost or miss the checkpoint.",
+            "reason": "The dropped return value is certain from the code. Whether it causes lost writes or hidden errors depends on Beam's Python state handler and on Beam's Java handling of state requests around bundle completion, which nobody has read.",
+            "route": "verify",
+            "question": "In the Beam version Flink uses here, if the Python worker never calls get() on the future returned by append_raw/clear, can a bundle complete successfully on the Java side while that state request has failed or has not yet been applied?"
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C8",
+              "statements-C9"
+            ],
+            "claim": "With python.state.cache.size=0 and a bundle containing records for more than one key, RemoteKeyedStateBackend.set_current_key replaces each state's internal state without caching or committing the old one, because the put into _internal_state_cache is guarded by `if self._state_cache_size > 0` and has no else branch. commit() later flushes only the cache and the last key's states. Buffered accumulator, list and map writes for all earlier keys are silently lost.",
+            "reason": "The commit rewrote this path and added the size guard. Without the guard, LRUCache.put at size 0 would evict and commit immediately. The old code also lost writes at size 0, but the new code explicitly handles that size and extends the silent data loss to map state.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C8"
+            ],
+            "claim": "A UDAF uses tuple keys in a state-backed MapView and tests a missing one, for example `('a', 1) in view`. InternalSynchronousMapRuntimeState.get builds the error with \"Map key %s not found!\" % map_key, which treats a multi-element tuple as the format arguments and raises TypeError instead of KeyError. contains() catches only KeyError, so a plain membership test for an absent key crashes the job.",
+            "reason": "All three raises in get() use % map_key directly. Map keys go through PickleCoder in SimpleAggsHandleFunction.open, so tuple keys are accepted. pyflink Row is not a tuple subclass, so only real tuples are affected, not Row keys.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "statements-C10"
+            ],
+            "claim": "Calling items(), keys(), values() or iterating a state-backed MapView raises NotImplementedError.",
+            "reason": "This is a deliberate staged limitation: the methods raise NotImplementedError explicitly, and ITERATE_FLAG is reserved but unused on both sides. It fails immediately and clearly, with no wrong results.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C10"
+            ],
+            "claim": "The fast coder encodes a nested ROW with 7 or 8 fields using mask byte counts that omit ROW_KIND_BIT_SIZE, so it writes fewer mask bytes than the decoder reads.",
+            "reason": "The mismatch at coder_impl_fast.pyx:606-607 versus 418-419 is real, but those lines predate the commit. The commit only corrects field_count and neither changes nor newly exposes the byte-count problem.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "contracts-D3",
+              "runtime-D1",
+              "statements-D1",
+              "statements-D2",
+              "statements-D3"
+            ],
+            "claim": "Dismissed candidates: proto field renumbering, MapViewSpec serialization, pickling of data views, LRU eviction of a current state, the membership test on LRUCache, DataViewFilterCoder mutating accumulators, and GET/APPEND key encoding.",
+            "reason": "The code supports each dismissal. The proto is built per run and pb2 is regenerated. PythonOperatorUtils.java:84-89 builds the MapView spec. DataViewFilterCoder nulls every spec field and set_accumulators reassigns the views per element. commit() always commits current states, and repeated commits send nothing. GET and APPEND encode keys the same way.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 10314,
+        "cache_read_input_tokens": 315806,
+        "cache_creation_input_tokens": 101679,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 10314,
+            "cacheReadInputTokens": 315806,
+            "cacheCreationInputTokens": 101679,
+            "webSearchRequests": 0,
+            "costUSD": 1.0829052,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4397,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 101679,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0829052,
+        "estimated_cost_usd": null,
+        "duration_s": 103.005
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "CachingMapStateHandler.extend() drops the append future, so map state commits never wait for the write",
+        "file": "flink-python/pyflink/fn_execution/state_impl.py",
+        "line": 223,
+        "proof": "Verified in the checkout:\n- state_impl.py:223-227: `extend()` calls `self._append_raw(...)` as a bare statement and returns None, although `_append_raw` returns `self._underlying.append_raw(...)` (line 297).\n- state_impl.py:376-394: `commit()` does `to_await = clear(...)`, then `to_await = extend(...)`, then `if to_await: to_await.get()`. With pending writes `to_await` is always None, so neither the append nor a preceding clear is awaited. The clear-only path does wait (line 248 returns the future), which shows waiting was intended.\n- The final commit runs in the operation's `finish()` (beam_operations_slow.py:317-321, beam_operations_fast.pyx:335-339). It is the last thing before the worker reports the bundle as done, and no later blocking state read is guaranteed.\n- Java side: `prepareSnapshotPreBarrier` -> `invokeFinishBundle` -> `flush()` -> `remoteBundle.close()` (AbstractPythonFunctionOperator.java:164-170, 281-293; BeamPythonFunctionRunner.java:316-368). Nothing in Flink waits for outstanding state requests. `SimpleStateRequestHandler.handle` (BeamPythonFunctionRunner.java:610-622) keeps no record of pending or failed requests and only throws or returns a stage to Beam.\n\nBeam 2.23.0 (pom.xml:136, setup.py:317): its sources are not in the checkout and I could not inspect a jar, so this part is from knowledge of Beam. Python's `GrpcStateHandler.append_raw/clear` only enqueue the request and return a future. State requests and the ProcessBundleResponse use separate gRPC streams, with no ordering between them. `GrpcStateService` turns a handler exception into a StateResponse with `error` set, and does not fail the bundle. After the bundle response arrives, the handler for that instruction is deregistered, and a later request only gets an error response. So yes: a bundle can complete while an append has failed or has not been applied. Beam's own `SynchronousBagRuntimeState.commit` awaits the extend future for this reason.\n\nLimit of the fix: waiting closes the in-flight race. Whether `get()` also raises on a response with `error` set depends on Beam's future implementation.",
+        "failure": "`extend()` does not return the future of `_append_raw()`, so `InternalSynchronousMapRuntimeState.commit()` sets `to_await` to None, also discarding the future of a preceding `clear()`, and waits for nothing. The last commit runs in `finish()`, right before the worker reports the bundle as complete, and state requests travel on a different gRPC stream than that report. If the bundle response overtakes the append, Java can finish the bundle and take the checkpoint before the map state write is applied, or reject the late request because the bundle's state handler is already deregistered. The write is then silently missing from the state, since nobody looks at the response.",
+        "fix": "Return the future in `extend()`: `return self._append_raw(state_key, items, map_key_coder, map_value_coder)`. State requests are sent in order on one stream, so awaiting the append also covers a preceding clear. To surface Java-side failures as well, check the `error` field of the awaited response in `commit()` if Beam's future does not raise it.",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "put_all iterates over the dict's keys instead of its items",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 346,
+            "failure": "`MapState.put_all` is declared to take a `Dict[K, V]` (common/state.py:142), and the MapView wrapper passes the dict through unchanged (aggregate.py:99-100). `for map_key, map_value in dict_value` iterates over the keys only. `put_all({1: 'a'})` fails with a TypeError, and `put_all({'ab': 5})` silently stores key 'a' with value 'b'.",
+            "fix": "Iterate over `dict_value.items()`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Evicting a non-existing key from CachedMapState raises KeyError",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 132,
+            "failure": "`CachedMapState.put` adds a key to `_existed_keys` only if it exists, but lookups of missing keys (line 200) and deletes (line 216) also put `(False, None)` entries into the LRU cache. `on_evict` calls `self._existed_keys.remove(key)` unconditionally. Once a map state caches more than `python.map-state.read.cache.size` (default 1000) entries and the evicted one is a missing or deleted key that was never in `_existed_keys`, `set.remove` raises KeyError and the job fails.",
+            "fix": "Use `self._existed_keys.discard(key)` in `on_evict`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Deleted keys stay in _existed_keys, so is_empty() returns False for an empty map",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 143,
+            "failure": "When a cached existing key is removed, `extend` calls `cached_map_state.put(map_key, (False, None))` (line 216), but `CachedMapState.put` never takes the key out of `_existed_keys`. After put(k), commit, remove(k), commit, a call to `is_empty()` reaches `check_empty`, which sees `len(_existed_keys) > 0` (line 239) and returns False without asking Java. The aggregate function gets a wrong answer for an empty map.",
+            "fix": "In `CachedMapState.put`, call `self._existed_keys.discard(key)` when `exists_and_value[0]` is False."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 6889,
+        "cache_read_input_tokens": 182983,
+        "cache_creation_input_tokens": 42130,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 6889,
+            "cacheReadInputTokens": 182983,
+            "cacheCreationInputTokens": 42130,
+            "webSearchRequests": 0,
+            "costUSD": 0.5114566,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2553,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 42130,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5114566,
+        "estimated_cost_usd": null,
+        "duration_s": 77.88
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Reused mutable ByteArrayWrapper is stored as the map key in the heap state backend",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/runners/python/beam/BeamPythonFunctionRunner.java",
+            "line": 816,
+            "failure": "handleMapAppendRequest passes the single mutable `reuseByteArrayWrapper` to `mapState.put` for both SET_NONE (line 809) and SET_VALUE (line 816). With the default heap backend, HeapMapState.put stores that reference in a HashMap without copying. As soon as a MapView writes a second distinct key, or any later GET/APPEND calls setData/setOffset/setLimit on the same object, all stored keys change under stale hashes. Lookups miss, entries duplicate, and checkpoints contain the wrong key bytes, giving silently wrong aggregates and lost state.",
+            "fix": "Pass a fresh key to `put`, e.g. `mapState.put(ByteArrayWrapperSerializer.INSTANCE.copy(reuseByteArrayWrapper), ...)`, in both the SET_NONE and SET_VALUE branches. The reused wrapper is only safe for get/contains/remove."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "ByteArrayWrapperSerializer writes the length as one byte but reads it as a four-byte int",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java",
+            "line": 71,
+            "failure": "`serialize()` (line 71) and `copy(DataInputView, DataOutputView)` (line 97) write the length with `target.write(int)`, which emits a single byte, while both `deserialize()` methods and `copy()` read it with `readInt()`. When map state keys are deserialized, e.g. on restoring a heap-backend checkpoint or savepoint, key bytes are interpreted as part of the length, so restore fails or corrupts state and the job cannot recover. Lengths above 255 are also truncated.",
+            "fix": "Use `target.writeInt(...)` for the length in both `serialize()` and `copy(DataInputView, DataOutputView)`, and add a serializer test based on SerializerTestBase."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ByteArrayWrapperSerializer uses read() instead of readFully(), so keys can be partially read",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java",
+            "line": 79,
+            "failure": "Both `deserialize()` methods (lines 79, 87) and `copy(DataInputView, DataOutputView)` (line 96) call `source.read(result)` and ignore the returned count. `read` may return fewer bytes than requested, for example when restoring from a stream. The key is then left zero-padded, and the remaining bytes are misread as the following data, corrupting restored state.",
+            "fix": "Replace `source.read(result)` with `source.readFully(result)` in all three places."
+          },
+          {
+            "severity": "MINOR",
+            "title": "deserialize(reuse, source) does not reset offset and limit of the reused wrapper",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/utils/ByteArrayWrapperSerializer.java",
+            "line": 88,
+            "failure": "`deserialize(ByteArrayWrapper reuse, DataInputView source)` only calls `reuse.setData(result)`. The wrapper keeps its previous offset and limit, so it describes the wrong range of the new array: an instance from `createInstance()` still has limit 0 and looks empty, and others are truncated or out of bounds. `copy(from, reuse)` in the same class resets these fields correctly.",
+            "fix": "After `setData(result)`, call `reuse.setOffset(0)` and `reuse.setLimit(result.length)`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "put_all iterates over the dict's keys instead of its items",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 346,
+            "failure": "`InternalSynchronousMapRuntimeState.put_all` runs `for map_key, map_value in dict_value` without `.items()`, although the API is typed `Dict[K, V]` and the MapView wrapper forwards the dict unchanged. On a state-backed MapView (DataTypes.MAP_VIEW), `put_all({'Hi': 1})` silently stores 'H' -> 'i', strings of other lengths raise ValueError, and int keys raise TypeError. The requested mapping is never stored. The existing test declares DataTypes.MAP and does not cover this path.",
+            "fix": "Iterate over `dict_value.items()`, and add a test that calls `put_all` on a state-backed MAP_VIEW."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Evicting a missing or deleted key from CachedMapState raises KeyError",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 132,
+            "failure": "`CachedMapState.put` adds a key to `_existed_keys` only when it exists, but lookups of missing keys and flushed removals also cache `(False, None)`. Once more than `python.map-state.read.cache.size` keys are cached and such an entry is evicted, `on_evict` calls `self._existed_keys.remove(key)` for a key that was never added and raises KeyError. Inside `get()`/`contains()` this looks like 'key not found', so `contains()` returns False for a key that exists. Inside `extend()` it aborts the flush after `commit()` has already cleared the write cache, failing the bundle. A count-distinct style membership check on more keys than the cache size reaches this.",
+            "fix": "Use `self._existed_keys.discard(key)` in `on_evict`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Deleted keys stay in _existed_keys, so is_empty() returns False for an empty map",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 143,
+            "failure": "When a key cached as existing is removed and the removal is flushed, `extend()` calls `cached_map_state.put(map_key, (False, None))`, but `CachedMapState.put` never discards the key from `_existed_keys`. A following `is_empty()` with `_is_empty` unset reaches `check_empty`, which sees a non-empty `_existed_keys` and returns False without asking Java, although the map is empty. The wrong answer is then cached in `_is_empty`.",
+            "fix": "In `CachedMapState.put`, call `self._existed_keys.discard(key)` when `exists_and_value[0]` is False."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "is_empty() after remove() ignores buffered writes and a pending clear",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 367,
+            "failure": "`remove()` resets `_is_empty` to None, and `is_empty()` then asks the handler cache or Java state without flushing or consulting `_write_cache` or `_cleared`. With default buffering: (a) backend empty, `put(a)`, `remove(b)`: `is_empty()` returns True although a exists; (b) backend holds only k, `remove(k)`: `is_empty()` returns False; (c) backend non-empty, `clear()`, `remove(x)`: `is_empty()` returns False. The wrong answer stays cached in `_is_empty`, so ordinary UDAF call sequences compute wrong results.",
+            "fix": "When `_is_empty` is None, call `self.commit()` before `check_empty(...)` so pending clears, writes and deletes are applied first. Alternatively, evaluate `_write_cache` and `_cleared` before falling back to the backend."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "With python.state.cache.size=0, buffered state writes of all but the last key are lost",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 576,
+            "failure": "`RemoteKeyedStateBackend.set_current_key` replaces each state's internal state, but the put into `_internal_state_cache` is guarded by `if self._state_cache_size > 0` with no else branch. With cache size 0 and a bundle containing records for more than one key, the old internal state is neither cached nor committed. `commit()` later flushes only the cache and the last key's states, so buffered accumulator, list and map writes for all earlier keys are silently lost.",
+            "fix": "Add an else branch that calls `self.commit_internal_state(state_obj._internal_state)` before the internal state is replaced (skipping the initial None key if needed), or drop the guard so `LRUCache.put` at size 0 evicts and commits immediately."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Looking up a missing tuple key raises TypeError instead of KeyError",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 337,
+            "failure": "`InternalSynchronousMapRuntimeState.get` builds its errors with `\"Map key %s not found!\" % map_key` (lines 329, 331, 337). A multi-element tuple key is treated as the format arguments, so TypeError is raised instead of KeyError. `contains()` catches only KeyError, so a plain membership test such as `('a', 1) in view` for an absent key on a state-backed MapView crashes the job. Tuple keys are accepted because map keys go through PickleCoder.",
+            "fix": "Format safely in all three places, e.g. `\"Map key %s not found!\" % (map_key,)` or `\"Map key {} not found!\".format(map_key)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "CachingMapStateHandler.extend() drops the append future, so map state commits never wait for the write",
+            "file": "flink-python/pyflink/fn_execution/state_impl.py",
+            "line": 223,
+            "failure": "`extend()` does not return the future of `_append_raw()`, so `InternalSynchronousMapRuntimeState.commit()` sets `to_await` to None, also discarding the future of a preceding `clear()`, and waits for nothing. The last commit runs in `finish()`, right before the worker reports the bundle as complete, and state requests travel on a different gRPC stream than that report. If the bundle response overtakes the append, Java can finish the bundle and take the checkpoint before the map state write is applied, or reject the late request because the bundle's state handler is already deregistered. A failed or late write is then silently missing from the state, since nobody looks at the response.",
+            "fix": "Return the future in `extend()`: `return self._append_raw(state_key, items, map_key_coder, map_value_coder)`. State requests are sent in order on one stream, so awaiting the append also covers a preceding clear. To surface Java-side failures as well, check the `error` field of the awaited response in `commit()` if Beam's future does not raise it."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 4616,
+        "cache_read_input_tokens": 81290,
+        "cache_creation_input_tokens": 23386,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 4616,
+            "cacheReadInputTokens": 81290,
+            "cacheCreationInputTokens": 23386,
+            "webSearchRequests": 0,
+            "costUSD": 0.29569,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 457,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 23386,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.29569,
+        "estimated_cost_usd": null,
+        "duration_s": 35.507
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T18:32:05.794801+00:00"
+}

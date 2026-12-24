@@ -11,7 +11,8 @@ Variant `multi-flink-opus-judge`, skill `skills/custom-flink-review-multi/`, cod
 2. One judge (Opus 5.6) checks concerns and dismissals against the code, merges duplicates,
    drops what no committer would act on, and writes the review.
 
-Not implemented from Sashiko: the planner and one verification agent per bug.
+Not implemented from Sashiko: the planner. One verification agent per bug was tried and brought
+nothing, see below.
 
 ## Results on bugs not used for tuning
 
@@ -72,6 +73,38 @@ Measured on 40 tuning bugs from `bugs_mined` dev. The old skill catches 36 of th
   attempts, v2 in 5 of 27, single-agent Opus in 2 of 9, v3 with Opus in every stage in 5 of
   9 at $4.22 per review. That last setup (`x-multi-opus`) is the next one to try if recall
   is worth the price.
+
+## One verification agent per finding (not adopted)
+
+Variant `multi-flink-verify` replaces the judge with Sashiko's last three steps, all on Opus
+5.6: triage sorts the claims into `report`, `drop` and `verify`, every `verify` case gets its
+own agent, and a report stage merges the confirmed ones. Prompts are in
+`skills/custom-flink-review-verify/`. Both variants got the same specialist reports for all
+78 `bugs_mined` dev bugs (run `20261224-bugs_mined-verify`), one run each.
+
+| | Opus judge | Verifiers |
+| --- | ---: | ---: |
+| Caught | 70 of 78 | 68 of 78 |
+| Findings accepted (48 bugs) | 164 of 183 (90%) | 168 of 180 (93%) |
+| Cost per review | $1.92 | $2.58 |
+| Time per review (mean) | 149 s | 198 s |
+
+Neither difference is significant: the verifiers gained one bug and lost three. The holdout was
+not scored, because nothing here would justify switching.
+
+- There is little left to win at this step. The specialists named 72 of the 78 bugs and the
+  judge kept 70. Better verification can recover a bug only if a specialist raised it.
+- Of 74 cases sent to a verifier, 6 were refuted and 3 stayed unproven. The rest were real,
+  16 of them not worth reporting.
+- Two of the three lost bugs were dropped at triage, before any verifier saw them: one as
+  "only affects display text" (FLINK-22408), one as "not made worse by this commit"
+  (FLINK-22308). Nobody raised the third (FLINK-29307); the Opus judge had found it itself.
+- The first version sent nearly every claim to a verifier with the full diff and cost $6 to
+  $13 per review on three bugs. The table shows the second version, where triage settles
+  what a few reads can settle and verifiers fetch the diff themselves.
+
+More recall has to come from the specialists, for example Opus in every stage
+(`x-multi-opus`).
 
 ## Comparison with human reviewers
 

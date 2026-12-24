@@ -1,0 +1,1155 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-37616",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "2e5ce09d7450208355c57151a487f5e05cf1520f",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] collect() returns every row as a single-field Row wrapping the list of columns\n`flink-python/pyflink/table/table_result.py:251`\n\n- **Failure:** Any `TableResult.collect()`, e.g. on `SELECT a, b, c`, builds `Row(fields)` instead of `Row(*fields)`. `Row.__init__(*args)` stores `list(args)`, so the Row has one field holding the whole column list: `len(row) == 1`, `row[0]` is the full list and `row[1]` raises IndexError. `java_to_python_converter` makes the same mistake for nested ROW values (flink-python/pyflink/table/utils.py:95). The new tests build their expected rows as `Row([..])`, which hides the bug.\n- **Fix:** Use `Row(*fields)` in `CloseableIterator.__next__` and in `java_to_python_converter` (utils.py:95). Change the expected rows in the tests to `Row(a, b, c)`, and assert `len(row)` and access by index.\n\n## 2. [BLOCKING] collect() crashes on NULL inside an ARRAY, MAP or nested ROW\n`flink-python/pyflink/table/utils.py:99`\n\n- **Failure:** `PythonBridgeUtils.getPickledBytesFromJavaObject` encodes null as `new byte[0]` at every depth, including ROW fields, ARRAY elements and MAP keys/values. Only `CloseableIterator.__next__` (table_result.py:247) checks `len(data) == 0`, and only for top-level columns. The recursive calls at utils.py:94, 113-114 and 122 do not check. Collecting `ARRAY['a', NULL]` or `ROW(1, CAST(NULL AS INT))` therefore calls `pickle.loads(b'')` and raises EOFError. A null nested ROW fails on `data[0]` with IndexError. Iteration aborts on valid data.\n- **Fix:** At the start of `java_to_python_converter`, add `if len(data) == 0: return None`, so nested values get the same null handling as top-level columns. Add tests with nulls nested in ARRAY, MAP and ROW.\n\n## 3. [BLOCKING] collect() silently returns day-time INTERVAL values 1000x too small\n`flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java:264`\n\n- **Failure:** In both planners a day-time interval column, e.g. `SELECT INTERVAL '1' DAY` or `DataTypes.INTERVAL(DataTypes.SECOND(3))`, reaches this method as a `Long` in milliseconds. There is no interval branch, so it is pickled unscaled by `pickler.dumps(obj)`. `java_to_python_converter` then calls `DayTimeIntervalType.from_sql_type`, which returns `timedelta(microseconds=ts)`. A one-day interval (86400000 ms) silently becomes `timedelta(seconds=86.4)`. The input direction does scale between microseconds and milliseconds, but the collect path has no inverse.\n- **Fix:** Add a `DayTimeIntervalType` branch in `getPickledBytesFromJavaObject` that pickles microseconds: `(Long) obj * 1000`, or `Duration.toNanos() / 1000` if a Duration can arrive. Add an interval column to `test_collect_for_all_data_types`.\n\n## 4. [MAJOR] collect() fails for TIMESTAMP WITH LOCAL TIME ZONE columns because Instant is never converted\n`flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java:264`\n\n- **Failure:** With the Blink planner, a `TIMESTAMP WITH LOCAL TIME ZONE` column arrives as a `java.time.Instant`. `getPickledBytesFromJavaObject` has no branch for it and passes the raw object to `pickler.dumps(obj)`. On the Python side, `LocalZonedTimestampType.from_sql_type` computes `ts - self.EPOCH_ORDINAL` and needs an integer number of microseconds. Nothing converts the Instant to that integer, so iterating over the result fails.\n- **Fix:** Add a `LocalZonedTimestampType` branch that pickles the `Instant` as epoch microseconds. Convert it explicitly in `java_to_python_converter` without the `EPOCH_ORDINAL` subtraction, which would otherwise shift the value by the local offset. Add the type to the collect tests.\n\n## 5. [MAJOR] collect() raises ValueError for FLOAT values NaN, Infinity and -Infinity\n`flink-python/pyflink/table/utils.py:117`\n\n- **Failure:** For a FLOAT column, `PythonBridgeUtils` sends `String.valueOf(obj)`, which gives 'NaN', 'Infinity' or '-Infinity' for non-finite values. The converter parses the string with `ast.literal_eval(data)`, which does not accept these names and raises ValueError. Iteration crashes on valid float values, which can come from `from_elements` or a UDF.\n- **Fix:** Parse with `float(data)` instead of `ast.literal_eval(data)`; it accepts all three spellings. Add a test with NaN and both infinities.\n\n## 6. [MAJOR] Float epoch round trip silently changes the fractional seconds of collected TIMESTAMPs\n`flink-python/pyflink/table/utils.py:108`\n\n- **Failure:** `pickle.loads` already returns a naive `datetime`, but the code computes `int(data.timestamp() * 10**6)` and converts back with `from_sql_type`. A float epoch cannot always hold microseconds, and `int()` truncates. For a sentinel such as `9998-12-31 23:59:59.999`, doubles are about 30 microseconds apart, so Python silently receives about `.998992` instead of `.999000`. By IEEE-754 calculation (not executed), ordinary dates are also affected: with a UTC client, `2004-06-01 00:00:00.001` comes back as `00:00:00.000999`.\n- **Fix:** Return the unpickled `data` directly for `TimestampType`. The conversion to epoch microseconds and back is unnecessary.\n\n## 7. [MAJOR] collect() silently shifts zone-less TIMESTAMPs that fall in a DST gap\n`flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java:223`\n\n- **Failure:** With the Blink planner and a JVM default zone that has DST, e.g. America/Los_Angeles, collect the zone-less TIMESTAMP `2020-03-08 02:30:00`. `Timestamp.valueOf((LocalDateTime) obj)` interprets the fields in the JVM zone and moves the nonexistent local time forward. Python silently receives `03:30:00` instead of `02:30:00`. The `timestamp()`/`fromtimestamp` round trip at flink-python/pyflink/table/utils.py:108 depends on the Python local zone in the same way.\n- **Fix:** Do not route `LocalDateTime` through `java.sql.Timestamp`. Pickle zone-independent values, such as the year-to-second fields plus `nanos / 1000`, and build the naive `datetime` from them in Python. Also remove the `timestamp()`/`fromtimestamp` round trip in utils.py.\n\n## 8. [MAJOR] collect() throws ClassCastException for primitive-array columns on the old planner\n`flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java:253`\n\n- **Failure:** With the old planner, build a table with `t_env.from_data_stream(ds)` where `ds` has a `Types.PRIMITIVE_ARRAY(Types.INT())` field (or LONG, FLOAT, etc.), then iterate `table.execute().collect()`. The legacy select sink keeps the primitive conversion class, so the Row holds an `int[]`. The unconditional cast `(Object[]) obj` throws ClassCastException on the first row with a non-null array, and the results cannot be read. The Blink planner is not affected because its select sink produces boxed arrays.\n- **Fix:** Read elements reflectively in the ArrayType branch: loop up to `java.lang.reflect.Array.getLength(obj)` and serialize `java.lang.reflect.Array.get(obj, i)`. This handles primitive and object arrays. Add an old-planner test that collects a `Types.PRIMITIVE_ARRAY` column.\n\n## 9. [MAJOR] collect() raises TypeError for String[] columns from a DataStream (legacy BasicArrayTypeInfo)\n`flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java:251`\n\n- **Failure:** Trigger: `ds = env.from_collection([(1, ['hi', 'flink'])], type_info=Types.ROW([Types.INT(), Types.BASIC_ARRAY(Types.STRING())]))`, then iterate `t_env.from_data_stream(ds).execute().collect()`. The column's logical type is a `LegacyTypeInformationType` with root ARRAY, so `dataType instanceof ArrayType` is false and the String[] is pickled as a whole at line 264. `_from_java_type` still maps the column to ARRAY(STRING), so `java_to_python_converter` calls `pickle.loads` on each plain str. Iteration fails with `TypeError: a bytes-like object is required, not 'str'`.\n- **Fix:** In `getPickledBytesFromJavaObject`, also handle a `LegacyTypeInformationType` whose type information is a `BasicArrayTypeInfo`. Pickle each element separately with the logical type of its component info, as the ArrayType branch does. Add a collect() test for a `from_data_stream` table with `Types.BASIC_ARRAY(Types.STRING())`.\n\n## 10. [MAJOR] collect() cannot return MULTISET columns with DATE, TIME, TIMESTAMP or ROW elements\n`flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java:264`\n\n- **Failure:** Calling `collect()` on `SELECT COLLECT(x) ... GROUP BY ...` where x is DATE, TIME, TIMESTAMP or ROW never returns a correct multiset. There is no `MultisetType` branch, so the Java Map is pickled raw without converting its elements. `java_to_python_converter` falls through to `MultisetType.from_sql_type`, which iterates only the dict keys and applies `element_type.to_sql_type`. The call either raises while handling the keys, or returns a list of internal values with the counts lost. Only elements that need no conversion, such as STRING or BIGINT, work.\n- **Fix:** Handle `MultisetType` like `MapType` on both sides. In Java, serialize the keys with `multisetType.getElementType()` and the counts as INT. In `java_to_python_converter`, add a `MultisetType` branch that decodes the keys with `element_type` and rebuilds the `{element: count}` dict. ROW elements also need a hashable Python key. Add COLLECT tests with DATE and ROW elements.",
+  "review_usage": {
+    "input_tokens": 112,
+    "output_tokens": 87742,
+    "cache_read_input_tokens": 2627754,
+    "cache_creation_input_tokens": 613923,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 30110,
+        "cacheReadInputTokens": 812276,
+        "cacheCreationInputTokens": 186592,
+        "webSearchRequests": 0,
+        "costUSD": 1.1287636,
+        "thinkingTokens": 16276,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 186592
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 78,
+        "outputTokens": 57632,
+        "cacheReadInputTokens": 1815478,
+        "cacheCreationInputTokens": 427331,
+        "webSearchRequests": 0,
+        "costUSD": 4.9346956,
+        "thinkingTokens": 16493,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 427331
+      }
+    },
+    "reported_cost_usd": 6.0634592,
+    "estimated_cost_usd": null,
+    "duration_s": 282.388
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Any `TableResult.collect()`, e.g. on `SELECT a, b, c`, builds `Row(fields)` instead of `Row(*fields)`.",
+    "reasoning": "Finding 1 identifies the exact root cause. `Row(fields)` is used instead of `Row(*fields)`, and because `Row` takes varargs, the result is a one-field Row holding the whole list, so length and index access are wrong. It covers both `CloseableIterator.__next__` and the nested ROW branch of `java_to_python_converter` in utils.py, matching the ground truth. It also notes that the new tests hide the bug.\n\nThere are 10 distinct findings. Finding 6, on float-epoch microsecond precision, is counted as likely noise: it is a marginal edge case that the review says it derived by calculation and did not execute. The other findings describe concrete failure paths, although they are not verified here.",
+    "total_findings": 10,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 677,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 5053,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 677,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 5053,
+          "webSearchRequests": 0,
+          "costUSD": 0.0272641,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 212,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 5053,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0272641,
+      "estimated_cost_usd": null,
+      "duration_s": 5.506
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "3b066cb53ffd",
+  "scoring_hash": "aaba7d690901",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "table_result.py TableResult.collect",
+            "checked": "Compared with Java TableResult.collect and the sink's result conversion; checked ordering of collect() against type conversion."
+          },
+          {
+            "location": "table_result.py CloseableIterator.__init__",
+            "checked": "_from_java_type coverage and failure path for unsupported types."
+          },
+          {
+            "location": "table_result.py CloseableIterator.__next__",
+            "checked": "How Row is constructed vs pyflink.common.types.Row.__init__; null handling; row kind."
+          },
+          {
+            "location": "table_result.py next/close/__enter__/__exit__",
+            "checked": "Delegate to Java close; no defect found."
+          },
+          {
+            "location": "utils.py java_to_python_converter",
+            "checked": "Per-type branches against the from_sql_type implementations and nested null encoding."
+          },
+          {
+            "location": "PythonBridgeUtils.readPythonObjects",
+            "checked": "Whitespace-only change."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromJavaObject",
+            "checked": "Conversion classes from both planners' SelectTableSink schemas against each instanceof branch and the fallback."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromRow",
+            "checked": "DataType to LogicalType mapping and field order; consistent."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Collected rows wrap all columns in a single field",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 248,
+            "trigger": "Any collect(), e.g. SELECT a, b, c. Same for nested ROW values.",
+            "wrong_behavior": "Row(fields) passes the list as one positional arg, so the row has len 1; row[0] returns the whole column list and row[1] raises IndexError.",
+            "evidence": "pyflink/common/types.py Row.__init__ does `self._values = list(args)`. table_result.py builds `Row(fields)` and utils.py java_to_python_converter does the same for nested rows. The tests use Row([..]) too, which hides it.",
+            "confidence": 0.98
+          },
+          {
+            "title": "NULL inside a nested row, array or map crashes iteration",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "trigger": "A result with ARRAY[1, NULL], a map with a NULL value, or a ROW column with a NULL member.",
+            "wrong_behavior": "Java encodes null as an empty byte[]. Only top-level columns check len==0; nested values go to pickle.loads(b'') (EOFError), or data[0] IndexError for a nested row type.",
+            "evidence": "PythonBridgeUtils.getPickledBytesFromJavaObject returns new byte[0] for null at every depth. utils.java_to_python_converter has no empty check; table_result.py checks only the top level.",
+            "confidence": 0.93
+          },
+          {
+            "title": "TIMESTAMP WITH LOCAL TIME ZONE and interval columns are not converted",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 264,
+            "trigger": "With the Blink planner, collect() a TIMESTAMP_LTZ column (conversion class Instant) or an INTERVAL column (Duration/Period).",
+            "wrong_behavior": "These fall to pickler.dumps(obj). Pyrolite has no datetime mapping for java.time classes, so it emits a bean dict or throws. Python's from_sql_type then fails on the non-int value.",
+            "evidence": "There is no branch for LocalZonedTimestampType or interval types. planner-blink SelectTableSinkSchemaConverter.changeDefaultConversionClass gives default conversion classes. LocalZonedTimestampType.from_sql_type does `ts - EPOCH_ORDINAL`, and _from_java_type does accept these types. Pyrolite's behavior for Instant was not executed.",
+            "confidence": 0.8
+          },
+          {
+            "title": "TIMESTAMP values lose sub-millisecond precision",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 221,
+            "trigger": "A TIMESTAMP(6) value such as 2020-01-01 00:00:00.123456.",
+            "wrong_behavior": "Pyrolite pickles java.sql.Timestamp as a java.util.Date, at millisecond precision, so Python receives .123000. The later int(data.timestamp()*10**6) float round trip in utils.py can also shift by 1 microsecond.",
+            "evidence": "Java passes Timestamp.valueOf(localDateTime) to Pickler. utils.py line 105 round-trips through a float. The pyrolite source was not read; this is from knowledge of its Date handling.",
+            "confidence": 0.65
+          },
+          {
+            "title": "FLOAT NaN or Infinity makes iteration raise",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 114,
+            "trigger": "A FLOAT column containing NaN or Infinity, e.g. CAST('NaN' AS FLOAT).",
+            "wrong_behavior": "Java sends String.valueOf(obj) ('NaN', 'Infinity'), and ast.literal_eval raises ValueError on these names.",
+            "evidence": "PythonBridgeUtils FloatType branch: pickler.dumps(String.valueOf(obj)). utils.py: ast.literal_eval(data).",
+            "confidence": 0.92
+          },
+          {
+            "title": "Legacy planner drops TIME milliseconds",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 215,
+            "trigger": "Legacy planner result with a java.sql.Time value carrying milliseconds, e.g. TIME(3) 12:00:00.123.",
+            "wrong_behavior": "Time.toLocalTime() discards milliseconds, so Python gets 12:00:00.",
+            "evidence": "The Java code uses ((Time) obj).toLocalTime().toNanoOfDay(). The commit's own legacy test feeds 123000 microseconds and expects datetime.time(12, 0), while the Blink test keeps them.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Primitive Java arrays cause ClassCastException",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 253,
+            "trigger": "An ARRAY column whose conversion class is a primitive array (int[] from a legacy-planner source declared with a primitive array type).",
+            "wrong_behavior": "(Object[]) obj throws ClassCastException while iterating.",
+            "evidence": "The cast is unconditional. The legacy SelectTableSinkSchemaConverter keeps the original conversion classes. Reaching this from a Python-visible source was not verified.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Unsupported result type leaves the collect iterator and job unclosed",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 194,
+            "trigger": "collect() on a result with a column type _from_java_type rejects, e.g. NULL or a RAW type.",
+            "wrong_behavior": "The Java iterator is obtained first, then the CloseableIterator constructor raises TypeError. The caller never gets a handle to close it, so an unbounded SELECT job keeps running.",
+            "evidence": "collect() calls self._j_table_result.collect() before CloseableIterator(...), which converts the types. _from_java_type raises TypeError for unsupported types.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 10417,
+        "cache_read_input_tokens": 302126,
+        "cache_creation_input_tokens": 55293,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 10417,
+            "cacheReadInputTokens": 302126,
+            "cacheCreationInputTokens": 55293,
+            "webSearchRequests": 0,
+            "costUSD": 0.35557859999999997,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5603,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 55293,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.35557859999999997,
+        "estimated_cost_usd": null,
+        "duration_s": 70.803
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "table_result.py TableResult.collect",
+            "checked": "Returns a wrapper over the single cached Java iterator (TableResultImpl.collect returns the `data` field). A DDL or INSERT list adapter and a SELECT CollectResultIterator both fit. Sharing with print/await is Java-side behavior."
+          },
+          {
+            "location": "table_result.py CloseableIterator.__init__",
+            "checked": "Holds the Java iterator and the field types. Type conversion happens before any row is fetched. collect() itself takes no new resource."
+          },
+          {
+            "location": "table_result.py __iter__/__next__/next",
+            "checked": "Blocking hasNext runs on the user thread. Exhaustion, repeated next after the end and next after close return StopIteration (CollectResultFetcher.next returns null once closed or terminated). Per-row Java list proxies are left to py4j GC. A conversion error loses only the current row and is raised to the caller."
+          },
+          {
+            "location": "table_result.py close/__enter__/__exit__",
+            "checked": "Delegates to CloseableRowIteratorWrapper, then CollectResultFetcher.close. That is idempotent through the closed flag and cancels only a job that has not terminated."
+          },
+          {
+            "location": "utils.py java_to_python_converter",
+            "checked": "Null handling for nested values, timestamp conversion, and map and array recursion."
+          },
+          {
+            "location": "PythonBridgeUtils.readPythonObjects (whitespace change)",
+            "checked": "No behavior change."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromJavaObject",
+            "checked": "Pickler is created per call, so there is no shared state between threads. initialize() is synchronized. Checked null sentinel, per-type casts and timestamp pickling."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromRow",
+            "checked": "Stateless. Builds a RowType from the field DataTypes."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "NULL nested inside ROW, ARRAY or MAP crashes collect",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "trigger": "collect() on a row holding a null array element, map value or nested row field, e.g. ARRAY<STRING> ['a', NULL] or ROW<x INT, y STRING> with y NULL.",
+            "wrong_behavior": "Java encodes the null as an empty byte[]. Only the top-level loop in __next__ checks len(data)==0. The recursive converter calls pickle.loads on empty bytes and raises EOFError, so the result cannot be read.",
+            "evidence": "PythonBridgeUtils.java:202 returns new byte[0] for null at every depth. table_result.py __next__ checks len(data)==0 only for top-level fields. utils.py:89-99 recurses and calls pickle.loads with no empty check.",
+            "confidence": 0.95
+          },
+          {
+            "title": "TIMESTAMP values lose sub-millisecond precision",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 223,
+            "trigger": "collect() of a TIMESTAMP(6) value such as 2020-01-01 00:00:00.123456.",
+            "wrong_behavior": "Python receives .123000. The microseconds are silently dropped.",
+            "evidence": "Line 223 pickles a java.sql.Timestamp (or line 225 pickles obj). Razorvine Pickler serializes java.util.Date through a Calendar with millisecond resolution (MILLISECOND*1000). This rests on knowledge of the library; its source was not read.",
+            "confidence": 0.75
+          },
+          {
+            "title": "TIMESTAMP in a JVM DST gap is shifted by an hour",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 223,
+            "trigger": "JVM default zone America/Los_Angeles, collect a TIMESTAMP (without time zone) value 2020-03-08 02:30:00.",
+            "wrong_behavior": "Timestamp.valueOf resolves the nonexistent local time forward, so Python gets 03:30:00. A zone-less value changes.",
+            "evidence": "PythonBridgeUtils.java:222-223 converts LocalDateTime through Timestamp.valueOf, which uses the default zone. utils.py:108 then converts through the Python local zone.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Arrays of non-null primitives throw ClassCastException",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 253,
+            "trigger": "collect() of a column typed ARRAY<INT NOT NULL>, e.g. SELECT ARRAY[1,2], where the conversion class is int[].",
+            "wrong_behavior": "(Object[]) obj throws ClassCastException on a primitive array, so iteration fails.",
+            "evidence": "Line 253 casts unconditionally to Object[]. The open step is confirming that the planner's row converter yields int[] for this column type rather than Integer[].",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Closing twice or iterating after close could cancel again or hang",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 258,
+            "reason": "CollectResultFetcher.close returns early when closed is true (lines 145-152), and next() returns null when closed (lines 103-105)."
+          },
+          {
+            "title": "wait() before collect() could drop the first row",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 195,
+            "reason": "CollectResultIterator.hasNext keeps the fetched element in bufferedResult until next() takes it (lines 72-90)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 8419,
+        "cache_read_input_tokens": 314017,
+        "cache_creation_input_tokens": 47572,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 8419,
+            "cacheReadInputTokens": 314017,
+            "cacheCreationInputTokens": 47572,
+            "webSearchRequests": 0,
+            "costUSD": 0.3059077,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3944,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 47572,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3059077,
+        "estimated_cost_usd": null,
+        "duration_s": 59.403
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "table_result.py imports / TableResult.collect",
+            "checked": "Traced the order of getFieldDataTypes, Java collect() and iterator construction, including a type conversion that fails after the job has been submitted."
+          },
+          {
+            "location": "table_result.py CloseableIterator.__init__",
+            "checked": "Checked _from_java_type for each logical type (types.py:1796-1929), including types that raise or are unsupported downstream."
+          },
+          {
+            "location": "table_result.py CloseableIterator.__next__",
+            "checked": "Traced a normal row, null fields, row-kind byte decoding (the values match Java toByteValue) and Row construction against Row.__init__."
+          },
+          {
+            "location": "table_result.py next/close/__iter__/__enter__/__exit__",
+            "checked": "Plain delegation; __exit__ closes and does not swallow exceptions."
+          },
+          {
+            "location": "utils.py java_to_python_converter: RowType",
+            "checked": "Traced nested rows and null nested fields; checked Row construction."
+          },
+          {
+            "location": "utils.py java_to_python_converter: Time/Date",
+            "checked": "Microsecond-of-day and epoch-day arithmetic match what Java sends."
+          },
+          {
+            "location": "utils.py java_to_python_converter: Timestamp",
+            "checked": "Checked float rounding, int truncation and local time zone round trip."
+          },
+          {
+            "location": "utils.py java_to_python_converter: Map/Float/Array/default",
+            "checked": "Traced null elements, NaN and Infinity, multisets, interval and LTZ values."
+          },
+          {
+            "location": "PythonBridgeUtils.readPythonObjects",
+            "checked": "Whitespace-only change."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromJavaObject: null/Date/Time/Timestamp",
+            "checked": "Checked the null sentinel at every nesting level, both legacy and java.time classes, and precision."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromJavaObject: Row/Map/Array/Float/default",
+            "checked": "Checked casts against the possible runtime classes and which objects Pickler can serialize."
+          },
+          {
+            "location": "PythonBridgeUtils.getPickledBytesFromRow",
+            "checked": "The DataType to LogicalType mapping and RowType.of keep the field order."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Collected Row is built as Row(list), giving one field that holds the whole list",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 248,
+            "trigger": "Any collect(), e.g. SELECT a, b, c. The same happens for every nested ROW value (utils.py:95).",
+            "wrong_behavior": "len(row) == 1, row[0] is the list of all values, row[1] raises IndexError, and the repr is <Row([1, None, 'a'])>. Users cannot access columns by position, and field names are absent.",
+            "evidence": "Row.__init__(self, *args) does self._values = list(args) (common/types.py), so Row(fields) yields [fields]. table_result.py:248 and utils.py:95 pass the list without *. The tests build the expected rows the same way (Row([1, None, 'a'])), which hides it.",
+            "confidence": 0.97
+          },
+          {
+            "title": "NULL inside a nested row, array or map makes collect() crash",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "trigger": "A result containing ARRAY[1, NULL], a ROW column with a null field, or a map with a null value.",
+            "wrong_behavior": "Java encodes null as byte[0]. Only top-level fields check len(data)==0; the recursive converter calls pickle.loads(b'') and raises EOFError.",
+            "evidence": "PythonBridgeUtils.java getPickledBytesFromJavaObject returns new byte[0] for null at every level. table_result.py:243 is the only length check; utils.py:94, 113-114 and 122 recurse without one, ending in pickle.loads at utils.py:99.",
+            "confidence": 0.97
+          },
+          {
+            "title": "TIMESTAMP WITH LOCAL TIME ZONE and interval results cannot be serialized",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 263,
+            "trigger": "Collecting a TIMESTAMP_WITH_LOCAL_TIME_ZONE(3) column (blink; value is a java.time.Instant) or a day-time or year-month interval column (Duration or Period).",
+            "wrong_behavior": "These fall through to pickler.dumps(obj), and Pyrolite has no java.time.Instant, Duration or Period support, so it throws PickleException. If an Instant did arrive as a datetime, LocalZonedTimestampType.from_sql_type would fail on datetime minus int. Interval values bridged to Long milliseconds would be read as microseconds, 1000x too small.",
+            "evidence": "There are branches only for Date, Time, Timestamp, Row, Map, Array and Float (PythonBridgeUtils.java:204-266). _from_java_type accepts LTZ and interval types (types.py:1850-1854), and from_sql_type expects ints (types.py:501-504, 711-713). The Pyrolite behaviour comes from library knowledge; I did not read the jar.",
+            "confidence": 0.8
+          },
+          {
+            "title": "FLOAT NaN or Infinity raises ValueError in the client",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 117,
+            "trigger": "A FLOAT column containing NaN, Infinity or -Infinity, e.g. CAST('NaN' AS FLOAT).",
+            "wrong_behavior": "Java sends the string 'NaN' or 'Infinity'. ast.literal_eval rejects these names and raises ValueError, so iteration fails. DOUBLE handles the same values.",
+            "evidence": "PythonBridgeUtils.java:263-264 sends String.valueOf(obj) for FloatType; utils.py:117 calls ast.literal_eval(data).",
+            "confidence": 0.95
+          },
+          {
+            "title": "ARRAY values held as primitive Java arrays throw ClassCastException",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 253,
+            "trigger": "An array column whose conversion class is primitive, e.g. from a Java source with legacy PrimitiveArrayTypeInfo (int[] or long[]) or DataTypes bridged to int[].class.",
+            "wrong_behavior": "(Object[]) obj throws ClassCastException and collect() fails.",
+            "evidence": "PythonBridgeUtils.java:253 `Object[] objects = (Object[]) obj;` handles no primitive arrays. Which queries yield primitive arrays through collect() depends on the sink's converter, which I did not trace.",
+            "confidence": 0.55
+          },
+          {
+            "title": "MULTISET has no conversion branch",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 125,
+            "trigger": "SELECT COLLECT(x) ... GROUP BY ..., which returns a MULTISET (Java Map of element to count).",
+            "wrong_behavior": "For elements that need conversion (DATE, TIME, TIMESTAMP, ROW), MultisetType.from_sql_type turns the dict into a list of element_type.to_sql_type(key), so counts are lost and keys are converted the wrong way. ROW elements fail earlier because Pickler cannot serialize a Flink Row. Primitive elements come back as a plain dict.",
+            "evidence": "Neither PythonBridgeUtils.java:204-266 nor utils.py:100-125 handles MultisetType. types.py:1047-1050 applies to_sql_type in from_sql_type.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Timestamp round trip through float epoch and local time can change the value",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 108,
+            "trigger": "A far-future or far-past TIMESTAMP(3) such as 9999-12-31 23:59:59.999, or a wall-clock time inside a DST gap of the JVM or Python time zone.",
+            "wrong_behavior": "int(data.timestamp() * 10**6) truncates float error, so microseconds come back wrong after 2038. A zoneless wall-clock time in a DST gap is shifted by an hour by Timestamp.valueOf or by timestamp()/fromtimestamp.",
+            "evidence": "utils.py:108 converts the already correct naive datetime to an epoch float, truncates it, then from_sql_type converts it back with fromtimestamp (types.py:461). PythonBridgeUtils.java:228 uses Timestamp.valueOf(LocalDateTime). Near year 9999 the float spacing is about 30 µs.",
+            "confidence": 0.75
+          },
+          {
+            "title": "TIMESTAMP precision above 3 is silently truncated to milliseconds",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 228,
+            "trigger": "A TIMESTAMP(6) or TIMESTAMP(9) column, e.g. TIMESTAMP '2020-01-01 00:00:00.123456' in blink.",
+            "wrong_behavior": "Python receives .123000 instead of .123456.",
+            "evidence": "A java.sql.Timestamp is passed to Pickler, which serializes java.util.Date through a Calendar with millisecond resolution. This is from library knowledge; I did not read the jar.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Java iterator leaks when type conversion fails in the CloseableIterator constructor",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 194,
+            "trigger": "collect() on a result with a column type _from_java_type rejects, e.g. SELECT NULL or a RAW type.",
+            "wrong_behavior": "j_table_result.collect() has already run, then _from_java_type raises TypeError. The user never gets the wrapper and cannot close the iterator, so a streaming job can keep running. A second collect() is not possible.",
+            "evidence": "table_result.py:192-196 calls collect() before CloseableIterator(); __init__ at table_result.py:229-230 calls _from_java_type, which raises TypeError for unsupported types (types.py:1879-1881).",
+            "confidence": 0.75
+          },
+          {
+            "title": "Legacy String[] array type breaks in the Array converter",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 122,
+            "trigger": "A column whose type is legacy BasicArrayTypeInfo.STRING_ARRAY_TYPE_INFO.",
+            "wrong_behavior": "Java does not see a logical ArrayType, so it pickles String[] directly. Python maps the type to ArrayType(STRING) and calls pickle.loads on each str, raising TypeError.",
+            "evidence": "types.py:1860-1861 maps the legacy type info to ARRAY(STRING), while PythonBridgeUtils.java:251 tests `instanceof ArrayType` on the LegacyTypeInformationType logical type. Whether collect() can still present this type depends on the planner; I did not trace that.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 11274,
+        "cache_read_input_tokens": 196133,
+        "cache_creation_input_tokens": 83727,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 11274,
+            "cacheReadInputTokens": 196133,
+            "cacheCreationInputTokens": 83727,
+            "webSearchRequests": 0,
+            "costUSD": 0.4672773,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6729,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 83727,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4672773,
+        "estimated_cost_usd": null,
+        "duration_s": 74.705
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C1"
+            ],
+            "claim": "Any TableResult.collect() (e.g. SELECT a, b, c): CloseableIterator.__next__ in table_result.py builds `Row(fields)` instead of `Row(*fields)`, and java_to_python_converter in table/utils.py does the same for nested ROW values. The resulting Row has a single field holding the whole list of columns: len(row) == 1, row[0] is the full list, row[1] raises IndexError. The new tests build expected rows as Row([..]) and so hide it.",
+            "reason": "Row.__init__(*args) in common/types.py does self._values = list(args), so passing the list unstarred yields one value. This is reached by every collect().",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "claim": "Collecting a row with a NULL inside a nested ROW, ARRAY or MAP (e.g. ARRAY['a', NULL], or a ROW column with a null member): PythonBridgeUtils.getPickledBytesFromJavaObject encodes null as an empty byte[] at every depth, but only CloseableIterator.__next__ checks len(data) == 0, for top-level columns. java_to_python_converter in table/utils.py recurses without the check and calls pickle.loads on empty bytes (EOFError), or data[0] for a null nested row (IndexError), so iteration crashes on valid data.",
+            "reason": "Both sides of the encoding were read: Java returns new byte[0] for null at any level, and the recursive Python converter has no empty check.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C4"
+            ],
+            "claim": "Collecting a FLOAT column containing NaN, Infinity or -Infinity: PythonBridgeUtils sends String.valueOf(obj) ('NaN', 'Infinity'), and java_to_python_converter in table/utils.py parses it with ast.literal_eval, which rejects these names with ValueError. Iteration crashes on valid float values; float(data) would work.",
+            "reason": "Both ends are in the diff, and ast.literal_eval does not accept bare names such as NaN or Infinity. Such values can be supplied through from_elements or computed by a UDF.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C7"
+            ],
+            "claim": "Collecting a TIMESTAMP far from the epoch, e.g. a 9998-12-31 23:59:59.999 style sentinel: java_to_python_converter in table/utils.py takes the already correct naive datetime from pickle and computes int(data.timestamp() * 10**6), then converts back with from_sql_type. The float epoch cannot hold microseconds at that magnitude (spacing is about 30 microseconds near year 9999) and int() truncates, so Python silently receives a different fractional second (about .998992 instead of .999000). The round trip is unnecessary.",
+            "reason": "The double spacing at about 2.5e11 seconds is about 3e-5, so .999 is not representable to the microsecond, and the code truncates the product. The DST part of this report is covered by a separate case.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C3"
+            ],
+            "claim": "With the Blink planner and a JVM default zone that has DST (e.g. America/Los_Angeles), collecting a zone-less TIMESTAMP such as 2020-03-08 02:30:00: PythonBridgeUtils converts the LocalDateTime with Timestamp.valueOf, which resolves the nonexistent local time forward in the JVM zone. Python silently receives 03:30:00 instead of 02:30:00. The timestamp()/fromtimestamp round trip in table/utils.py has the same dependence on the Python local zone.",
+            "reason": "PythonBridgeUtils.java:222-223 uses Timestamp.valueOf(LocalDateTime), which interprets the fields leniently in the default zone. LocalDateTime input is explicitly handled there, and the wrong value is silent.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C2",
+              "statements-C8"
+            ],
+            "claim": "Collecting a TIMESTAMP(6) value such as 2020-01-01 00:00:00.123456: PythonBridgeUtils.getPickledBytesFromJavaObject passes a java.sql.Timestamp to the Pyrolite Pickler. If the Pickler serializes it as a java.util.Date/Calendar at millisecond resolution, Python silently receives .123000 instead of .123456.",
+            "reason": "The Java and Python sides are clear, but the result depends on how Pyrolite 4.13 (in ~/.m2/repository/net/razorvine/pyrolite/4.13) serializes java.sql.Timestamp. The jar could not be inspected here.",
+            "route": "verify",
+            "question": "Which fractional-second digits does the Pyrolite 4.13 Pickler write for a java.sql.Timestamp with nanos = 123456000, and can a Blink collect() deliver a TIMESTAMP value with non-zero microseconds to this code?"
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C3"
+            ],
+            "claim": "Collecting a TIMESTAMP WITH LOCAL TIME ZONE column (java.time.Instant) or an INTERVAL column (Duration/Period, or a Long/Integer in the legacy planner): PythonBridgeUtils.getPickledBytesFromJavaObject has no branch for these types and falls through to pickler.dumps(obj), while the Python types accepted by _from_java_type expect an integer number of microseconds in from_sql_type. Iteration would raise, or return wrongly scaled intervals.",
+            "reason": "The missing branches are confirmed, and _from_java_type accepts the types. The Java classes delivered by each planner and what Pyrolite does with them have not been read.",
+            "route": "verify",
+            "question": "For TIMESTAMP WITH LOCAL TIME ZONE and INTERVAL result columns, which Java class does collect() deliver in each planner, and what does Python's CloseableIterator.__next__ return or raise after Pyrolite 4.13 pickles that object?"
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "claim": "Collecting an ARRAY column whose Java value is a primitive array (int[], long[], ...), e.g. SELECT ARRAY[1, 2] with element type INT NOT NULL, or a source or UDF with primitive array type info: PythonBridgeUtils.getPickledBytesFromJavaObject casts unconditionally with (Object[]) obj, which throws ClassCastException for primitive arrays, so iteration fails.",
+            "reason": "The unconditional cast is confirmed. Whether either planner's select sink hands a primitive array to collect() depends on default conversion classes and converters that nobody has traced.",
+            "route": "verify",
+            "question": "Can a query runnable from PyFlink make TableResult.collect() return a Row whose ARRAY field is a primitive Java array, in either the Blink planner (after SelectTableSinkSchemaConverter.changeDefaultConversionClass and the sink's converter) or the legacy planner?"
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "claim": "Collecting a MULTISET column, e.g. SELECT COLLECT(x) ... GROUP BY ...: neither PythonBridgeUtils.getPickledBytesFromJavaObject nor java_to_python_converter in table/utils.py has a MULTISET branch. The Java Map is pickled raw, and Python's MultisetType.from_sql_type then turns it into a list of element_type.to_sql_type(key) when the element type needs conversion (DATE, TIME, TIMESTAMP, ROW). That loses the counts and converts keys the wrong way, or raises.",
+            "reason": "The missing branches and MultisetType.from_sql_type's use of to_sql_type are confirmed, and _from_java_type accepts MULTISET. The delivered Java value and the actual outcome per element type are still open.",
+            "route": "verify",
+            "question": "What does Python receive from collect() for SELECT COLLECT(x) over a STRING, a DATE or TIMESTAMP, and a ROW element: a correct multiset, a wrong value, or an exception?"
+          },
+          {
+            "ids": [
+              "statements-C10"
+            ],
+            "claim": "Collecting a column typed as legacy BasicArrayTypeInfo.STRING_ARRAY_TYPE_INFO (e.g. from a UDF or source returning String[]): PythonBridgeUtils does not see a logical ArrayType and pickles the String[] directly, while _from_java_type maps the type to ARRAY(STRING). java_to_python_converter then calls pickle.loads on each plain str and raises TypeError.",
+            "reason": "_from_java_type does map this legacy type to ARRAY(STRING), and the Java side tests only instanceof ArrayType. Whether the TableResult schema can still carry the legacy type in either planner has not been traced.",
+            "route": "verify",
+            "question": "Can the schema returned by TableResult.getTableSchema() contain a LegacyTypeInformationType wrapping BasicArrayTypeInfo.STRING_ARRAY_TYPE_INFO for a query runnable from PyFlink, in either planner?"
+          },
+          {
+            "ids": [
+              "contracts-C6"
+            ],
+            "claim": "Legacy planner TIME results delivered as java.sql.Time lose milliseconds, because PythonBridgeUtils uses Time.toLocalTime().",
+            "reason": "The legacy planner bridges TIME to java.sql.Time, whose SQL semantics are second precision, and the default TIME type here has precision 0. The commit's legacy test explicitly expects the truncated value, so this is a known and accepted limitation of that planner.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "statements-C9"
+            ],
+            "claim": "collect() on a result with a column type that _from_java_type rejects obtains the Java iterator first, then raises TypeError in the CloseableIterator constructor, so the caller has no iterator to close.",
+            "reason": "This is an unsupported type that fails immediately with a clear TypeError. The caller still holds the TableResult and can cancel through get_job_client().",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-D1",
+              "runtime-D2"
+            ],
+            "claim": "Dismissed candidates: closing twice or iterating after close could cancel again or hang, and wait() before collect() could drop the first row.",
+            "reason": "The code read confirms both dismissals. CollectResultFetcher.close() returns early when closed and next() returns null when closed. CollectResultIterator.hasNext() keeps the fetched element in bufferedResult until next() takes it.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 9133,
+        "cache_read_input_tokens": 173786,
+        "cache_creation_input_tokens": 52414,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 9133,
+            "cacheReadInputTokens": 173786,
+            "cacheCreationInputTokens": 52414,
+            "webSearchRequests": 0,
+            "costUSD": 0.6367612,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3470,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 52414,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6367612,
+        "estimated_cost_usd": null,
+        "duration_s": 75.243
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "unproven",
+        "worth_reporting": false,
+        "severity": "MAJOR",
+        "title": "TIMESTAMP microseconds in collect() may be cut to milliseconds by the Pyrolite Pickler (library behaviour not verified)",
+        "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+        "line": 223,
+        "proof": "Half of the question is settled: Blink does deliver microseconds to this code. SelectTableSinkBase.java:57 builds its converter from the physical row type. For a TIMESTAMP column with LocalDateTime as conversion class, DataFormatConverters.java:194-195 uses LocalDateTimeConverter with the declared precision, and line 802 returns value.toLocalDateTime() without truncation. Planner tests use literals such as TIMESTAMP '1985-04-11 14:15:16.123456'. PythonBridgeUtils.java:223 then calls pickler.dumps(Timestamp.valueOf(localDateTime)), which still holds all the nanos.\n\nThe deciding half is not settled: which digits Pyrolite 4.13 writes for a java.sql.Timestamp. The library source is not in the checkout. The jar is at ~/.m2/repository/net/razorvine/pyrolite/4.13/pyrolite-4.13.jar, but the commands to disassemble it or list its strings were denied. The specialists also relied on memory of the library. The commit's tests do not help, because they only use TIMESTAMP(3) with .123000, which looks the same either way. To settle it, run `javap -c -p` on net.razorvine.pickle.Pickler and check whether dispatch handles java.sql.Timestamp/getNanos or falls through to java.util.Date -> put_calendar with MILLISECOND*1000.",
+        "failure": "Conditional on the unverified library behaviour: collecting TIMESTAMP '2020-01-01 00:00:00.123456' with the Blink planner reaches pickler.dumps(Timestamp) at PythonBridgeUtils.java:223 with all microseconds intact. If Pyrolite 4.13 pickles it through a Calendar, Python silently receives .123000.",
+        "fix": "If confirmed, do not pickle the Timestamp object. Send its year-to-second fields plus nanos/1000 as integers and build the datetime from them in Python. This also removes the float round trip in utils.py.",
+        "also_found": [
+          {
+            "severity": "MAJOR",
+            "title": "Float round trip in java_to_python_converter shifts some TIMESTAMP values by one microsecond",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 108,
+            "failure": "`int(data.timestamp() * 10**6)` truncates a float product. Take a TIMESTAMP(3) value of 2004-06-01 00:00:00.001 with a UTC client: the epoch second is 1086048000, where doubles are 2^-22 s apart, so timestamp() is about 0.0725 us too low. The product is below 2^50, where doubles are 0.125 apart, so it rounds to X-0.125 and int() returns X-1. collect() silently returns 00:00:00.000999 instead of 00:00:00.001; the range from January 2004 to September 2005 is affected, among others. This was derived by hand from IEEE-754 rounding, not executed.",
+            "fix": "Return the unpickled `data` directly, since it is already a datetime.datetime. The conversion to epoch microseconds and back through from_sql_type is not needed."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "collect() crashes on NULL inside an array, map or nested row",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "failure": "getPickledBytesFromJavaObject returns `new byte[0]` for null, also when it recurses into ROW fields, ARRAY elements and MAP keys or values. Only CloseableIterator.__next__ (table_result.py:247) checks for empty data, and only for top-level columns. For a nested null such as a ROW<a INT> column whose field a is NULL, java_to_python_converter calls pickle.loads(b'') and raises EOFError. The result iteration aborts on valid data.",
+            "fix": "At the start of java_to_python_converter, add `if len(data) == 0: return None`, so that nested values get the same null check as top-level columns."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9023,
+        "cache_read_input_tokens": 179264,
+        "cache_creation_input_tokens": 41915,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 9023,
+            "cacheReadInputTokens": 179264,
+            "cacheCreationInputTokens": 41915,
+            "webSearchRequests": 0,
+            "costUSD": 0.5516728,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4776,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 41915,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5516728,
+        "estimated_cost_usd": null,
+        "duration_s": 97.939
+      }
+    },
+    {
+      "name": "verify-2",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "BLOCKING",
+        "title": "collect() returns day-time INTERVAL values 1000x too small, and TIMESTAMP WITH LOCAL TIME ZONE columns are not converted",
+        "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+        "line": 264,
+        "proof": "INTERVAL, Blink planner: collect() delivers a Long in milliseconds, not a Duration.\n- SelectTableSinkBase.java:57 builds the converter from the physical ROW type.\n- DataFormatConverters.java:254-269 (ROW case) rebuilds the field types through TypeInformation.\n- TypeInfoDataTypeConverter.java:152-155 maps INTERVAL_DAY_TIME to TimeIntervalTypeInfo.INTERVAL_MILLIS and INTERVAL_YEAR_MONTH to INTERVAL_MONTHS, ignoring the conversion class.\n- LegacyTypeInfoDataTypeConverter.java:114-118 maps those back to INTERVAL(SECOND(3)) bridged to Long and INTERVAL(MONTH) bridged to Integer.\n- DataFormatConverters.java:143-147 selects LongConverter and IntConverter for them.\n\nINTERVAL, legacy planner: also a Long in milliseconds. FlinkTypeFactory.scala:466-467 uses INTERVAL_MILLIS, and CodeGenUtils.scala:75 represents it as `long`.\n\nConversion to Python:\n- PythonBridgeUtils.getPickledBytesFromJavaObject has branches only for Date, Time, Timestamp, Row, Map, Array and Float (lines 204-262). The interval Long reaches `pickler.dumps(obj)` at line 264 unscaled.\n- _from_java_type accepts the column through _from_java_interval_type and yields DayTimeIntervalType.\n- java_to_python_converter falls to its else branch (flink-python/pyflink/table/utils.py:125) and calls DayTimeIntervalType.from_sql_type, which returns `datetime.timedelta(microseconds=ts)` (types.py:711-713). Milliseconds are read as microseconds.\n- The input direction does scale: PythonTableUtils.scala:127-130 divides Python's microseconds by 1000 for INTERVAL_MILLIS. test_calc.py:95-105 shows timedelta(days=1) stored as 86400000. The collect path has no inverse.\n\nTIMESTAMP WITH LOCAL TIME ZONE, Blink planner:\n- TypeInfoDataTypeConverter.java:130-137 and DataFormatConverters.java:201-204 deliver a java.time.Instant, which also reaches line 264 with no branch.\n- LocalZonedTimestampType.from_sql_type computes `ts - self.EPOCH_ORDINAL` (types.py:501-504) and needs an int in microseconds. No code turns the Instant into an int, so iteration cannot return a correct value. I could not run or disassemble Pyrolite, so whether the error comes from the pickler or from the Python subtraction is not established.\n\nYear-month intervals arrive as an Integer number of months and are returned unchanged, so they are not wrongly scaled.",
+        "failure": "Calling `collect()` on a query with a day-time interval column, for example `SELECT INTERVAL '1' DAY` or a `from_elements` table with `DataTypes.INTERVAL(DataTypes.SECOND(3))`, delivers a `Long` in milliseconds in both planners. `getPickledBytesFromJavaObject` has no interval branch and pickles it unscaled, while `DayTimeIntervalType.from_sql_type` reads the number as microseconds. A one-day interval (86400000 ms) is silently returned as `timedelta(seconds=86.4)`. A `TIMESTAMP WITH LOCAL TIME ZONE` column in the Blink planner arrives as a `java.time.Instant`, which is not converted to the integer that `LocalZonedTimestampType.from_sql_type` needs, so iterating over the result fails.",
+        "fix": "In `getPickledBytesFromJavaObject`, add a `DayTimeIntervalType` branch that pickles microseconds (`(Long) obj * 1000`, or `Duration.toNanos() / 1000` if a Duration can arrive). Add a `LocalZonedTimestampType` branch that pickles the `Instant` as epoch microseconds, and convert it in `java_to_python_converter` without the `EPOCH_ORDINAL` subtraction, which would otherwise shift the value by the local offset. Add both types to `test_collect_for_all_data_types`.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 8579,
+        "cache_read_input_tokens": 332601,
+        "cache_creation_input_tokens": 71357,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 8579,
+            "cacheReadInputTokens": 332601,
+            "cacheCreationInputTokens": 71357,
+            "webSearchRequests": 0,
+            "costUSD": 0.8090122,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2059,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 71357,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8090122,
+        "estimated_cost_usd": null,
+        "duration_s": 69.072
+      }
+    },
+    {
+      "name": "verify-3",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "TableResult.collect() throws ClassCastException for primitive-array columns on the old planner",
+        "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+        "line": 253,
+        "proof": "Traced by reading the code, not by running it.\n\nOld (legacy) planner, reachable using only PyFlink API:\n1. `StreamExecutionEnvironment.from_collection(..., type_info=Types.ROW([Types.INT(), Types.PRIMITIVE_ARRAY(Types.INT())]))` calls PythonTableUtils.getCollectionInputFormat. For PrimitiveArrayTypeInfo, `boxed` stays false (planner-blink PythonTableUtils.scala:170-176), so createArray builds an unboxed primitive array (from line 279). test_data_stream.py `test_primitive_array_type_info` already uses such a source.\n2. `StreamTableEnvironment.from_data_stream(ds)` (table_environment.py:1750) calls Java fromDataStream. LegacyTypeInfoDataTypeConverter.java:128-130 maps INT_PRIMITIVE_ARRAY_TYPE_INFO to `ARRAY(INT NOT NULL bridgedTo int).bridgedTo(int[].class)`. FlinkTypeFactory.scala:133-137 keeps the PrimitiveArrayTypeInfo in the legacy planner's rel type.\n3. `table.execute()` reaches legacy StreamPlanner.scala:191-194, which creates StreamSelectTableSink. Its SelectTableSinkSchemaConverter (legacy, lines 36-55) rewrites only time attributes, so the int[] conversion class is kept. StreamSelectTableSink serializes with `tableSchema.toRowType()`, and RowIteratorWrapper.next() (lines 124-131) returns the Row unchanged, with an int[] field.\n4. Python `CloseableIterator.__next__` calls getPickledBytesFromRow, then getPickledBytesFromJavaObject. The logical type is ArrayType, so line 253 `Object[] objects = (Object[]) obj;` runs on an int[] and throws ClassCastException. There is no guard before the cast.\n\nThe `SELECT ARRAY[1, 2]` example in the claim is wrong:\n- Blink: SelectTableSinkSchemaConverter.changeDefaultConversionClass rebuilds each type from its logical type. IntType's default conversion class is Integer even when NOT NULL, so CollectionDataType resolves to Integer[]. DataFormatConverters then uses ObjectArrayConverter, which returns boxed arrays.\n- Legacy: FlinkTypeFactory.createArrayType uses ObjectArrayTypeInfo, which is also boxed.\n\nSo the failure is limited to the old planner with columns whose type info is a primitive array (boolean, short, int, long, float, double). byte[] maps to BYTES and is not affected.",
+        "failure": "With the old planner, build a table with `t_env.from_data_stream(ds)` where `ds` has a `Types.PRIMITIVE_ARRAY(Types.INT())` field (or LONG, FLOAT, etc.), then iterate `table.execute().collect()`. The legacy select sink keeps the primitive conversion class, so the Row holds an `int[]`. The unconditional `(Object[]) obj` cast then throws ClassCastException on the first row with a non-null array, and no results can be read. The Blink planner is not affected because its select sink converts to boxed arrays.",
+        "fix": "In the ArrayType branch, read elements reflectively instead of casting: loop `for (int i = 0; i < java.lang.reflect.Array.getLength(obj); i++)` and serialize `java.lang.reflect.Array.get(obj, i)`. This handles both primitive and object arrays. Add an old-planner test that collects a `Types.PRIMITIVE_ARRAY` column.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 8339,
+        "cache_read_input_tokens": 405744,
+        "cache_creation_input_tokens": 94664,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 8339,
+            "cacheReadInputTokens": 405744,
+            "cacheCreationInputTokens": 94664,
+            "webSearchRequests": 0,
+            "costUSD": 1.0052968,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1656,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 94664,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0052968,
+        "estimated_cost_usd": null,
+        "duration_s": 70.047
+      }
+    },
+    {
+      "name": "verify-4",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "TableResult.collect() cannot return MULTISET columns with DATE/TIME/TIMESTAMP/ROW elements",
+        "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+        "line": 264,
+        "proof": "Settled by reading the code; nothing was executed, and the Pyrolite 4.13 source was not available to inspect.\n\nReachability: `SELECT COLLECT(x) ... GROUP BY ...` is legal SQL (blink AggregateITCase.scala:672 and :695, the latter with ROW-like elements), and the Python Table API exposes `Expression.collect`. The Blink select sink converts results with DataFormatConverters, whose MULTISET case (DataFormatConverters.java:244-251) returns a MapConverter, so the Row field is a java.util.Map of external element -> Integer count. SelectTableSinkSchemaConverter.changeDefaultConversionClass resets the elements to their default conversion classes. On the Python side `_from_java_type` accepts the type and returns DataTypes.MULTISET(element) (types.py:1891-1893), so nothing rejects the column up front.\n\nJava side: getPickledBytesFromJavaObject has branches for DateType, TimeType, TimestampType, RowType (227), MapType (236), ArrayType (251) and FloatType (261). `MultisetType` is a separate LogicalType, so it reaches `return pickler.dumps(obj)` at line 264. The element-wise conversion that MAP keys get (LocalDate to epoch day, LocalDateTime to Timestamp, Row to a list of field bytes) is skipped.\n\nPython side: java_to_python_converter has no MultisetType branch and ends in `return field_type.from_sql_type(data)` (utils.py:125). MultisetType.from_sql_type (types.py, class at 1016) is `if not self.need_conversion(): return obj`, else `[self.element_type.to_sql_type(v) for v in obj]`.\n\nResults by element type:\n- STRING/BIGINT: need_conversion() is False, so the raw dict {element: count} is returned. Counts are correct.\n- DATE/TIME/TIMESTAMP: need_conversion() is True. Even if the keys unpickle to proper date/time objects, iterating the dict yields only the keys, so counts are dropped, and to_sql_type turns each key into an int (DateType.to_sql_type returns toordinal() - EPOCH_ORDINAL). If the java.time keys do not unpickle to such objects, the call raises. No path gives a correct value.\n- ROW: a raw org.apache.flink.types.Row is given to the Pickler as a map key without the RowType encoding, and Python has no decoding for it here. The best case is again the count-dropping list comprehension; otherwise it raises.\n\nNo guard or documented limitation in collect() excludes MULTISET, and the new test_collect_for_all_data_types tests do not cover it.",
+        "failure": "Calling `collect()` on `SELECT COLLECT(x) ... GROUP BY ...` where x is DATE, TIME, TIMESTAMP or ROW never returns a correct multiset. `getPickledBytesFromJavaObject` has no `MultisetType` branch, so the Java Map is pickled raw without converting its elements. `java_to_python_converter` then falls through to `MultisetType.from_sql_type`, which iterates only the dict keys and applies `to_sql_type`. The query therefore either raises while pickling/unpickling/converting the keys, or returns a list of internal integers with the counts lost; only elements that need no conversion, such as STRING or BIGINT, work.",
+        "fix": "Handle `MultisetType` like `MapType` on both sides. In `getPickledBytesFromJavaObject`, serialize the keys with `multisetType.getElementType()` and the counts as INT. In `java_to_python_converter`, add a `MultisetType` branch that decodes the keys with `element_type` and rebuilds the {element: count} dict. Add a COLLECT test with DATE and ROW elements.",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "collect() crashes with EOFError on NULL inside ARRAY, MAP or nested ROW",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "failure": "A result row containing a null nested in an ARRAY element, a MAP value or a field of a nested ROW, e.g. `ROW(1, CAST(NULL AS INT))`, makes `collect()` raise. Java encodes every null as `new byte[0]` (PythonBridgeUtils.java:202), including in the recursive calls for row fields, map entries and array elements. Only the top-level loop in `CloseableIterator.__next__` checks `len(data) == 0` (table_result.py:247); the recursive calls at utils.py:94, 113-114 and 122 do not. `pickle.loads(b'')` at utils.py:99 then raises EOFError (a null nested ROW fails on `data[0]` instead), so the result cannot be read.",
+            "fix": "At the start of `java_to_python_converter`, return None when `len(data) == 0`, and add a test with nulls nested in ARRAY, MAP and ROW."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 7227,
+        "cache_read_input_tokens": 263563,
+        "cache_creation_input_tokens": 57403,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 7227,
+            "cacheReadInputTokens": 263563,
+            "cacheCreationInputTokens": 57403,
+            "webSearchRequests": 0,
+            "costUSD": 0.6565246,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1930,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 57403,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6565246,
+        "estimated_cost_usd": null,
+        "duration_s": 63.893
+      }
+    },
+    {
+      "name": "verify-5",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "collect() raises TypeError for String[] columns coming from a DataStream (legacy BasicArrayTypeInfo)",
+        "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+        "line": 251,
+        "proof": "Established by reading the code; nothing was executed.\n\nAnswer to the deciding question: yes, through StreamTableEnvironment.from_data_stream.\n\n1. PyFlink's `Types.BASIC_ARRAY(Types.STRING())` returns BasicArrayTypeInfo.STRING_ARRAY_TYPE_INFO (pyflink/common/typeinfo.py:584-585). `from_collection` with that type inside a ROW is already used in datastream/tests/test_data_stream.py:584-589.\n2. `from_data_stream` (table_environment.py:1750-1785) calls Java fromDataStream. StreamTableEnvironmentImpl.asQueryOperation (377-397) builds the schema with FieldInfoUtils.getFieldsInfo, which applies fromLegacyInfoToDataType to the field types (FieldInfoUtils.java:209).\n3. LegacyTypeInfoDataTypeConverter.toDataType maps BasicArrayTypeInfo to `createLegacyType(LogicalTypeRoot.ARRAY, typeInfo)`, an AtomicDataType over LegacyTypeInformationType, not ArrayType.\n4. TableImpl.execute (569-570) calls TableEnvironmentImpl.executeInternal, which sets `.tableSchema(operation.getTableSchema())` (line 711) without normalising it. The legacy type therefore reaches TableResult.collect() in Python.\n5. Java side: PythonBridgeUtils.java:251 tests `dataType instanceof ArrayType`, which is false here, so the String[] goes to `pickler.dumps(obj)` at line 264. The elements are plain strings, not individually pickled bytes.\n6. Python side: types.py:1860-1861 maps this same legacy type to `DataTypes.ARRAY(DataTypes.STRING())`. java_to_python_converter then takes the ArrayType branch and calls itself on each element (utils.py:122), which runs `pickle.loads(data)` on a str (utils.py:99) and raises TypeError.\n\nBoth planners support the type in the query itself: FlinkTypeFactory.scala:139 (old), PlannerTypeUtils.java:188 and DataFormatConverters.java:232-236 (Blink).\n\n`from_elements` with ARRAY(STRING) is not a trigger. It uses org.apache.flink.table.api.Types.OBJECT_ARRAY (Types.java:239-240), which always returns ObjectArrayTypeInfo and so becomes a real ArrayType.",
+        "failure": "Trigger: `ds = env.from_collection([(1, ['hi', 'flink'])], type_info=Types.ROW([Types.INT(), Types.BASIC_ARRAY(Types.STRING())]))`, then `t_env.from_data_stream(ds).execute().collect()` and iterate. The column's logical type is LegacyTypeInformationType(ARRAY), so the `instanceof ArrayType` check misses it and the String[] is pickled as a whole. `_from_java_type` still reports ARRAY(STRING), so `java_to_python_converter` calls `pickle.loads` on each plain str. Iteration fails with `TypeError: a bytes-like object is required, not 'str'`, and no rows can be read.",
+        "fix": "In getPickledBytesFromJavaObject, also handle a LegacyTypeInformationType whose type information is a BasicArrayTypeInfo: pickle each element separately using the logical type of its component info, as the ArrayType branch does. Add a collect() test for a table created by from_data_stream with Types.BASIC_ARRAY(Types.STRING()).",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "collect() fails on null elements inside arrays, maps and nested rows",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "failure": "Trigger: collect a row such as `(['a', None],)` typed ARRAY(STRING), or a nested ROW or MAP value containing a null. PythonBridgeUtils.getPickledBytesFromJavaObject encodes every null as `new byte[0]`, including nested ones. Only CloseableIterator.__next__ checks `len(data) == 0`, and only for top-level fields; the recursive calls in java_to_python_converter pass the empty bytes to `pickle.loads`. Iteration fails with `EOFError: Ran out of input`.",
+            "fix": "Move the check into java_to_python_converter: return None at the top when `len(data) == 0`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() throws ClassCastException for primitive array columns",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 253,
+            "failure": "Trigger: with the old planner, collect a table made by from_data_stream from a stream typed `Types.ROW([Types.PRIMITIVE_ARRAY(Types.INT())])`. LegacyTypeInfoDataTypeConverter maps that type to a real ArrayType bridged to int[].class, so the ArrayType branch is taken with an int[] value. The cast `(Object[]) obj` then throws ClassCastException and no rows can be read.",
+            "fix": "Iterate with java.lang.reflect.Array.getLength/get instead of casting to Object[]."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 10684,
+        "cache_read_input_tokens": 406859,
+        "cache_creation_input_tokens": 89306,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 10684,
+            "cacheReadInputTokens": 406859,
+            "cacheCreationInputTokens": 89306,
+            "webSearchRequests": 0,
+            "costUSD": 1.0095638,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2159,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 89306,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0095638,
+        "estimated_cost_usd": null,
+        "duration_s": 85.544
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "collect() returns every row as a single-field Row wrapping the list of columns",
+            "file": "flink-python/pyflink/table/table_result.py",
+            "line": 251,
+            "failure": "Any `TableResult.collect()`, e.g. on `SELECT a, b, c`, builds `Row(fields)` instead of `Row(*fields)`. `Row.__init__(*args)` stores `list(args)`, so the Row has one field holding the whole column list: `len(row) == 1`, `row[0]` is the full list and `row[1]` raises IndexError. `java_to_python_converter` makes the same mistake for nested ROW values (flink-python/pyflink/table/utils.py:95). The new tests build their expected rows as `Row([..])`, which hides the bug.",
+            "fix": "Use `Row(*fields)` in `CloseableIterator.__next__` and in `java_to_python_converter` (utils.py:95). Change the expected rows in the tests to `Row(a, b, c)`, and assert `len(row)` and access by index."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "collect() crashes on NULL inside an ARRAY, MAP or nested ROW",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 99,
+            "failure": "`PythonBridgeUtils.getPickledBytesFromJavaObject` encodes null as `new byte[0]` at every depth, including ROW fields, ARRAY elements and MAP keys/values. Only `CloseableIterator.__next__` (table_result.py:247) checks `len(data) == 0`, and only for top-level columns. The recursive calls at utils.py:94, 113-114 and 122 do not check. Collecting `ARRAY['a', NULL]` or `ROW(1, CAST(NULL AS INT))` therefore calls `pickle.loads(b'')` and raises EOFError. A null nested ROW fails on `data[0]` with IndexError. Iteration aborts on valid data.",
+            "fix": "At the start of `java_to_python_converter`, add `if len(data) == 0: return None`, so nested values get the same null handling as top-level columns. Add tests with nulls nested in ARRAY, MAP and ROW."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "collect() silently returns day-time INTERVAL values 1000x too small",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 264,
+            "failure": "In both planners a day-time interval column, e.g. `SELECT INTERVAL '1' DAY` or `DataTypes.INTERVAL(DataTypes.SECOND(3))`, reaches this method as a `Long` in milliseconds. There is no interval branch, so it is pickled unscaled by `pickler.dumps(obj)`. `java_to_python_converter` then calls `DayTimeIntervalType.from_sql_type`, which returns `timedelta(microseconds=ts)`. A one-day interval (86400000 ms) silently becomes `timedelta(seconds=86.4)`. The input direction does scale between microseconds and milliseconds, but the collect path has no inverse.",
+            "fix": "Add a `DayTimeIntervalType` branch in `getPickledBytesFromJavaObject` that pickles microseconds: `(Long) obj * 1000`, or `Duration.toNanos() / 1000` if a Duration can arrive. Add an interval column to `test_collect_for_all_data_types`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() fails for TIMESTAMP WITH LOCAL TIME ZONE columns because Instant is never converted",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 264,
+            "failure": "With the Blink planner, a `TIMESTAMP WITH LOCAL TIME ZONE` column arrives as a `java.time.Instant`. `getPickledBytesFromJavaObject` has no branch for it and passes the raw object to `pickler.dumps(obj)`. On the Python side, `LocalZonedTimestampType.from_sql_type` computes `ts - self.EPOCH_ORDINAL` and needs an integer number of microseconds. Nothing converts the Instant to that integer, so iterating over the result fails.",
+            "fix": "Add a `LocalZonedTimestampType` branch that pickles the `Instant` as epoch microseconds. Convert it explicitly in `java_to_python_converter` without the `EPOCH_ORDINAL` subtraction, which would otherwise shift the value by the local offset. Add the type to the collect tests."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() raises ValueError for FLOAT values NaN, Infinity and -Infinity",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 117,
+            "failure": "For a FLOAT column, `PythonBridgeUtils` sends `String.valueOf(obj)`, which gives 'NaN', 'Infinity' or '-Infinity' for non-finite values. The converter parses the string with `ast.literal_eval(data)`, which does not accept these names and raises ValueError. Iteration crashes on valid float values, which can come from `from_elements` or a UDF.",
+            "fix": "Parse with `float(data)` instead of `ast.literal_eval(data)`; it accepts all three spellings. Add a test with NaN and both infinities."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Float epoch round trip silently changes the fractional seconds of collected TIMESTAMPs",
+            "file": "flink-python/pyflink/table/utils.py",
+            "line": 108,
+            "failure": "`pickle.loads` already returns a naive `datetime`, but the code computes `int(data.timestamp() * 10**6)` and converts back with `from_sql_type`. A float epoch cannot always hold microseconds, and `int()` truncates. For a sentinel such as `9998-12-31 23:59:59.999`, doubles are about 30 microseconds apart, so Python silently receives about `.998992` instead of `.999000`. By IEEE-754 calculation (not executed), ordinary dates are also affected: with a UTC client, `2004-06-01 00:00:00.001` comes back as `00:00:00.000999`.",
+            "fix": "Return the unpickled `data` directly for `TimestampType`. The conversion to epoch microseconds and back is unnecessary."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() silently shifts zone-less TIMESTAMPs that fall in a DST gap",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 223,
+            "failure": "With the Blink planner and a JVM default zone that has DST, e.g. America/Los_Angeles, collect the zone-less TIMESTAMP `2020-03-08 02:30:00`. `Timestamp.valueOf((LocalDateTime) obj)` interprets the fields in the JVM zone and moves the nonexistent local time forward. Python silently receives `03:30:00` instead of `02:30:00`. The `timestamp()`/`fromtimestamp` round trip at flink-python/pyflink/table/utils.py:108 depends on the Python local zone in the same way.",
+            "fix": "Do not route `LocalDateTime` through `java.sql.Timestamp`. Pickle zone-independent values, such as the year-to-second fields plus `nanos / 1000`, and build the naive `datetime` from them in Python. Also remove the `timestamp()`/`fromtimestamp` round trip in utils.py."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() throws ClassCastException for primitive-array columns on the old planner",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 253,
+            "failure": "With the old planner, build a table with `t_env.from_data_stream(ds)` where `ds` has a `Types.PRIMITIVE_ARRAY(Types.INT())` field (or LONG, FLOAT, etc.), then iterate `table.execute().collect()`. The legacy select sink keeps the primitive conversion class, so the Row holds an `int[]`. The unconditional cast `(Object[]) obj` throws ClassCastException on the first row with a non-null array, and the results cannot be read. The Blink planner is not affected because its select sink produces boxed arrays.",
+            "fix": "Read elements reflectively in the ArrayType branch: loop up to `java.lang.reflect.Array.getLength(obj)` and serialize `java.lang.reflect.Array.get(obj, i)`. This handles primitive and object arrays. Add an old-planner test that collects a `Types.PRIMITIVE_ARRAY` column."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() raises TypeError for String[] columns from a DataStream (legacy BasicArrayTypeInfo)",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 251,
+            "failure": "Trigger: `ds = env.from_collection([(1, ['hi', 'flink'])], type_info=Types.ROW([Types.INT(), Types.BASIC_ARRAY(Types.STRING())]))`, then iterate `t_env.from_data_stream(ds).execute().collect()`. The column's logical type is a `LegacyTypeInformationType` with root ARRAY, so `dataType instanceof ArrayType` is false and the String[] is pickled as a whole at line 264. `_from_java_type` still maps the column to ARRAY(STRING), so `java_to_python_converter` calls `pickle.loads` on each plain str. Iteration fails with `TypeError: a bytes-like object is required, not 'str'`.",
+            "fix": "In `getPickledBytesFromJavaObject`, also handle a `LegacyTypeInformationType` whose type information is a `BasicArrayTypeInfo`. Pickle each element separately with the logical type of its component info, as the ArrayType branch does. Add a collect() test for a `from_data_stream` table with `Types.BASIC_ARRAY(Types.STRING())`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "collect() cannot return MULTISET columns with DATE, TIME, TIMESTAMP or ROW elements",
+            "file": "flink-python/src/main/java/org/apache/flink/api/common/python/PythonBridgeUtils.java",
+            "line": 264,
+            "failure": "Calling `collect()` on `SELECT COLLECT(x) ... GROUP BY ...` where x is DATE, TIME, TIMESTAMP or ROW never returns a correct multiset. There is no `MultisetType` branch, so the Java Map is pickled raw without converting its elements. `java_to_python_converter` falls through to `MultisetType.from_sql_type`, which iterates only the dict keys and applies `element_type.to_sql_type`. The call either raises while handling the keys, or returns a list of internal values with the counts lost. Only elements that need no conversion, such as STRING or BIGINT, work.",
+            "fix": "Handle `MultisetType` like `MapType` on both sides. In Java, serialize the keys with `multisetType.getElementType()` and the counts as INT. In `java_to_python_converter`, add a `MultisetType` branch that decodes the keys with `element_type` and rebuilds the `{element: count}` dict. ROW elements also need a hashable Python key. Add COLLECT tests with DATE and ROW elements."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 4647,
+        "cache_read_input_tokens": 53661,
+        "cache_creation_input_tokens": 20272,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 4647,
+            "cacheReadInputTokens": 53661,
+            "cacheCreationInputTokens": 20272,
+            "webSearchRequests": 0,
+            "costUSD": 0.2658642,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 443,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 20272,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2658642,
+        "estimated_cost_usd": null,
+        "duration_s": 34.501
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "1. collect() returns every row as a single-field Row wrapping the list of columns",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "pyflink/common/types.py:85-95: Row.__init__(*args) stores list(args), so Row(fields) in table_result.py __next__ and utils.py java_to_python_converter has one field that holds the whole list. len(row) is 1 and row[1] raises IndexError. No unwrapping exists elsewhere, and the tests hide it by building Row([..]) themselves. This breaks the basic use of the new API."
+      },
+      {
+        "title": "2. collect() crashes on NULL inside an ARRAY, MAP or nested ROW",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PythonBridgeUtils.getPickledBytesFromJavaObject returns new byte[0] for null at every depth. The len(data)==0 check exists only in CloseableIterator.__next__ for top-level columns. The recursive calls in utils.py for row fields, map keys/values and array elements go straight to pickle.loads(b'') (EOFError), or to data[0] for a null row (IndexError). Nested nulls are ordinary data."
+      },
+      {
+        "title": "3. collect() silently returns day-time INTERVAL values 1000x too small",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Both planners map day-time intervals to TimeIntervalTypeInfo.INTERVAL_MILLIS (Blink TypeInfoDataTypeConverter INTERVAL_DAY_TIME case; old FlinkTypeFactory.scala:467), which bridges to a Long in milliseconds (LegacyTypeInfoDataTypeConverter:116-118, DataFormatConverters LongConverter). PythonBridgeUtils has no interval branch and pickles the raw Long. DayTimeIntervalType.from_sql_type (types.py:711-713) then reads it as microseconds. The result is silently wrong."
+      },
+      {
+        "title": "4. collect() fails for TIMESTAMP WITH LOCAL TIME ZONE columns because Instant is never converted",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The Blink select sink uses default conversion classes, so DataFormatConverters.java:201-204 yields an Instant. PythonBridgeUtils has no branch for it and calls pickler.dumps(obj) on the raw object. LocalZonedTimestampType.from_sql_type (types.py:501-504) then does integer arithmetic on the value. Nothing produces an integer, so iteration fails. _from_java_type (types.py:1850) accepts the type, so it is reachable. The exact exception was not executed."
+      },
+      {
+        "title": "5. collect() raises ValueError for FLOAT values NaN, Infinity and -Infinity",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PythonBridgeUtils sends String.valueOf(obj) for FloatType, giving 'NaN', 'Infinity' or '-Infinity'. utils.py parses it with ast.literal_eval, which rejects bare names with ValueError. No guard exists on either side. Non-finite floats are valid data, and float(data) is a one-word fix."
+      },
+      {
+        "title": "6. Float epoch round trip silently changes the fractional seconds of collected TIMESTAMPs",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "utils.py computes int(data.timestamp() * 10**6), which truncates a double, and TimestampType.from_sql_type (types.py:459-461) rebuilds the datetime from it. By hand calculation, 1086048000.001 is stored as about 1086048000.00099993, and multiplying by 1e6 rounds to ...999.875, so int() gives 999 microseconds instead of 1000. Ordinary millisecond timestamps are therefore altered. pickle.loads already returned the correct datetime, so the conversion is unnecessary."
+      },
+      {
+        "title": "7. collect() silently shifts zone-less TIMESTAMPs that fall in a DST gap",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The Blink sink returns LocalDateTime (DataFormatConverters.java:194-195), and PythonBridgeUtils converts it with Timestamp.valueOf, which interprets the fields in the JVM default zone and moves nonexistent local times forward. The Python timestamp()/fromtimestamp round trip in utils.py also depends on the local zone. It affects only one local hour per year in DST zones, but it silently corrupts a zone-less type that Java collect() returns correctly. The fix overlaps with finding 6."
+      },
+      {
+        "title": "8. collect() throws ClassCastException for primitive-array columns on the old planner",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "LegacyTypeInfoDataTypeConverter:128-139 maps INT_PRIMITIVE_ARRAY_TYPE_INFO and similar types to a real ArrayType bridged to int[]. The old StreamSelectTableSink uses tableSchema.toRowType() and keeps that type, so the Row holds an int[]. The ArrayType branch of PythonBridgeUtils casts unconditionally with (Object[]) obj, which throws ClassCastException. Types.PRIMITIVE_ARRAY plus from_data_stream reaches it from Python."
+      },
+      {
+        "title": "9. collect() raises TypeError for String[] columns (legacy BasicArrayTypeInfo)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "LegacyTypeInfoDataTypeConverter:169-171 turns BasicArrayTypeInfo into a LegacyTypeInformationType, and TableEnvironmentImpl.java:711 passes the query schema on unchanged. dataType instanceof ArrayType is then false and the String[] is pickled whole. types.py:1860-1861 maps the column to ARRAY(STRING), so the converter calls pickle.loads on plain str elements, a TypeError. It is broader than the review says: DataTypes.ARRAY(STRING()) goes through Types.OBJECT_ARRAY, which returns STRING_ARRAY_TYPE_INFO in Java (Types.java:391-394), so from_elements string arrays can hit it too."
+      },
+      {
+        "title": "10. collect() cannot return MULTISET columns with DATE, TIME, TIMESTAMP or ROW elements",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "PythonBridgeUtils has no MultisetType branch, so the Java Map from MapConverter (DataFormatConverters.java:244-251) is pickled raw. java_to_python_converter falls through to MultisetType.from_sql_type (types.py:1047-1050), which, when elements need conversion, iterates only the dict keys and calls to_sql_type on them. That drops the counts and converts in the wrong direction, or raises. _from_java_type (types.py:1891) accepts MULTISET, so COLLECT(date_col) reaches it. It is less common than the other type gaps but gives wrong results."
+      }
+    ],
+    "usage": {
+      "input_tokens": 14,
+      "output_tokens": 10931,
+      "cache_read_input_tokens": 469828,
+      "cache_creation_input_tokens": 99483,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 14,
+          "outputTokens": 10931,
+          "cacheReadInputTokens": 469828,
+          "cacheCreationInputTokens": 99483,
+          "webSearchRequests": 0,
+          "costUSD": 1.1085056,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 3587,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 99483,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 1.1085056,
+      "estimated_cost_usd": null,
+      "duration_s": 86.905
+    }
+  },
+  "timestamp": "2026-12-24T18:31:48.806056+00:00"
+}

@@ -20,6 +20,8 @@ commits, measuring **recall**, **noise**, **wall time**, and **cost per review**
     `anthropics/claude-plugins-official@c905cd8f`; see `claude-code-review.NOTICE.md`)
   - `mattpocock-code-review/SKILL.md` (MIT-licensed `mattpocock/skills@688f28b1`)
   - `custom-flink-review.md` (general Apache Flink v0 baseline — iterate here)
+  - `custom-flink-review-verify/`: triage, per-finding verifier and report prompts of the
+    `multi-flink-verify` experiment (`verify_path` in the variant)
   - `custom-flink-review-multi/`: multi-agent review (`shared.md`, `specialists/*.md`,
     `judge.md`), see [`MULTI_AGENT.md`](MULTI_AGENT.md)
 - `variants/*.toml` — the first 9 variants (`3 skills × {claude-opus-5-6, claude-sonnet-5-6, gemini-helium-high}`).

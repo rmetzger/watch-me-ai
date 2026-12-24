@@ -1,0 +1,1003 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18142",
+  "subsystem": "hive",
+  "split": "dev",
+  "introducing_sha": "92f28c70da57e5593aeb9bbfb4ad66f16f261876",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Both operator states share the name \"partition-monitoring-state\", so every checkpoint fails\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java:182`\n\n- **Failure:** Trigger: any checkpoint or savepoint of a job using the streaming Hive source. initializeState registers currReadTimeState (LongSerializer) and distinctPartsState (ListSerializer of ListSerializer of String) under the same name. DefaultOperatorStateBackend.getListState returns the already accessed state for a repeated name and ignores the second serializer, so both fields are the same list. snapshotState adds the Long, then distinctPartsState.clear() removes it and adds an ArrayList, which is written with LongSerializer. This throws ClassCastException, so checkpoints fail and the read position can never be recovered.\n- **Fix:** Give the two ListStateDescriptors distinct names, e.g. \"partition-monitoring-state\" and \"partition-monitoring-distinct-partitions-state\". Add a snapshot/restore harness test for the monitoring function.\n\n## 2. [BLOCKING] Partition predicates are pruned from the plan but never applied by the streaming source\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java:240`\n\n- **Failure:** Trigger: a streaming query on a streaming-source.enable Hive table with a partition predicate, e.g. WHERE ts = '2020-05-06'. PushPartitionIntoLegacyTableSourceScanRule is registered in FlinkStreamRuleSets. It calls applyPartitionPruning and keeps only the non-partition predicates in the plan. createStreamSource never passes remainingPartitions or any predicate to HiveContinuousMonitoringFunction, which discovers and emits every partition under the table location. Rows from partitions excluded by the WHERE clause are silently returned.\n- **Fix:** Do not let the planner drop partition predicates for a streaming Hive source: skip the partition push-down rule for it so the filter stays in the plan. Alternatively, pass the partition predicate to the monitoring function and evaluate it on each discovered partition. Passing only the remainingPartitions list is not enough, because it is a planning-time snapshot and would exclude matching partitions added later. Add a streaming test with a partition filter.\n\n## 3. [BLOCKING] Partition columns are NULL for all but the first row of a split in HiveMapredSplitReader\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveMapredSplitReader.java:171`\n\n- **Failure:** Trigger: streaming read of a partitioned table through HiveMapredSplitReader (text and other non-vectorized formats, or the mapred fallback) where a split has two or more rows. ContinuousFileReaderOperator passes the same reusedRecord on every call. RowDataSerializer.createInstance makes it a BinaryRowData, so nextRecord allocates a new GenericRowData per record. Partition columns are filled only while rowReused is false, i.e. for the first record, so rows 2..n of each split silently have NULL partition columns. Recovery breaks through the same flag: HiveTableInputFormat.reopen seeks with a temporary GenericRowData, which sets rowReused, so all rows after a mid-split restore lack partition columns. The batch InputFormatSourceFunction feeds the returned row back, so this commit newly exposes the problem.\n- **Fix:** Set partition columns once per row object instead of once per reader. Either fill them on every nextRecord call (precomputing the converted values), or keep one reader-owned GenericRowData with the partition fields prefilled and always return it. Remove the rowReused flag. Test a text-format partition with several rows per split, including reopen.\n\n## 4. [MAJOR] Non-partition entries such as staging directories and marker files crash partition discovery\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java:83`\n\n- **Failure:** Trigger: during a scan the table directory contains an entry at partition depth that is not key=value, such as .hive-staging_*, _temporary or _SUCCESS under a table with one partition key. These are normal during Hive or Spark writes. listStatusRecursively does not filter hidden or non-partition entries, so extractPartitionValues returns an empty or too short list. With partition-time order, DefaultPartTimeExtractor.extract calls partitionValues.get(0) (or get(i) with a pattern) and throws IndexOutOfBoundsException. This fails the source, and it fails again on restart while the entry exists. With create-time order, the metastore is queried with the wrong number of partition values.\n- **Fix:** In listStatusRecursively, skip hidden entries (names starting with '.' or '_'), non-directories, and directories whose name is not of the form <partitionKey>=<value> for the key expected at that level. Do this before extracting a timestamp or calling the metastore.\n\n## 5. [MAJOR] key=value directories above the table location are treated as partition values\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java:46`\n\n- **Failure:** Trigger: the table location has an ancestor directory of the form key=value, e.g. /warehouse/env=prod/db.db/tbl. fetchPartitions passes the full partition path to PartitionPathUtils.extractPartitionValues, which collects key=value components from every ancestor up to the root and is not limited to the table's partition keys. partValues becomes [prod, <partition value>]. The time extractor then reads the wrong value and fails to parse it, or getPartition is called with too many values. The streaming source cannot read such a table, although batch reads of it work.\n- **Fix:** Extract partition values only from the path components below context.tableLocation(), i.e. the last partitionKeys().size() components, and check that their keys match the table's partition keys.\n\n## 6. [MAJOR] Partition sort comparator overflows int for timestamps more than about 24.8 days apart\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java:284`\n\n- **Failure:** Trigger: one scan returns partitions whose timestamps differ by more than Integer.MAX_VALUE ms, e.g. the first scan of two months of daily partitions. The first scan covers all existing partitions by default. The comparator (int) (o1.f1 - o2.f1) overflows, so partitions are forwarded out of the documented ascending partition time order. The sort can also throw 'Comparison method violates its general contract' and fail the source.\n- **Fix:** Use a long comparison: partitions.sort((o1, o2) -> Long.compare(o1.f1, o2.f1)).\n\n## 7. [MAJOR] Adding a file to an already read partition re-emits the whole partition or loses the new file\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java:312`\n\n- **Failure:** Trigger: default create-time order. Partition A is read, then newer partition B is read, then a file is added to A (an ordinary INSERT INTO), which raises A's directory modification time. DirectoryMonitorDiscovery uses the directory modification time as the create time, so A passes the timestamp filter again. distinctPartitions dropped A when currentReadTime advanced to B, so the function creates splits for all of A's files and silently emits the already read rows a second time. If A is still in distinctPartitions, the added file is silently never read.\n- **Fix:** Do not use the mutable directory modification time as the partition's identity in time. Use a stable creation time such as the metastore partition's create time, or keep already consumed partitions in state so they are not re-read. If appends to existing partitions should be supported, track consumed files per partition and create splits only for new files; otherwise document that partitions must be complete and immutable once visible.\n\n## 8. [MAJOR] Partitions registered in the metastore after a newer one was read are silently skipped forever\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java:50`\n\n- **Failure:** Trigger: default create-time order. Partition directory A has modification time t1 but is not yet registered in the metastore. Partition B with modification time t2 > t1 is registered and read, which advances currentReadTime to t2. A is registered afterwards, which does not change its directory modification time. fetchPartitions filters on modification time >= previousTimestamp before asking the metastore, and it skipped the unregistered A without remembering it. A is therefore filtered out on all later scans and its data is silently never read. Writers normally create the directory before registering the partition, so concurrent partition writes reach this.\n- **Fix:** Remember directories that were seen but not yet registered, and recheck them on later scans regardless of currentReadTime, keeping them in checkpointed state. Alternatively, do not advance currentReadTime past the oldest unregistered candidate, or order create-time consumption by the metastore registration time.\n\n## 9. [MAJOR] consume-start-offset is interpreted as UTC but compared with epoch modification times\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java:258`\n\n- **Failure:** Trigger: create-time order with streaming-source.consume-start-offset set to a wall-clock timestamp on a deployment outside UTC, e.g. UTC+8. initializeState converts the offset with DefaultPartTimeExtractor.toMills, which treats the local date-time as UTC. It is then compared with FileStatus.getModificationTime(), which is true epoch milliseconds, so the start point is shifted by the zone offset. East of UTC, partitions created in the hours after the requested time are silently skipped; west of UTC, older ones are read. The option description does not mention UTC.\n- **Fix:** For create-time order, convert the offset to epoch milliseconds with the session or system time zone (LocalDateTime.atZone(zone).toInstant().toEpochMilli()). Keep the zone-less conversion for partition-time order, where both sides use it. Document the time zone in the option description.\n\n## 10. [MAJOR] Partitions with a location outside the table directory are never discovered\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java:42`\n\n- **Failure:** Trigger: a partition of a streaming Hive table is registered with a location outside the table directory, e.g. ALTER TABLE t ADD PARTITION (ts='...') LOCATION '/other/path'. fetchPartitions only lists directories under the table's root location and asks the metastore only about directories found there. Such a partition is never discovered and its rows are silently missing from the streaming read. The batch read of the same table returns them, because it uses client.listPartitions and each partition's own storage descriptor location. There is no error or documented restriction.\n- **Fix:** Discover partitions from the metastore (listPartitions or listPartitionNames) and use each partition's storage descriptor location for the file status. If directory-only discovery is intentional, document the restriction and warn or fail when registered partitions lie outside the table location.",
+  "review_usage": {
+    "input_tokens": 60,
+    "output_tokens": 71167,
+    "cache_read_input_tokens": 2117196,
+    "cache_creation_input_tokens": 393281,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 44,
+        "outputTokens": 50301,
+        "cacheReadInputTokens": 1667099,
+        "cacheCreationInputTokens": 275550,
+        "webSearchRequests": 0,
+        "costUSD": 1.7720079,
+        "thinkingTokens": 25217,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 275550
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 16,
+        "outputTokens": 20866,
+        "cacheReadInputTokens": 450097,
+        "cacheCreationInputTokens": 117731,
+        "webSearchRequests": 0,
+        "costUSD": 1.4492514,
+        "thinkingTokens": 4905,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 117731
+      }
+    },
+    "reported_cost_usd": 3.2212593000000003,
+    "estimated_cost_usd": null,
+    "duration_s": 259.996
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "initializeState registers currReadTimeState (LongSerializer) and distinctPartsState (ListSerializer of ListSerializer of String) under the same name. DefaultOperatorStateBackend.getListState returns the already accessed state for a repeated name and ignores the second serializer, so both fields are the same list.",
+    "reasoning": "Finding 1 names the exact root cause: two operator list states registered under \"partition-monitoring-state\". It explains that both handles share one list using the first serializer, that snapshotState's clear and add overwrite the Long with an ArrayList, and that this throws ClassCastException. This matches the ground truth, and the proposed fix of using distinct names is correct.\n\nOf the other nine findings, none is pedantic or stylistic. They describe concrete behavioural failure scenarios: partition pruning not applied, NULL partition columns, staging directories, ancestor key=value paths, comparator overflow, re-reads, late registration, time zone offset and external partition locations. They were not verified against the code here. The external-location finding (10) is more of a design limitation than a defect, so it is counted as likely noise.",
+    "total_findings": 10,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 537,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 5168,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 537,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 5168,
+          "webSearchRequests": 0,
+          "costUSD": 0.0263241,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 5168,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0263241,
+      "estimated_cost_usd": null,
+      "duration_s": 3.937
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "fe956e755473",
+  "scoring_hash": "f47330d1d821",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveTablePartition.equals/hashCode/toString",
+            "checked": "All three fields are included; no other fields exist."
+          },
+          {
+            "location": "HiveTableSource.isBounded",
+            "checked": "Traced to FlinkCalciteCatalogReader and QueryOperationConverter; a streaming-enabled table is treated as unbounded."
+          },
+          {
+            "location": "HiveTableSource.getDataStream / isStreamingSource",
+            "checked": "Compared with partition pushdown, projection and limit. Pruning is lost on the streaming path (see concerns)."
+          },
+          {
+            "location": "HiveTableSource.createBatchSource",
+            "checked": "Same body as the previous batch path."
+          },
+          {
+            "location": "HiveTableSource.createStreamSource",
+            "checked": "Compared with StreamExecutionEnvironment.createFileInput and the factory's HEAD chaining; checked option parsing and parallelism."
+          },
+          {
+            "location": "HiveTableSource.initAllPartitions / toHiveTablePartition / restorePartitionValueFromFromType",
+            "checked": "The extraction keeps the old per-type conversion; the field type lookup by name index is equivalent."
+          },
+          {
+            "location": "JobConfWrapper constructor visibility",
+            "checked": "Serialization is unchanged; it re-adds UGI credentials on read."
+          },
+          {
+            "location": "DirectoryMonitorDiscovery.fetchPartitions",
+            "checked": "Path-to-values extraction and hidden directories checked against PartitionPathUtils (see concerns)."
+          },
+          {
+            "location": "DirectoryMonitorDiscovery.getFileStatusRecurse/listStatusRecursively",
+            "checked": "Copy of the private helpers in PartitionPathUtils; neither filters hidden entries."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction constructor",
+            "checked": "Argument order matches the call site; fields are serializable."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.initializeState + Context anonymous class",
+            "checked": "State registration checked against DefaultOperatorStateBackend; metastore client and timestamp extraction reviewed."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.run/monitorAndForwardSplits",
+            "checked": "Compared with ContinuousFileMonitoringFunction: sorting, watermark tracking and deduplication."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.toHiveTablePartition",
+            "checked": "Arguments are in the correct order."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.snapshotState/close/cancel",
+            "checked": "Compared with the sibling source; snapshot is affected by the shared state name."
+          },
+          {
+            "location": "HiveTableInputFormat.createInputSplits",
+            "checked": "The static method has the same body as before; reopen/getCurrentState are now exercised through ContinuousFileReaderOperator."
+          },
+          {
+            "location": "HiveTableInputSplit equals/hashCode/toString",
+            "checked": "Consistent with the LocatableInputSplit superclass."
+          },
+          {
+            "location": "PartitionDiscovery interface",
+            "checked": "The single implementation meets the inclusive-timestamp contract."
+          },
+          {
+            "location": "TimestampedHiveInputSplit",
+            "checked": "Compared with TimestampedFileInputSplit; reader operator state uses Java serialization, and jobConf is only needed at construction."
+          },
+          {
+            "location": "SplitTypeInfoFactory / SplitTypeSerializer / snapshot",
+            "checked": "Serialize/deserialize symmetry and snapshot class instantiability."
+          },
+          {
+            "location": "HadoopInputSplit.getJobConf",
+            "checked": "May be null after deserialization for non-configurable splits; no caller depends on it after restore."
+          },
+          {
+            "location": "PartitionPathUtils.extractPartitionValues",
+            "checked": "Walks all ancestors up to the root (see concerns)."
+          },
+          {
+            "location": "DefaultPartTimeExtractor",
+            "checked": "Default start offset parses leniently; epoch conversion treats local time as UTC."
+          },
+          {
+            "location": "FileSystemOptions",
+            "checked": "Each option traced to its use in createStreamSource and the monitoring function."
+          },
+          {
+            "location": "PartitionTimeExtractor.create",
+            "checked": "Kind, class and pattern argument order matches the caller."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Both operator list states use the same name, breaking every checkpoint",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 182,
+            "trigger": "Any streaming Hive source job with checkpointing enabled.",
+            "wrong_behavior": "currReadTimeState and distinctPartsState are the same PartitionableListState, registered with LongSerializer. snapshotState adds the Long, then distinctPartsState.clear() wipes it and adds an ArrayList. Serializing that with LongSerializer throws ClassCastException, so checkpoints fail. Even if it were written, restore would not get back the read time and partition set, so recovery is broken.",
+            "evidence": "HiveContinuousMonitoringFunction.java:174-185 both use \"partition-monitoring-state\"; DefaultOperatorStateBackend.java:275-282 returns the previously accessed state for the same name and ignores the new serializer.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Pushed-down partition pruning is ignored by the streaming source",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java",
+            "line": 239,
+            "trigger": "SELECT * FROM streaming_hive_table WHERE ts = '2020-05-06' (partition column predicate).",
+            "wrong_behavior": "The planner removes the partition predicate after applyPartitionPruning. The monitoring function never receives remainingPartitions and scans every partition directory, so rows that fail the WHERE clause are returned. The batch path honors the pruning.",
+            "evidence": "PushPartitionIntoLegacyTableSourceScanRule.scala:178 and 214-219 keep only non-partition predicates; HiveTableSource.java:239-250 passes no remainingPartitions; HiveContinuousMonitoringFunction.java:278 fetches all partitions.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Hidden or staging directories in the table location are treated as partitions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 46,
+            "trigger": "A writer (Hive .hive-staging_*, or a Flink/Hive sink staging directory) leaves a non key=value directory at partition depth while the source scans, for example a .hive-staging dir directly under a one-key table.",
+            "wrong_behavior": "No listStatusWithoutHidden filtering is applied. extractPartitionValues yields an empty or short list. With partition-time order, partValues.get(0) throws IndexOutOfBounds (or the pattern stays unsubstituted and fails to parse). With create-time order, metastore getPartition gets the wrong number of values and throws something other than NoSuchObjectException. The source fails.",
+            "evidence": "DirectoryMonitorDiscovery.java:75-86 lists all children; DefaultPartTimeExtractor.extract uses partitionValues.get(0); HiveContinuousMonitoringFunction.java:212-221 catches only NoSuchObjectException. PartitionPathUtils.listStatusWithoutHidden exists. The exact server exception for empty values is not verified.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Partition values are extracted from the whole path, including ancestors of the table location",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 46,
+            "trigger": "The table or warehouse location contains a key=value component, e.g. hdfs://nn/warehouse/env=prod/db.db/tbl.",
+            "wrong_behavior": "partValues becomes [prod, <ts>]. The extractor reads the wrong value and fails to parse it, or getPartition receives too many values and fails.",
+            "evidence": "PartitionPathUtils.extractPartitionSpecFromPath loops over every parent until the root; fetchPartitions passes the full status path and never trims to partitionKeys().size().",
+            "confidence": 0.88
+          },
+          {
+            "title": "Timestamp comparator overflows int",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 284,
+            "trigger": "First scan over partitions spanning more than about 24.8 days, e.g. daily partitions over two months.",
+            "wrong_behavior": "(int)(o1.f1 - o2.f1) wraps, so partitions are emitted out of the promised ascending order, and with enough elements sort can throw 'Comparison method violates its general contract'.",
+            "evidence": "HiveContinuousMonitoringFunction.java:284; the values are epoch milliseconds.",
+            "confidence": 0.95
+          },
+          {
+            "title": "create-time order re-reads a whole partition when its directory mtime changes",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 312,
+            "trigger": "Default consume-order (create-time): partition A is read, partition B with a newer mtime is read (evicting A from distinctPartitions), then a file is added to A, bumping A's directory mtime.",
+            "wrong_behavior": "A passes the timestamp filter and is not in distinctPartitions, so all of its files are split and emitted again, duplicating rows.",
+            "evidence": "DirectoryMonitorDiscovery.java:48-50 uses the directory modification time; HiveContinuousMonitoringFunction.java:293-315 keeps only the latest batch of partitions.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Partitions registered in the metastore after their directory was passed are lost",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 48,
+            "trigger": "create-time order: directory A is created at t1 but ADD PARTITION is delayed; directory B (t2 > t1) is created and registered and gets read; A is registered afterwards.",
+            "wrong_behavior": "currentReadTime is t2 and A's directory mtime stays t1, so A is filtered by timestamp >= previousTimestamp and never read.",
+            "evidence": "DirectoryMonitorDiscovery.java:48-52 filters on filesystem mtime before asking the metastore; HiveContinuousMonitoringFunction.java:310-314 advances currentReadTime. Registering a partition does not change the directory mtime.",
+            "confidence": 0.7
+          },
+          {
+            "title": "create-time start offset and modification times are compared in different time bases",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 258,
+            "trigger": "create-time order with consume-start-offset given as local wall-clock time on a cluster not in UTC, e.g. UTC+8.",
+            "wrong_behavior": "toMills interprets the string as UTC while directory mtimes are true epoch millis, so the start point is shifted by the zone offset and partitions near it are skipped or wrongly included.",
+            "evidence": "DefaultPartTimeExtractor.toMills uses TimestampData.fromLocalDateTime(..).getMillisecond(); DirectoryMonitorDiscovery.java:49 supplies status::getModificationTime.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Split restored from checkpoint has a null JobConf",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/TimestampedHiveInputSplit.java",
+            "line": 65,
+            "reason": "getJobConf() is only read in the constructor, on freshly created splits with a non-null jobConf. Readers use the input format's own jobConf, and HadoopInputSplit.readObject restores jobConf for splits that need it."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 16810,
+        "cache_read_input_tokens": 577933,
+        "cache_creation_input_tokens": 100568,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 16810,
+            "cacheReadInputTokens": 577933,
+            "cacheCreationInputTokens": 100568,
+            "webSearchRequests": 0,
+            "costUSD": 0.6281933,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8226,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 100568,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6281933,
+        "estimated_cost_usd": null,
+        "duration_s": 105.384
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveTablePartition equals/hashCode/toString",
+            "checked": "Value methods over serializable fields; no lifecycle or state effect."
+          },
+          {
+            "location": "HiveTableSource.isBounded/getDataStream/isStreamingSource",
+            "checked": "Traced streaming versus batch dispatch; partition pruning and limit state carried into the streaming path."
+          },
+          {
+            "location": "HiveTableSource.createBatchSource",
+            "checked": "Body unchanged apart from extraction; InputFormatSourceFunction is the batch consumer."
+          },
+          {
+            "location": "HiveTableSource.createStreamSource",
+            "checked": "Source and reader wiring, parallelism, and use of the reader operator with HiveTableInputFormat."
+          },
+          {
+            "location": "HiveTableSource.toHiveTablePartition / restorePartitionValueFromFromType",
+            "checked": "Now static with no shared mutable state."
+          },
+          {
+            "location": "JobConfWrapper constructor",
+            "checked": "Only visibility changed; custom serialization re-reads JobConf and credentials."
+          },
+          {
+            "location": "DirectoryMonitorDiscovery.fetchPartitions/getFileStatusRecurse/listStatusRecursively",
+            "checked": "Repeated scans during concurrent writes, hidden and staging entries, IOException handling."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction constructor and fields",
+            "checked": "Serializability and which threads touch mutable fields."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.initializeState and Context anonymous class",
+            "checked": "State registration, restore path, client setup, timestamp extraction."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.run/monitorAndForwardSplits",
+            "checked": "Lock use, ordering, the read-time and distinct-partition state machine."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.toHiveTablePartition/snapshotState",
+            "checked": "Snapshot contents against what restore reads."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.close/cancel",
+            "checked": "Cancel before or during run and client release; the sleep and lock pattern matches ContinuousFileMonitoringFunction."
+          },
+          {
+            "location": "HiveTableInputFormat.createInputSplits",
+            "checked": "Static extraction; split numbering restarts per call; JobConf mutated only by the calling thread."
+          },
+          {
+            "location": "HiveTableInputSplit / HadoopInputSplit.getJobConf",
+            "checked": "Serialization of subclass fields; getJobConf is only used on freshly created splits."
+          },
+          {
+            "location": "PartitionDiscovery interface",
+            "checked": "Declarations only."
+          },
+          {
+            "location": "TimestampedHiveInputSplit and SplitTypeInfoFactory/SplitTypeSerializer",
+            "checked": "Split state survives Java serialization into operator state; compareTo, copy and deserialize classloader."
+          },
+          {
+            "location": "PartitionPathUtils.extractPartitionValues",
+            "checked": "Parses every k=v component up to the filesystem root."
+          },
+          {
+            "location": "DefaultPartTimeExtractor",
+            "checked": "Formatters are immutable; parse failures propagate as exceptions."
+          },
+          {
+            "location": "FileSystemOptions / PartitionTimeExtractor.create",
+            "checked": "Defaults parse; the extractor is created once per initialization."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Two operator states share one name, so every checkpoint fails",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 182,
+            "trigger": "Any checkpoint or savepoint of a job using the streaming Hive source.",
+            "wrong_behavior": "currReadTimeState and distinctPartsState are the same list. snapshotState adds the Long, then distinctPartsState.clear() removes it and adds a List<List<String>>. The list's serializer is the first one registered (LongSerializer), so the snapshot deep copy or write hits a ClassCastException. Checkpoints fail and the job cannot recover its read position.",
+            "evidence": "HiveContinuousMonitoringFunction.java:174-185 uses \"partition-monitoring-state\" for both descriptors. DefaultOperatorStateBackend.java:275-283 returns the previously accessed PartitionableListState for the same name without checking the serializer. snapshotState does clear/add on each in turn.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Streaming reader returns null partition columns after the first row of each split (text/mapred reader)",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java",
+            "line": 253,
+            "trigger": "Streaming read of a partitioned text table (or any format using HiveMapredSplitReader) where a split holds 2 or more rows.",
+            "wrong_behavior": "Rows 2..n have NULL partition columns (silently wrong results). ContinuousFileReaderOperator passes the same serializer-created BinaryRowData as `reuse` on every call. The reader therefore allocates a new GenericRowData each time, but fills partition columns only while rowReused is false, i.e. for the first row.",
+            "evidence": "ContinuousFileReaderOperator.java:287 and 350 (reusedRecord is never replaced by the returned row). RowDataSerializer.java:90-93 returns BinaryRowData. HiveMapredSplitReader.java:153-182 creates the row and sets partition fields only if !rowReused. Batch InputFormatSourceFunction feeds the returned row back, so this is exposed by the new operator path. The new test has one row per partition, which hides it.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Restore from a mid-split checkpoint loses partition columns in the mapred reader",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveTableInputFormat.java",
+            "line": 170,
+            "trigger": "Failover with a split restored with splitState > 0 on a mapred-read partitioned table. reopen() seeks using a temporary GenericRowData.",
+            "wrong_behavior": "The seek calls nextRecord on the temporary row, which sets rowReused=true. Later rows go into a different row object (the operator's reuse) that never gets partition columns, so they are NULL. This holds even if the first-row reuse problem is fixed by handing back the returned row.",
+            "evidence": "HiveTableInputFormat.java:167-171; SplitReader.java:53-61; HiveMapredSplitReader.java:171-182.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Staging, temporary or marker entries under the table directory are treated as partitions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 82,
+            "trigger": "A scan runs while Hive or Spark is writing into the table, so the table location contains .hive-staging_* or _temporary. Or a stray file or non k=v directory sits at partition depth.",
+            "wrong_behavior": "The entry reaches extractPartitionValues, which yields an empty or wrong value list. In partition-time order, extractor.extract does partitionValues.get(0) and throws IndexOutOfBoundsException, failing the source, and it keeps failing on restart while the entry exists. In create-time order, getPartition is called with an empty value list, and any error other than NoSuchObjectException kills the job.",
+            "evidence": "DirectoryMonitorDiscovery.java:47-55 and 73-87 have no hidden-file filter, although PartitionPathUtils.listStatusWithoutHidden exists. DefaultPartTimeExtractor.extract uses partitionValues.get(0). HiveContinuousMonitoringFunction.getPartition catches only NoSuchObjectException. The exact metastore exception for empty values was not verified.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Partition committed to the metastore after a newer one is skipped forever in create-time order",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 310,
+            "trigger": "Partition A's directory is created at T1 but not yet registered (long write, then ADD PARTITION). Partition B at T2>T1 is registered and scanned first.",
+            "wrong_behavior": "currentReadTime advances to T2. When A is later registered its directory mtime is still T1 < currentReadTime, so it is filtered out and its data is never read.",
+            "evidence": "DirectoryMonitorDiscovery.java:52-55 filters `timestamp >= previousTimestamp` before asking the metastore; HiveContinuousMonitoringFunction.java:309-313 advances currentReadTime to the maximum of the registered partitions.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Create-time order re-reads a whole partition when its directory mtime changes",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 312,
+            "trigger": "Partition A is read, a newer partition B advances currentReadTime (A is dropped from distinctPartitions), then a file is added to A.",
+            "wrong_behavior": "A's directory mtime now exceeds currentReadTime and A is not in distinctPartitions, so all of A's files are split and emitted again, duplicating records. If A is still in the set, the new file is instead never read.",
+            "evidence": "HiveContinuousMonitoringFunction.java:289-314 deduplicates only by partition values and clears the set on advance; createInputSplits covers the whole partition location.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Comparator truncates a long timestamp difference to int",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 284,
+            "trigger": "The first scan of a table whose partitions span more than about 24.8 days (for example, daily partitions over two months).",
+            "wrong_behavior": "(int)(o1.f1 - o2.f1) overflows, so partitions are forwarded out of the promised ascending order. With enough partitions, TimSort can throw 'Comparison method violates its general contract', failing the job on every restart.",
+            "evidence": "HiveContinuousMonitoringFunction.java:284 `partitions.sort((o1, o2) -> (int) (o1.f1 - o2.f1));`",
+            "confidence": 0.92
+          },
+          {
+            "title": "Streaming source ignores partition pruning",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java",
+            "line": 238,
+            "trigger": "A streaming query with a partition predicate, e.g. WHERE ts='x', which the planner pushes down through applyPartitionPruning.",
+            "wrong_behavior": "remainingPartitions is not passed to HiveContinuousMonitoringFunction, which discovers and emits every partition. The planner has already removed the pushed-down predicate, so excluded partitions appear in the result.",
+            "evidence": "createStreamSource passes only tablePath, catalogTable and time options; DirectoryMonitorDiscovery lists the whole table location. HiveTableSource is a PartitionableTableSource whose pruning is applied only in initAllPartitions, which feeds the format's partition list that streaming does not use. The planner's removal of the predicate was not re-read.",
+            "confidence": 0.82
+          },
+          {
+            "title": "create-time offsets and file modification times are in different time bases",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 258,
+            "trigger": "create-time order with consume-start-offset set to a local wall-clock time on a cluster that is not in UTC (e.g. UTC+8).",
+            "wrong_behavior": "The offset is converted as if it were UTC but compared with epoch mtimes, so the start point is shifted by the zone offset and partitions created in that window are skipped or unexpectedly included.",
+            "evidence": "DefaultPartTimeExtractor.toMills uses TimestampData.fromLocalDateTime(...).getMillisecond(), which has no zone conversion; line 240 returns the raw FileStatus modification time.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Batch source would also lose partition columns through row reuse",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java",
+            "line": 206,
+            "reason": "InputFormatSourceFunction assigns nextElement = format.nextRecord(nextElement), so the GenericRowData from the first call is reused. This rests on knowledge of that class; it was not re-read in this review."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 16846,
+        "cache_read_input_tokens": 493460,
+        "cache_creation_input_tokens": 88203,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 16846,
+            "cacheReadInputTokens": 493460,
+            "cacheCreationInputTokens": 88203,
+            "webSearchRequests": 0,
+            "costUSD": 0.5706460000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8844,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 88203,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5706460000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 106.704
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveTablePartition.equals/hashCode/toString",
+            "checked": "Field comparisons and hash are consistent; StorageDescriptor has value equality."
+          },
+          {
+            "location": "HiveTableSource.isBounded / isStreamingSource",
+            "checked": "Boolean parse of table option; default false."
+          },
+          {
+            "location": "HiveTableSource.getDataStream",
+            "checked": "Branching and non-partitioned rejection; pruned partition list is only used by the input format."
+          },
+          {
+            "location": "HiveTableSource.createBatchSource",
+            "checked": "Body is the same as the previous code."
+          },
+          {
+            "location": "HiveTableSource.createStreamSource",
+            "checked": "Option defaults, interval parsing, parallelism, operator wiring; remainingPartitions and limit are not passed to the monitor."
+          },
+          {
+            "location": "HiveTableSource.toHiveTablePartition / restorePartitionValueFromFromType",
+            "checked": "Field index lookup, default partition handling and conversions match the old code."
+          },
+          {
+            "location": "JobConfWrapper constructor",
+            "checked": "Visibility change only."
+          },
+          {
+            "location": "DirectoryMonitorDiscovery.fetchPartitions",
+            "checked": "Path parsing, timestamp filter (>=), metastore lookup, non-partition entries."
+          },
+          {
+            "location": "DirectoryMonitorDiscovery.getFileStatusRecurse/listStatusRecursively",
+            "checked": "Depth handling; no hidden or file filtering; IOException gives an empty result and is retried on the next scan."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction constructor",
+            "checked": "Field assignment and parallelism clamp."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.initializeState",
+            "checked": "State registration, client, extractor, context anonymous class, start offset parsing, restore."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.run",
+            "checked": "Lock and sleep loop; interrupt propagates."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.monitorAndForwardSplits",
+            "checked": "Sort comparator, dedup set and watermark updates traced for equal and newer timestamps."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.toHiveTablePartition",
+            "checked": "Delegates with matching arguments."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.snapshotState",
+            "checked": "Traced against DefaultOperatorStateBackend's same-name lookup."
+          },
+          {
+            "location": "HiveContinuousMonitoringFunction.close/cancel",
+            "checked": "Lock use and client close; a cancel/run race only yields an empty fetch."
+          },
+          {
+            "location": "HiveTableInputFormat.createInputSplits (static)",
+            "checked": "Same logic as before; split numbering restarts per call, which compareTo tolerates."
+          },
+          {
+            "location": "HiveTableInputSplit equals/hashCode/toString",
+            "checked": "Consistent with LocatableInputSplit equality."
+          },
+          {
+            "location": "PartitionDiscovery interface",
+            "checked": "Signatures only."
+          },
+          {
+            "location": "TimestampedHiveInputSplit constructor/state/compareTo/equals",
+            "checked": "Serialization of splitState, ordering by time, storage descriptor and number."
+          },
+          {
+            "location": "SplitTypeInfoFactory / SplitTypeSerializer / snapshot",
+            "checked": "Java serialization round trip, copy, singleton and snapshot restore."
+          },
+          {
+            "location": "HadoopInputSplit.getJobConf",
+            "checked": "Accessor; transient jobConf is used only by the constructor wrapping fresh splits."
+          },
+          {
+            "location": "PartitionPathUtils.extractPartitionValues",
+            "checked": "Walks every ancestor of the path, not just the levels below the table root."
+          },
+          {
+            "location": "DefaultPartTimeExtractor",
+            "checked": "Lenient parsing of the default offset, pattern substitution, millisecond conversion (treated as UTC)."
+          },
+          {
+            "location": "FileSystemOptions",
+            "checked": "Keys, types and defaults against their consumers."
+          },
+          {
+            "location": "PartitionTimeExtractor.create",
+            "checked": "default and custom kinds and the unsupported case."
+          },
+          {
+            "location": "HiveMapredSplitReader.nextRecord (newly reached through ContinuousFileReaderOperator)",
+            "checked": "Traced with the BinaryRowData reuse object the operator passes."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Streaming read with the mapred reader yields NULL partition columns after the first row of each split",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveMapredSplitReader.java",
+            "line": 153,
+            "trigger": "Streaming read of a text (or otherwise non-vectorized) partitioned table, with a split holding 2 or more rows and a partition column selected.",
+            "wrong_behavior": "Rows 2..n of every split have NULL in all partition columns.",
+            "evidence": "ContinuousFileReaderOperator.java:287 sets reusedRecord = serializer.createInstance() and passes that same object every time (line 350). RowDataSerializer.java:90-93 returns a BinaryRowData. HiveMapredSplitReader.java:153-154 therefore allocates a new GenericRowData per record, but lines 171-182 fill partition columns only while !rowReused, which becomes true after row 1. The batch InputFormatSourceFunction feeds the returned row back, so it did not hit this. The new test has one row per partition.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Both monitor states use the same name, so they are one list and checkpoints fail",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 171,
+            "trigger": "Any checkpoint or savepoint of a Hive streaming source.",
+            "wrong_behavior": "currReadTimeState and distinctPartsState are the same object. snapshotState adds the Long, clears it, then adds a List<List<String>> into a list serialized with LongSerializer. Copying or serializing it throws ClassCastException, so checkpoints fail and no recovery point is ever taken.",
+            "evidence": "Lines 171-182 register \"partition-monitoring-state\" twice. DefaultOperatorStateBackend.java:275-282 returns the previously accessed PartitionableListState for the same name and mode without checking the serializer. snapshotState at lines 326-333 does clear/add on each.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Partition pruning is ignored by the streaming source",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java",
+            "line": 242,
+            "trigger": "Streaming query with a partition predicate, e.g. SELECT * FROM t WHERE ts >= '2020-05-07'.",
+            "wrong_behavior": "Rows from excluded partitions are emitted, because the planner removed the partition filter after pushdown and the monitor reads every discovered partition.",
+            "evidence": "createStreamSource (lines 217-262) never passes remainingPartitions to HiveContinuousMonitoringFunction, which lists all directories. PushPartitionIntoLegacyTableSourceScanRule.scala:214-216 drops the partition predicates after applyPartitionPruning.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Non-partition entries under the table directory (staging dirs, _SUCCESS) crash the monitor",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 50,
+            "trigger": "A table with one partition key whose directory contains .hive-staging_*, _temporary, _SUCCESS or any other entry without '=' (Hive's default staging dir is created under the table directory during inserts).",
+            "wrong_behavior": "partValues is empty. With partition-time order, DefaultPartTimeExtractor calls partitionValues.get(0) and throws IndexOutOfBoundsException. With create-time order, getPartition is called with an empty value list, and only NoSuchObjectException is caught. Either way the source fails, repeatedly while the entry exists.",
+            "evidence": "listStatusRecursively (lines 71-87) applies no hidden-name, directory or key=value filter at the leaf level. fetchPartitions lines 49-54 extracts the timestamp before any check. DefaultPartTimeExtractor.extract uses partitionValues.get(0). The sibling PartitionPathUtils.listStatusWithoutHidden filters '_' and '.' names. The exact metastore exception for an empty value list was not verified.",
+            "confidence": 0.8
+          },
+          {
+            "title": "'key=value' components above the table root are taken as partition values",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 50,
+            "trigger": "Table location such as /warehouse/env=prod/db.db/t.",
+            "wrong_behavior": "partValues becomes [prod, <partition value>]. The timestamp is extracted from 'prod', which fails to parse in partition-time order, or getPartition fails on the wrong value count.",
+            "evidence": "PartitionPathUtils.extractPartitionSpecFromPath lines 147-159 walks all ancestors up to the filesystem root and keeps every name matching key=value. The result is not trimmed to partitionKeys().size().",
+            "confidence": 0.85
+          },
+          {
+            "title": "Timestamp sort comparator overflows int",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 282,
+            "trigger": "Partitions more than about 24.8 days apart in one scan, e.g. the first scan of daily partitions covering several months.",
+            "wrong_behavior": "(int)(o1.f1 - o2.f1) wraps, so splits are forwarded out of the promised ascending time order. TimSort can also throw 'Comparison method violates its general contract', failing the source.",
+            "evidence": "Line 282: partitions.sort((o1, o2) -> (int) (o1.f1 - o2.f1)); the values are epoch milliseconds.",
+            "confidence": 0.95
+          },
+          {
+            "title": "create-time order uses directory mtime, so a partition that gains files is re-read in full or its new files are missed",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 288,
+            "trigger": "Default consume-order=create-time. Partition p1 is read, a newer p2 is read, then a file is appended to p1.",
+            "wrong_behavior": "p1's mtime passes currentReadTime and p1 has been dropped from distinctPartitions, so all of p1 is emitted again (duplicates). If p1 is still in the set, the appended file is silently skipped.",
+            "evidence": "DirectoryMonitorDiscovery.java:52 uses status::getModificationTime. Dedup is per partition (lines 290-299), and lines 307-311 reset the set whenever the maximum advances.",
+            "confidence": 0.65
+          },
+          {
+            "title": "create-time start offset is interpreted as UTC while file mtimes are real epoch time",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 256,
+            "trigger": "create-time order, consume-start-offset '2020-05-06 00:00:00' written in local time in a UTC+8 deployment.",
+            "wrong_behavior": "The threshold is shifted 8 hours, so partitions created in the first 8 hours after the intended local time are skipped (west of UTC, extra old ones are read).",
+            "evidence": "toMills(consumeOffset) goes through TimestampData.fromLocalDateTime, which applies no zone (TimestampData.java:172-180). It is compared to FileStatus.getModificationTime() in create-time mode.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Default start offset '1970-00-00' might not parse",
+            "file": "flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/DefaultPartTimeExtractor.java",
+            "line": 103,
+            "reason": "DATE_FORMATTER uses ResolverStyle.LENIENT, so month 0 and day 0 resolve to 1969-11-30. The LocalDateTime parse failure falls back to it (lines 103-108)."
+          },
+          {
+            "title": "Restored splits lose the transient JobConf",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveTableInputSplit.java",
+            "line": 35,
+            "reason": "Readers take the configuration from HiveTableInputFormat.jobConf in open() (HiveTableInputFormat.open), not from the split. Restored splits are Java-deserialized and are not reconstructed through TimestampedHiveInputSplit's constructor."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 16645,
+        "cache_read_input_tokens": 595706,
+        "cache_creation_input_tokens": 86779,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 16645,
+            "cacheReadInputTokens": 595706,
+            "cacheCreationInputTokens": 86779,
+            "webSearchRequests": 0,
+            "costUSD": 0.5731686,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8147,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 86779,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5731686,
+        "estimated_cost_usd": null,
+        "duration_s": 105.816
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "claim": "Trigger: any checkpoint or savepoint of a job using the streaming Hive source. HiveContinuousMonitoringFunction.initializeState registers both currReadTimeState (LongSerializer) and distinctPartsState (ListSerializer of ListSerializer of String) under the same name \"partition-monitoring-state\". DefaultOperatorStateBackend.getListState returns the already accessed state for a repeated name and ignores the second serializer, so both fields are one list. snapshotState adds the Long, then distinctPartsState.clear() removes it and adds an ArrayList, which is written with LongSerializer. This throws ClassCastException, so checkpoints fail and the read position can never be recovered.",
+            "reason": "Both descriptors use the same name in the diff, and DefaultOperatorStateBackend lines 274-283 return the previous state without a serializer check. PartitionableListState writes each element with the first registered serializer.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C8",
+              "statements-C3"
+            ],
+            "claim": "Trigger: a streaming query on a streaming-source.enable Hive table with a partition predicate, e.g. WHERE ts = '2020-05-06'. The planner calls applyPartitionPruning and removes the partition predicate from the plan. HiveTableSource.createStreamSource never passes remainingPartitions, or any predicate, to HiveContinuousMonitoringFunction, which discovers and emits every partition under the table location. Rows from partitions excluded by the WHERE clause are silently returned.",
+            "reason": "PushPartitionIntoLegacyTableSourceScanRule is registered in FlinkStreamRuleSets, applies to any partitioned PartitionableTableSource, and keeps only the non-partition predicates (lines 214-219). remainingPartitions is used only in initAllPartitions, whose result the streaming path does not use for discovery.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C2",
+              "runtime-C3",
+              "statements-C1"
+            ],
+            "claim": "Trigger: streaming read of a partitioned table through HiveMapredSplitReader (text and other non-vectorized formats, or the mapred fallback) where a split has two or more rows. ContinuousFileReaderOperator passes the same reusedRecord on every call. RowDataSerializer.createInstance makes it a BinaryRowData, so HiveMapredSplitReader.nextRecord allocates a new GenericRowData per record. It fills partition columns only while rowReused is false, i.e. for the first record. Rows 2..n of each split silently have NULL partition columns. The same flag also breaks recovery: HiveTableInputFormat.reopen seeks with a temporary GenericRowData, which sets rowReused, so all rows after a mid-split restore lack partition columns.",
+            "reason": "Read in ContinuousFileReaderOperator.readAndCollectRecord, RowDataSerializer.createInstance, HiveMapredSplitReader lines 149-184, and HiveTableInputFormat.reopen with SplitReader.seekToRow. The batch InputFormatSourceFunction feeds the returned row back, so this commit newly exposes the problem. Both triggers share one root cause: partition columns are set once per reader instead of once per row object.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "claim": "Trigger: while the monitor scans, the table directory contains an entry at partition depth that is not key=value, such as .hive-staging_*, _temporary or _SUCCESS under a table with one partition key. DirectoryMonitorDiscovery.listStatusRecursively does not filter hidden or non-partition entries, so extractPartitionValues returns an empty or too short list. With partition-time order, DefaultPartTimeExtractor.extract calls partitionValues.get(0) (or get(i) with a pattern) and throws IndexOutOfBoundsException. This fails the source, and it fails again on restart while the entry exists. With create-time order, the metastore is queried with the wrong number of partition values.",
+            "reason": "The partition-time crash is fully visible in the code: no filter exists, the timestamp is extracted before any check, and get(0) runs on an empty list. Staging directories and marker files under the table location are normal during Hive or Spark writes.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C5"
+            ],
+            "claim": "Trigger: the table location has an ancestor directory of the form key=value, e.g. /warehouse/env=prod/db.db/tbl. DirectoryMonitorDiscovery passes the full partition path to PartitionPathUtils.extractPartitionValues, which collects key=value components from every ancestor up to the root and is not limited to the table's partition keys. partValues becomes [prod, <partition value>]. The time extractor then reads the wrong value and fails to parse it, or getPartition is called with too many values. The streaming source cannot read such a table.",
+            "reason": "extractPartitionSpecFromPath loops over all parents, and fetchPartitions neither trims the values to partitionKeys().size() nor selects them by key. Batch reads get partition values from the metastore and work for the same table.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C7",
+              "statements-C6"
+            ],
+            "claim": "Trigger: one scan returns partitions whose timestamps differ by more than Integer.MAX_VALUE ms (about 24.8 days), e.g. the first scan of two months of daily partitions. HiveContinuousMonitoringFunction.monitorAndForwardSplits sorts with (int) (o1.f1 - o2.f1), which overflows. Partitions are forwarded out of the promised ascending time order, and sort can throw 'Comparison method violates its general contract' and fail the source.",
+            "reason": "The comparator casts an epoch-millisecond long difference to int, and the first scan covers all existing partitions by default. The class documents ascending partition time order.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C6",
+              "statements-C7"
+            ],
+            "claim": "Trigger: default create-time order. Partition A is read, then newer partition B is read, then a file is added to A, which raises A's directory modification time. DirectoryMonitorDiscovery uses the directory modification time as the create time, so A passes the timestamp filter again. HiveContinuousMonitoringFunction cleared A from distinctPartitions when currentReadTime advanced to B, so it creates splits for all of A's files and emits the already read rows a second time. If A is still in distinctPartitions, the added file is silently never read.",
+            "reason": "The timestamp is status::getModificationTime, distinctPartitions is replaced whenever the maximum advances, and createInputSplits covers the whole partition location. An ordinary INSERT INTO an existing partition is enough to silently duplicate rows in the default mode.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C5"
+            ],
+            "claim": "Trigger: default create-time order. Partition directory A has modification time t1 but is not yet registered in the metastore. Partition B with modification time t2 > t1 is registered and read, which advances currentReadTime to t2. A is registered afterwards. DirectoryMonitorDiscovery filters on directory modification time >= currentReadTime before asking the metastore, and an unregistered partition is skipped without being remembered. A is therefore filtered out on all later scans and its data is silently never read.",
+            "reason": "fetchPartitions drops partitions missing from the metastore without tracking them, and monitorAndForwardSplits advances currentReadTime to the maximum of the registered ones. Registering a partition does not change its directory modification time. Writers normally create the directory before registering the partition, so concurrent partition writes reach this.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C9",
+              "statements-C8"
+            ],
+            "claim": "Trigger: create-time order with streaming-source.consume-start-offset set to a wall-clock timestamp on a deployment outside UTC, e.g. UTC+8. HiveContinuousMonitoringFunction.initializeState converts the offset with DefaultPartTimeExtractor.toMills, which treats the local date-time as UTC, and compares it with FileStatus.getModificationTime(), which is true epoch milliseconds. The start point is shifted by the zone offset. East of UTC, partitions created in the hours after the requested time are silently skipped; west of UTC, older ones are read.",
+            "reason": "TimestampData.fromLocalDateTime applies no zone conversion, and create-time order returns the raw modification time. The option description says only that the offset is a timestamp string and does not mention UTC, so the skipped data is silent and undocumented.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [],
+            "claim": "Trigger: a partition of a streaming Hive table is registered with a location outside the table directory, e.g. ALTER TABLE t ADD PARTITION (ts='...') LOCATION '/other/path'. DirectoryMonitorDiscovery finds partitions only by listing directories under the table's root location and never lists the metastore's partitions. Such a partition is never discovered, and its rows are silently missing from the streaming read, although the batch read of the same table returns them.",
+            "reason": "fetchPartitions starts only from getFileStatusRecurse(context.tableLocation(), ...) and asks the metastore only about directories found there. The batch path uses client.listPartitions and each partition's own storage descriptor location. Neither an error nor a documented restriction warns the user.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "statements-D2",
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "claim": "Dismissed candidates: a restored split with a null JobConf breaks reading; the batch source also loses partition columns through row reuse; the default start offset '1970-00-00' does not parse.",
+            "reason": "HiveTableInputFormat.open uses its own jobConf, and HadoopInputSplit.readObject restores the JobConf for splits that need it. InputFormatSourceFunction line 91 assigns nextElement = format.nextRecord(nextElement), so the batch path reuses the filled row. toLocalDateTime falls back to DATE_FORMATTER with ResolverStyle.LENIENT, which accepts month 0 and day 0.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 15316,
+        "cache_read_input_tokens": 369133,
+        "cache_creation_input_tokens": 95828,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 15316,
+            "cacheReadInputTokens": 369133,
+            "cacheCreationInputTokens": 95828,
+            "webSearchRequests": 0,
+            "costUSD": 1.1468106,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4451,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 95828,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.1468106,
+        "estimated_cost_usd": null,
+        "duration_s": 113.164
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Both operator states share the name \"partition-monitoring-state\", so every checkpoint fails",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 182,
+            "failure": "Trigger: any checkpoint or savepoint of a job using the streaming Hive source. initializeState registers currReadTimeState (LongSerializer) and distinctPartsState (ListSerializer of ListSerializer of String) under the same name. DefaultOperatorStateBackend.getListState returns the already accessed state for a repeated name and ignores the second serializer, so both fields are the same list. snapshotState adds the Long, then distinctPartsState.clear() removes it and adds an ArrayList, which is written with LongSerializer. This throws ClassCastException, so checkpoints fail and the read position can never be recovered.",
+            "fix": "Give the two ListStateDescriptors distinct names, e.g. \"partition-monitoring-state\" and \"partition-monitoring-distinct-partitions-state\". Add a snapshot/restore harness test for the monitoring function."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Partition predicates are pruned from the plan but never applied by the streaming source",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/HiveTableSource.java",
+            "line": 240,
+            "failure": "Trigger: a streaming query on a streaming-source.enable Hive table with a partition predicate, e.g. WHERE ts = '2020-05-06'. PushPartitionIntoLegacyTableSourceScanRule is registered in FlinkStreamRuleSets. It calls applyPartitionPruning and keeps only the non-partition predicates in the plan. createStreamSource never passes remainingPartitions or any predicate to HiveContinuousMonitoringFunction, which discovers and emits every partition under the table location. Rows from partitions excluded by the WHERE clause are silently returned.",
+            "fix": "Do not let the planner drop partition predicates for a streaming Hive source: skip the partition push-down rule for it so the filter stays in the plan. Alternatively, pass the partition predicate to the monitoring function and evaluate it on each discovered partition. Passing only the remainingPartitions list is not enough, because it is a planning-time snapshot and would exclude matching partitions added later. Add a streaming test with a partition filter."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Partition columns are NULL for all but the first row of a split in HiveMapredSplitReader",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveMapredSplitReader.java",
+            "line": 171,
+            "failure": "Trigger: streaming read of a partitioned table through HiveMapredSplitReader (text and other non-vectorized formats, or the mapred fallback) where a split has two or more rows. ContinuousFileReaderOperator passes the same reusedRecord on every call. RowDataSerializer.createInstance makes it a BinaryRowData, so nextRecord allocates a new GenericRowData per record. Partition columns are filled only while rowReused is false, i.e. for the first record, so rows 2..n of each split silently have NULL partition columns. Recovery breaks through the same flag: HiveTableInputFormat.reopen seeks with a temporary GenericRowData, which sets rowReused, so all rows after a mid-split restore lack partition columns. The batch InputFormatSourceFunction feeds the returned row back, so this commit newly exposes the problem.",
+            "fix": "Set partition columns once per row object instead of once per reader. Either fill them on every nextRecord call (precomputing the converted values), or keep one reader-owned GenericRowData with the partition fields prefilled and always return it. Remove the rowReused flag. Test a text-format partition with several rows per split, including reopen."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Non-partition entries such as staging directories and marker files crash partition discovery",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 83,
+            "failure": "Trigger: during a scan the table directory contains an entry at partition depth that is not key=value, such as .hive-staging_*, _temporary or _SUCCESS under a table with one partition key. These are normal during Hive or Spark writes. listStatusRecursively does not filter hidden or non-partition entries, so extractPartitionValues returns an empty or too short list. With partition-time order, DefaultPartTimeExtractor.extract calls partitionValues.get(0) (or get(i) with a pattern) and throws IndexOutOfBoundsException. This fails the source, and it fails again on restart while the entry exists. With create-time order, the metastore is queried with the wrong number of partition values.",
+            "fix": "In listStatusRecursively, skip hidden entries (names starting with '.' or '_'), non-directories, and directories whose name is not of the form <partitionKey>=<value> for the key expected at that level. Do this before extracting a timestamp or calling the metastore."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "key=value directories above the table location are treated as partition values",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 46,
+            "failure": "Trigger: the table location has an ancestor directory of the form key=value, e.g. /warehouse/env=prod/db.db/tbl. fetchPartitions passes the full partition path to PartitionPathUtils.extractPartitionValues, which collects key=value components from every ancestor up to the root and is not limited to the table's partition keys. partValues becomes [prod, <partition value>]. The time extractor then reads the wrong value and fails to parse it, or getPartition is called with too many values. The streaming source cannot read such a table, although batch reads of it work.",
+            "fix": "Extract partition values only from the path components below context.tableLocation(), i.e. the last partitionKeys().size() components, and check that their keys match the table's partition keys."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Partition sort comparator overflows int for timestamps more than about 24.8 days apart",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 284,
+            "failure": "Trigger: one scan returns partitions whose timestamps differ by more than Integer.MAX_VALUE ms, e.g. the first scan of two months of daily partitions. The first scan covers all existing partitions by default. The comparator (int) (o1.f1 - o2.f1) overflows, so partitions are forwarded out of the documented ascending partition time order. The sort can also throw 'Comparison method violates its general contract' and fail the source.",
+            "fix": "Use a long comparison: partitions.sort((o1, o2) -> Long.compare(o1.f1, o2.f1))."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Adding a file to an already read partition re-emits the whole partition or loses the new file",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 312,
+            "failure": "Trigger: default create-time order. Partition A is read, then newer partition B is read, then a file is added to A (an ordinary INSERT INTO), which raises A's directory modification time. DirectoryMonitorDiscovery uses the directory modification time as the create time, so A passes the timestamp filter again. distinctPartitions dropped A when currentReadTime advanced to B, so the function creates splits for all of A's files and silently emits the already read rows a second time. If A is still in distinctPartitions, the added file is silently never read.",
+            "fix": "Do not use the mutable directory modification time as the partition's identity in time. Use a stable creation time such as the metastore partition's create time, or keep already consumed partitions in state so they are not re-read. If appends to existing partitions should be supported, track consumed files per partition and create splits only for new files; otherwise document that partitions must be complete and immutable once visible."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Partitions registered in the metastore after a newer one was read are silently skipped forever",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 50,
+            "failure": "Trigger: default create-time order. Partition directory A has modification time t1 but is not yet registered in the metastore. Partition B with modification time t2 > t1 is registered and read, which advances currentReadTime to t2. A is registered afterwards, which does not change its directory modification time. fetchPartitions filters on modification time >= previousTimestamp before asking the metastore, and it skipped the unregistered A without remembering it. A is therefore filtered out on all later scans and its data is silently never read. Writers normally create the directory before registering the partition, so concurrent partition writes reach this.",
+            "fix": "Remember directories that were seen but not yet registered, and recheck them on later scans regardless of currentReadTime, keeping them in checkpointed state. Alternatively, do not advance currentReadTime past the oldest unregistered candidate, or order create-time consumption by the metastore registration time."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "consume-start-offset is interpreted as UTC but compared with epoch modification times",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/HiveContinuousMonitoringFunction.java",
+            "line": 258,
+            "failure": "Trigger: create-time order with streaming-source.consume-start-offset set to a wall-clock timestamp on a deployment outside UTC, e.g. UTC+8. initializeState converts the offset with DefaultPartTimeExtractor.toMills, which treats the local date-time as UTC. It is then compared with FileStatus.getModificationTime(), which is true epoch milliseconds, so the start point is shifted by the zone offset. East of UTC, partitions created in the hours after the requested time are silently skipped; west of UTC, older ones are read. The option description does not mention UTC.",
+            "fix": "For create-time order, convert the offset to epoch milliseconds with the session or system time zone (LocalDateTime.atZone(zone).toInstant().toEpochMilli()). Keep the zone-less conversion for partition-time order, where both sides use it. Document the time zone in the option description."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Partitions with a location outside the table directory are never discovered",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/connectors/hive/read/DirectoryMonitorDiscovery.java",
+            "line": 42,
+            "failure": "Trigger: a partition of a streaming Hive table is registered with a location outside the table directory, e.g. ALTER TABLE t ADD PARTITION (ts='...') LOCATION '/other/path'. fetchPartitions only lists directories under the table's root location and asks the metastore only about directories found there. Such a partition is never discovered and its rows are silently missing from the streaming read. The batch read of the same table returns them, because it uses client.listPartitions and each partition's own storage descriptor location. There is no error or documented restriction.",
+            "fix": "Discover partitions from the metastore (listPartitions or listPartitionNames) and use each partition's storage descriptor location for the file status. If directory-only discovery is intentional, document the restriction and warn or fail when registered partitions lie outside the table location."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 5550,
+        "cache_read_input_tokens": 80964,
+        "cache_creation_input_tokens": 21903,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 5550,
+            "cacheReadInputTokens": 80964,
+            "cacheCreationInputTokens": 21903,
+            "webSearchRequests": 0,
+            "costUSD": 0.30244080000000007,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 454,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 21903,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.30244080000000007,
+        "estimated_cost_usd": null,
+        "duration_s": 40.128
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T18:36:30.687671+00:00"
+}

@@ -1,0 +1,1113 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-20540",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "74b8bdee9fb0bf7cfc27ca8d992dac2a07473a0c",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] getTable returns tables without connector properties, so no catalog table can be read or written\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java:193`\n\n- **Failure:** Any SELECT from or INSERT INTO a table of a registered PostgresCatalog/JDBCCatalog fails. getTable returns `new CatalogTableImpl(tableSchema, new HashMap<>(), \"\")` with no connector.url, connector.table, username or password. AbstractJDBCCatalog.getTableFactory returns a JDBCTableSourceSinkFactory, which the planner calls directly with those empty properties (CatalogSourceTable.scala:153-159, PlannerBase.scala:299-300). The factory's getValidatedProperties/getJDBCOptions require the URL and table, and nothing on the path adds them, so validation fails.\n- **Fix:** Populate the table properties in getTable: connector type, connector.url (baseUrl + database name), connector.table (the resolved schema and table), connector.username and connector.password, plus any others the factory requires. Alternatively, return a catalog-specific table factory that injects them. Add an ITCase that runs a SELECT and an INSERT through the registered catalog.\n\n## 2. [MAJOR] defaultUrl is built from the raw baseUrl, so the documented URL without a trailing slash fails\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java:85`\n\n- **Failure:** With baseUrl \"jdbc:postgresql://localhost:5432\", a form that validateJDBCUrl documents and accepts and JDBCCatalogUtilsTest covers, line 84 adds the missing slash only to the field this.baseUrl. Line 85 concatenates the raw constructor parameter, giving \"jdbc:postgresql://localhost:5432postgres\". open() and listDatabases() connect with this malformed URL and fail, and all table lookups fail with them.\n- **Fix:** Use the normalized field: `this.defaultUrl = this.baseUrl + defaultDatabase;`. Add a test that constructs the catalog without a trailing slash.\n\n## 3. [MAJOR] getFunction and functionExists throw UnsupportedOperationException, which breaks function resolution\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java:213`\n\n- **Failure:** With the JDBC catalog as current catalog and the blink planner, a SQL query that uses a function which is not a module function (e.g. TUMBLE, which exists only in FlinkSqlOperatorTable) makes FunctionCatalog call catalog.getFunction. FunctionCatalogOperatorTable is first in the operator table chain, and resolvePreciseFunctionReference catches only FunctionNotExistException. The UnsupportedOperationException therefore escapes and the query fails instead of falling through to the next operator table. functionExists likewise throws instead of returning false.\n- **Fix:** Make getFunction throw `new FunctionNotExistException(getName(), functionPath)` and make functionExists return false.\n\n## 4. [MAJOR] JDBCCatalog.tableExists returns false for public-schema tables referenced without a schema\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/JDBCCatalog.java:79`\n\n- **Failure:** For ObjectPath(\"postgres\", \"t1\"), JDBCCatalog.tableExists checks `listTables(db).contains(\"t1\")`, but the list holds schema-qualified names such as \"public.t1\", so it returns false. CatalogManager.getPermanentTable calls getTable only if tableExists is true, so it reports the table as missing. PostgresCatalog.tableExists and getTable accept the same name because they normalize it through PostgresTablePath.\n- **Fix:** Delegate to the wrapped catalog: `return internal.tableExists(tablePath);`. Test the unqualified name through JDBCCatalog.\n\n## 5. [MAJOR] getTable does not quote identifiers, so mixed-case or reserved table and schema names fail or resolve to the wrong table\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java:177`\n\n- **Failure:** For a Postgres table or schema whose name needs quoting (e.g. \"MyTable\" or \"order\"), listTables and tableExists report it because names come verbatim from information_schema. getTable then runs `SELECT * FROM %s;` with the unquoted `schema.table` from getFullPath(). Postgres folds the name to lower case or reports a syntax error, so getTable throws CatalogException. If a table with the lower-case name exists, getTable silently returns that table's schema instead.\n- **Fix:** Quote the schema and table names separately in the query, doubling embedded double quotes (e.g. `\"schema\".\"table\"`). Keep the unquoted getFullPath() for comparison with listTables. Add tests with mixed-case and reserved names.\n\n## 6. [MAJOR] getTable fails for tables with a numeric column without precision or with precision above 38\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java:270`\n\n- **Failure:** A Postgres column declared as plain `numeric` or `numeric[]` has no type modifier, and pgjdbc reports precision 0 and scale 0 for it. fromJDBCType passes these values straight to DataTypes.DECIMAL (lines 270 and 273), which accepts only precision 1 to 38, so DECIMAL(0, 0) throws a ValidationException. getTable then fails with \"Failed getting table ...\", and the whole table is unusable through the catalog, even for queries that do not read that column. A declared precision above 38, such as `numeric(50, 2)`, fails the same way.\n- **Fix:** In both numeric cases, map a reported precision of 0 to a bounded default such as `DECIMAL(DecimalType.MAX_PRECISION, 18)`. For a precision above 38, either apply a documented fallback or throw an error that names the column and the limit. Add `numeric` and `numeric[]` columns without precision to PostgresCatalogITCase.\n\n## 7. [MAJOR] getTable fails for Postgres tables with serial or bigserial columns\n`flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java:253`\n\n- **Failure:** Calling getTable on a table such as `CREATE TABLE u (id serial PRIMARY KEY, name text)` fails. For auto-increment int4 and int8 columns, pgjdbc's getColumnTypeName returns \"serial\" and \"bigserial\" instead of \"int4\" and \"int8\". fromJDBCType has no case for either name, so the default branch throws \"Doesn't support Postgres type 'serial' yet\", wrapped in a CatalogException. Any table with such a column, a very common primary key style, cannot be read through the catalog.\n- **Fix:** Add `case \"serial\":` next to PG_INTEGER returning DataTypes.INT(), and `case \"bigserial\":` next to PG_BIGINT returning DataTypes.BIGINT(). Also map \"smallserial\" to SMALLINT for newer drivers, and add a table with serial and bigserial columns to PostgresCatalogITCase.",
+  "review_usage": {
+    "input_tokens": 94,
+    "output_tokens": 64315,
+    "cache_read_input_tokens": 2390210,
+    "cache_creation_input_tokens": 464008,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 44,
+        "outputTokens": 35996,
+        "cacheReadInputTokens": 1375837,
+        "cacheCreationInputTokens": 217517,
+        "webSearchRequests": 0,
+        "costUSD": 1.3676997000000002,
+        "thinkingTokens": 14250,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 217517
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 50,
+        "outputTokens": 28319,
+        "cacheReadInputTokens": 1014373,
+        "cacheCreationInputTokens": 246491,
+        "webSearchRequests": 0,
+        "costUSD": 2.7413826,
+        "thinkingTokens": 5006,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 246491
+      }
+    },
+    "reported_cost_usd": 4.1090823,
+    "estimated_cost_usd": null,
+    "duration_s": 222.73600000000002
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Line 85 concatenates the raw constructor parameter, giving \"jdbc:postgresql://localhost:5432postgres\". open() and listDatabases() connect with this malformed URL and fail",
+    "reasoning": "Finding #2 identifies the exact root cause: defaultUrl is concatenated from the raw constructor parameter rather than the normalized this.baseUrl. It also gives the same failure mode (open() and listDatabases() fail for a URL without a trailing slash) and the correct fix.\n\nThe review raises 7 distinct findings. The others describe concrete, plausible defects with specific failure mechanisms: missing connector properties, function lookup exceptions, unqualified tableExists, unquoted identifiers, numeric precision and serial types. Some may reflect features not yet implemented at this commit, such as connector properties, but none is pedantic or stylistic, so none is counted as noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 465,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3850,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 465,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3850,
+          "webSearchRequests": 0,
+          "costUSD": 0.0203321,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3850,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0203321,
+      "estimated_cost_usd": null,
+      "duration_s": 3.661
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "3531e6e9a180",
+  "scoring_hash": "c2d20ba85aa1",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-connector-elasticsearch2 log4j2-test.properties (deleted)",
+            "checked": "Test resource only; no production effect."
+          },
+          {
+            "location": "flink-jdbc/pom.xml",
+            "checked": "postgresql driver added as provided; otj and derby are test scope; no compile dependency leaks."
+          },
+          {
+            "location": "AbstractJDBCCatalog constructor",
+            "checked": "URL normalisation is applied to the field but not to defaultUrl (concern)."
+          },
+          {
+            "location": "AbstractJDBCCatalog.open/close",
+            "checked": "Connection is closed by try-with-resources; open uses defaultUrl."
+          },
+          {
+            "location": "AbstractJDBCCatalog.getTableFactory",
+            "checked": "Traced to TableFactoryUtil, CatalogSourceTable and PlannerBase; getTable supplies no connector properties (concern)."
+          },
+          {
+            "location": "AbstractJDBCCatalog.databaseExists and database DDL stubs",
+            "checked": "databaseExists uses listDatabases; DDL stubs throw, which is acceptable for a read-only catalog."
+          },
+          {
+            "location": "AbstractJDBCCatalog table DDL stubs and listViews",
+            "checked": "DDL throws; listViews returns an empty list. CatalogManager does not depend on it for queries."
+          },
+          {
+            "location": "AbstractJDBCCatalog partition methods",
+            "checked": "Lists are empty and mutations throw; no query planning path found that calls partitionExists or getPartition for these tables."
+          },
+          {
+            "location": "AbstractJDBCCatalog function methods",
+            "checked": "getFunction and functionExists throw UnsupportedOperationException, but FunctionCatalog expects FunctionNotExistException or false (concern)."
+          },
+          {
+            "location": "AbstractJDBCCatalog statistics methods",
+            "checked": "DatabaseCalciteSchema reads table and column statistics; UNKNOWN constants are valid."
+          },
+          {
+            "location": "JDBCCatalog constructor and delegating getters",
+            "checked": "listDatabases, getDatabase, listTables and getTable are forwarded to internal."
+          },
+          {
+            "location": "JDBCCatalog.tableExists",
+            "checked": "Reimplements instead of delegating and drops the schema defaulting (concern)."
+          },
+          {
+            "location": "JDBCCatalogUtils.validateJDBCUrl",
+            "checked": "Accepts URLs with and without a trailing slash, which conflicts with defaultUrl."
+          },
+          {
+            "location": "JDBCCatalogUtils.createCatalog",
+            "checked": "Dialect dispatch and argument order match the PostgresCatalog constructor."
+          },
+          {
+            "location": "PostgresCatalog constructor, listDatabases, getDatabase",
+            "checked": "Argument order correct; ofNullable handles the null database comment."
+          },
+          {
+            "location": "PostgresCatalog.listTables",
+            "checked": "Returns schema.table names; excludes views and builtin schemas."
+          },
+          {
+            "location": "PostgresCatalog.getTable",
+            "checked": "Empty table properties, and unquoted identifiers in the query (concerns)."
+          },
+          {
+            "location": "PostgresCatalog.fromJDBCType",
+            "checked": "Unconstrained numeric and serial columns (concerns)."
+          },
+          {
+            "location": "PostgresCatalog.tableExists",
+            "checked": "Normalises the name through PostgresTablePath, unlike JDBCCatalog."
+          },
+          {
+            "location": "PostgresTablePath",
+            "checked": "Defaults the schema to public; names with more than one dot are rejected by an argument check."
+          },
+          {
+            "location": "JDBCDialects visibility change",
+            "checked": "MySQLDialect and PostgresDialect made public for the instanceof check; no behaviour change."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Catalog tables carry no connector properties, so they cannot be read or written",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 192,
+            "trigger": "Register the JDBC or Postgres catalog, then run SELECT * FROM mypg.test.`public.t2` or INSERT INTO it.",
+            "wrong_behavior": "The planner takes the catalog's JDBCTableSourceSinkFactory and calls createTableSource or createTableSink. toProperties() contains only schema.* keys, with no connector.url, table, username or password, so JDBCValidator validation fails. The catalog exposes metadata but its tables are unusable.",
+            "evidence": "PostgresCatalog.java:192-196 passes new HashMap<>() as properties. AbstractJDBCCatalog.java:107-109 returns the factory. CatalogSourceTable.scala:153-159 and PlannerBase.scala:299-300 use it. JDBCTableSourceSinkFactory.java:159-174 validates and requires CONNECTOR_URL.",
+            "confidence": 0.92
+          },
+          {
+            "title": "getFunction and functionExists throw UnsupportedOperationException, breaking SQL function resolution when the JDBC catalog is current",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 214,
+            "trigger": "USE CATALOG mypg with the blink planner, then validate SQL that calls a function not provided by a module, for example TUMBLE or another Calcite-only function.",
+            "wrong_behavior": "FunctionCatalogOperatorTable is first in the operator table chain and looks every such name up. When the name is not a module function, FunctionCatalog calls catalog.getFunction on the current catalog and catches only FunctionNotExistException. The UnsupportedOperationException propagates and the query fails. CREATE and DROP FUNCTION also fail on functionExists.",
+            "evidence": "AbstractJDBCCatalog.java:213-221; FunctionCatalog.java:575-593 and 615-623; FunctionCatalogOperatorTable.java:98; PlannerContext.java:322-327. The GenericInMemoryCatalog contract is to throw FunctionNotExistException or return false.",
+            "confidence": 0.9
+          },
+          {
+            "title": "JDBCCatalog.tableExists does not default the schema to public",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/JDBCCatalog.java",
+            "line": 78,
+            "trigger": "Use the public JDBCCatalog and reference a public-schema table without the schema, e.g. ObjectPath(\"test\", \"t2\").",
+            "wrong_behavior": "listTables returns \"public.t2\", so contains(\"t2\") is false. CatalogManager.getPermanentTable then returns empty and the query reports that the table does not exist. PostgresCatalog.tableExists and getTable accept the same name. The ITCase only exercises PostgresCatalog.",
+            "evidence": "JDBCCatalog.java:76-83 compares the raw object name. PostgresCatalog.java:311-320 normalises with PostgresTablePath.fromFlinkTableName. CatalogManager.java:336 gates getTable on tableExists. The wrapper should delegate to internal.tableExists.",
+            "confidence": 0.97
+          },
+          {
+            "title": "defaultUrl is built from the un-normalised base URL",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 84,
+            "trigger": "baseUrl = \"jdbc:postgresql://localhost:5432\" with no trailing slash, which validateJDBCUrl explicitly accepts.",
+            "wrong_behavior": "defaultUrl becomes \"jdbc:postgresql://localhost:5432postgres\", so open() and listDatabases() fail, and with them databaseExists, tableExists and getTable.",
+            "evidence": "AbstractJDBCCatalog.java:83-84: the slash is added to this.baseUrl, but line 84 concatenates the constructor parameter baseUrl.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Unconstrained numeric columns make getTable fail",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 261,
+            "trigger": "A table with a column declared `numeric` without precision and scale (or numeric[]).",
+            "wrong_behavior": "The pgjdbc driver reports precision 0, so DataTypes.DECIMAL(0, 0) throws and the whole table cannot be loaded.",
+            "evidence": "PostgresCatalog.java:260-264 passes metadata precision straight to DECIMAL, which requires precision of at least 1. The driver's precision of 0 for a missing typmod comes from pgjdbc knowledge, not code read here.",
+            "confidence": 0.85
+          },
+          {
+            "title": "serial and bigserial columns are rejected as unsupported types",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 235,
+            "trigger": "getTable on a table with `id serial PRIMARY KEY` or a bigserial column.",
+            "wrong_behavior": "pgjdbc's getColumnTypeName returns \"serial\" or \"bigserial\" for auto-increment int4 and int8 columns. The switch has no case for these, so it throws UnsupportedOperationException, wrapped as CatalogException.",
+            "evidence": "PostgresCatalog.java:236-306 has only int2, int4 and int8. The driver behaviour comes from knowledge of PgResultSetMetaData in 42.2.10; the jar was not inspected.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Table identifiers are not quoted in the metadata query",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 177,
+            "trigger": "A table or schema created with a quoted mixed-case or reserved name, e.g. \"MyTable\" or \"order\".",
+            "wrong_behavior": "listTables returns the exact-case name and tableExists succeeds, but SELECT * FROM public.MyTable folds to lowercase. getTable then fails, or returns the schema of a different lowercase table if one exists.",
+            "evidence": "PostgresCatalog.java:176-177 uses String.format(\"SELECT * FROM %s;\", pgPath.getFullPath()); PostgresTablePath.getFullPath does no quoting.",
+            "confidence": 0.9
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 13071,
+        "cache_read_input_tokens": 632245,
+        "cache_creation_input_tokens": 85515,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 13071,
+            "cacheReadInputTokens": 632245,
+            "cacheCreationInputTokens": 85515,
+            "webSearchRequests": 0,
+            "costUSD": 0.5360305,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4387,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 85515,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5360305,
+        "estimated_cost_usd": null,
+        "duration_s": 78.769
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "elasticsearch2/log4j2-test.properties (deleted)",
+            "checked": "Test resource only; a glob finds no other files in that module directory."
+          },
+          {
+            "location": "flink-jdbc/pom.xml",
+            "checked": "postgresql driver is provided scope and main code imports no org.postgresql class; derby is still test scope."
+          },
+          {
+            "location": "AbstractJDBCCatalog constructor",
+            "checked": "defaultUrl is built from the raw parameter, not the normalized field (defect)."
+          },
+          {
+            "location": "AbstractJDBCCatalog.open/close",
+            "checked": "Connection is closed by try-with-resources; no retained state; no driver class loading."
+          },
+          {
+            "location": "AbstractJDBCCatalog.getTableFactory",
+            "checked": "New stateless factory per call; it requires connector properties that getTable does not supply."
+          },
+          {
+            "location": "AbstractJDBCCatalog database, table DDL, partition, stats stubs",
+            "checked": "Planner reads of table statistics get UNKNOWN; DDL stubs throw."
+          },
+          {
+            "location": "AbstractJDBCCatalog function stubs",
+            "checked": "getFunction throws UnsupportedOperationException on a path the planner calls during lookup (defect)."
+          },
+          {
+            "location": "JDBCCatalog constructor and delegating getters",
+            "checked": "Internal PostgresCatalog holds no resources, so not opening or closing it is harmless."
+          },
+          {
+            "location": "JDBCCatalog.tableExists",
+            "checked": "Does not delegate; compares the raw object name with schema-qualified names (defect)."
+          },
+          {
+            "location": "JDBCCatalogUtils.validateJDBCUrl/createCatalog",
+            "checked": "Checked URL forms with query parameters; dialect lookup matches the postgres prefix."
+          },
+          {
+            "location": "PostgresCatalog static sets and constructor",
+            "checked": "Static sets are never mutated after initialization, so there are no thread issues."
+          },
+          {
+            "location": "PostgresCatalog.listDatabases/getDatabase",
+            "checked": "Connection closed on every path, which also releases the statement and result set."
+          },
+          {
+            "location": "PostgresCatalog.listTables",
+            "checked": "Connection released; schema enumeration through information_schema.schemata is ownership-filtered (defect)."
+          },
+          {
+            "location": "PostgresCatalog.getTable",
+            "checked": "Unquoted identifiers and empty table properties (defects); connection released."
+          },
+          {
+            "location": "PostgresCatalog.fromJDBCType",
+            "checked": "Unconstrained numeric and time precision."
+          },
+          {
+            "location": "PostgresCatalog.tableExists",
+            "checked": "Missing database returns false; names with more than one dot throw."
+          },
+          {
+            "location": "PostgresTablePath",
+            "checked": "Immutable; parsing splits on every dot."
+          },
+          {
+            "location": "JDBCDialects visibility change",
+            "checked": "Only widens class visibility."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "defaultUrl is built from the un-normalized baseUrl",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 89,
+            "trigger": "Construct the catalog with baseUrl \"jdbc:postgresql://localhost:5432\" (no trailing slash), which validateJDBCUrl explicitly accepts.",
+            "wrong_behavior": "defaultUrl becomes \"jdbc:postgresql://localhost:5432postgres\". open() fails with ValidationException, and listDatabases also fails.",
+            "evidence": "Line 88 normalizes this.baseUrl, but line 89 `this.defaultUrl = baseUrl + defaultDatabase` uses the constructor parameter.",
+            "confidence": 0.98
+          },
+          {
+            "title": "getFunction/functionExists throw UnsupportedOperationException, breaking function lookup when the JDBC catalog is current",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 215,
+            "trigger": "USE CATALOG <jdbc catalog>, then run a query calling a function that is not a temporary system or module function. An example is a Calcite-provided function the blink operator table looks up by name.",
+            "wrong_behavior": "The lookup reaches catalog.getFunction, which throws UnsupportedOperationException instead of FunctionNotExistException. Resolution does not fall through and the query fails.",
+            "evidence": "FunctionCatalog.java:621-623 falls back to resolvePreciseFunctionReference on the current catalog. FunctionCatalog.java:575-593 catches only FunctionNotExistException. FunctionCatalogOperatorTable.java:98 calls lookupFunction for operator names. listFunctions returns empty, so no function exists. Which built-in names reach the lookup was not executed.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Tables returned by getTable carry no connector properties, so they cannot be read or written",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 205,
+            "trigger": "SELECT from any table of the registered Postgres catalog.",
+            "wrong_behavior": "The planner passes the table to the catalog's JDBCTableSourceSinkFactory. Validation fails because connector.url, connector.table and the credentials are absent.",
+            "evidence": "PostgresCatalog.java:205-209 builds CatalogTableImpl with an empty HashMap. CatalogSourceTable.scala:153-159 calls createTableSource(context) on the catalog factory. JDBCTableSourceSinkFactory.java:159-174 validates and reads CONNECTOR_URL and CONNECTOR_TABLE from those properties.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Schemas owned by another role are invisible",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 139,
+            "trigger": "Connect as a non-superuser application role with SELECT on tables in a schema it does not own, for example `public` owned by postgres.",
+            "wrong_behavior": "listTables omits every table in that schema. tableExists returns false and getTable throws TableNotExistException for readable tables.",
+            "evidence": "Line 139 enumerates schemas from information_schema.schemata. PostgreSQL (at least up to 14) restricts that view to schemas whose owner is a currently enabled role (pg_has_role(nspowner,'USAGE')). This comes from PostgreSQL's view definition, not from repo code; the test uses only the superuser.",
+            "confidence": 0.7
+          },
+          {
+            "title": "JDBCCatalog.tableExists ignores the implicit public schema",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/JDBCCatalog.java",
+            "line": 79,
+            "trigger": "new JDBCCatalog(...).tableExists(new ObjectPath(\"postgres\", \"t1\")) for an existing public.t1.",
+            "wrong_behavior": "Returns false although getTable for the same path succeeds.",
+            "evidence": "JDBCCatalog.java:79-80 does listTables(db).contains(\"t1\"), and the list holds \"public.t1\". PostgresCatalog.tableExists (line 321) normalizes through PostgresTablePath, but the wrapper does not delegate to it.",
+            "confidence": 0.97
+          },
+          {
+            "title": "getTable interpolates the table name unquoted",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 188,
+            "trigger": "A table created as \"UserEvents\" (mixed case) or with a reserved-word name such as public.\"order\".",
+            "wrong_behavior": "listTables and tableExists report it, but getTable fails with CatalogException because Postgres folds the name to lower case or hits a syntax error.",
+            "evidence": "Line 188 is String.format(\"SELECT * FROM %s;\", pgPath.getFullPath()), and getFullPath is a plain schema.table with no quoting.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Unconstrained numeric columns make getTable fail",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 266,
+            "trigger": "A table with a column declared `numeric` or `numeric[]` without precision.",
+            "wrong_behavior": "The driver reports precision 0, DataTypes.DECIMAL(0, 0) throws, and the whole table cannot be loaded.",
+            "evidence": "Lines 265-269 pass metadata.getPrecision directly to DECIMAL, and DecimalType requires precision of at least 1. That pgjdbc 42.2.10 returns 0 for typmod -1 is from knowledge of the driver, not read here.",
+            "confidence": 0.85
+          },
+          {
+            "title": "time(p) columns are mapped to TIME(0)",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 294,
+            "trigger": "A time or time(6) column holding fractional seconds.",
+            "wrong_behavior": "The catalog declares TIME(0), so microseconds are not represented and may be truncated once read.",
+            "evidence": "Lines 293-296 return DataTypes.TIME(), whose default precision is 0, and ignore the column's precision or scale.",
+            "confidence": 0.65
+          },
+          {
+            "title": "Base URL with query parameters and no slash passes validation and is then corrupted",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/JDBCCatalogUtils.java",
+            "line": 37,
+            "trigger": "baseUrl \"jdbc:postgresql://host:5432?ssl=true\".",
+            "wrong_behavior": "It is accepted, then the database name is appended after the parameter (\"...?ssl=true/postgres\"), giving a wrong parameter value and no database.",
+            "evidence": "validateJDBCUrl only counts slash-separated parts (2 here). AbstractJDBCCatalog.java:88-89 concatenates onto the URL.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Catalog does not load the JDBC driver before DriverManager.getConnection",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 95,
+            "trigger": "The Postgres driver jar is available only in a user or child classloader, and DriverManager was already initialized.",
+            "wrong_behavior": "\"No suitable driver\" on open().",
+            "evidence": "No Class.forName in open() or PostgresCatalog, while the JDBC source and sink formats load the driver class from the options first. The classloader setup needed to trigger this was not verified.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 11054,
+        "cache_read_input_tokens": 330305,
+        "cache_creation_input_tokens": 65380,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 11054,
+            "cacheReadInputTokens": 330305,
+            "cacheCreationInputTokens": 65380,
+            "webSearchRequests": 0,
+            "costUSD": 0.40511450000000004,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4928,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 65380,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.40511450000000004,
+        "estimated_cost_usd": null,
+        "duration_s": 68.542
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-jdbc/pom.xml",
+            "checked": "postgres driver is provided scope; derby and test dependencies keep test scope. The elasticsearch2 change only deletes a test resource."
+          },
+          {
+            "location": "AbstractJDBCCatalog constructor",
+            "checked": "Traced URL normalization with and without a trailing slash: defaultUrl is built from the un-normalized parameter."
+          },
+          {
+            "location": "AbstractJDBCCatalog.open/close",
+            "checked": "Connection is closed by try-with-resources; failure is wrapped in ValidationException."
+          },
+          {
+            "location": "AbstractJDBCCatalog.getTableFactory",
+            "checked": "Followed the factory to planner consumption of the CatalogTableImpl properties."
+          },
+          {
+            "location": "AbstractJDBCCatalog.databaseExists and database DDL stubs",
+            "checked": "Blank check and listDatabases membership; unsupported DDL stubs are expected for a read-only catalog."
+          },
+          {
+            "location": "AbstractJDBCCatalog table DDL stubs, listViews, partition methods",
+            "checked": "Stubs throw; list methods return empty."
+          },
+          {
+            "location": "AbstractJDBCCatalog function methods",
+            "checked": "Followed getFunction and functionExists callers in FunctionCatalog."
+          },
+          {
+            "location": "AbstractJDBCCatalog statistics methods",
+            "checked": "Getters return UNKNOWN, which planner callers accept; setters throw."
+          },
+          {
+            "location": "JDBCCatalog constructor and delegates",
+            "checked": "Raw baseUrl is passed to the internal catalog, so it has the same defaultUrl bug; delegates forward unchanged."
+          },
+          {
+            "location": "JDBCCatalog.tableExists",
+            "checked": "Compared with PostgresCatalog.tableExists for names without a schema."
+          },
+          {
+            "location": "JDBCCatalogUtils.validateJDBCUrl",
+            "checked": "Split gives two parts with or without a trailing slash and rejects a database path."
+          },
+          {
+            "location": "JDBCCatalogUtils.createCatalog",
+            "checked": "Postgres dialect maps to PostgresCatalog; other known dialects throw as unsupported."
+          },
+          {
+            "location": "PostgresCatalog constants and constructor",
+            "checked": "Built-in database and schema sets; temp schemas hold no BASE TABLE entries."
+          },
+          {
+            "location": "PostgresCatalog.listDatabases/getDatabase",
+            "checked": "Query, filtering and exception types; resources are released with the connection."
+          },
+          {
+            "location": "PostgresCatalog.listTables",
+            "checked": "Existence check, schema query, parameterized table query and column index 3."
+          },
+          {
+            "location": "PostgresCatalog.getTable",
+            "checked": "Identifier interpolation, prepared-statement metadata, schema construction and returned properties."
+          },
+          {
+            "location": "PostgresCatalog.fromJDBCType",
+            "checked": "Traced serial, unconstrained numeric, varchar, time, timestamp and timestamptz."
+          },
+          {
+            "location": "PostgresCatalog.tableExists",
+            "checked": "Normalizes to schema.table; names with more than one dot throw IllegalArgumentException (only for unusual names)."
+          },
+          {
+            "location": "PostgresTablePath",
+            "checked": "Parsing, quoting, equals and hashCode."
+          },
+          {
+            "location": "JDBCDialects MySQLDialect/PostgresDialect",
+            "checked": "Visibility change only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Catalog tables carry no connector properties, so the JDBC factory cannot create a source or sink",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 200,
+            "trigger": "Register a JDBCCatalog or PostgresCatalog and run SELECT * FROM mypg.test.`public.t2`, or INSERT INTO such a table.",
+            "wrong_behavior": "The planner uses the catalog's JDBCTableSourceSinkFactory with table.toProperties(), which contains only schema keys: no connector.type, url, table, username or password. Validation fails, so no catalog table can be read or written.",
+            "evidence": "PostgresCatalog.java:200-204 returns new CatalogTableImpl(tableSchema, new HashMap<>(), \"\"). AbstractJDBCCatalog.getTableFactory returns new JDBCTableSourceSinkFactory(). TableSourceFactory.java:63 calls createTableSource(table.toProperties()). JDBCTableSourceSinkFactory.java:170-173 calls getString(CONNECTOR_URL) and getString(CONNECTOR_TABLE).",
+            "confidence": 0.95
+          },
+          {
+            "title": "defaultUrl is built from the un-normalized baseUrl",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 89,
+            "trigger": "baseUrl = \"jdbc:postgresql://localhost:5432\" without a trailing slash, which validateJDBCUrl and its test accept.",
+            "wrong_behavior": "defaultUrl becomes jdbc:postgresql://localhost:5432postgres. open() and listDatabases() fail, and therefore databaseExists, listTables, tableExists and getTable fail too.",
+            "evidence": "Line 88 sets this.baseUrl with the slash appended, but line 89 does this.defaultUrl = baseUrl + defaultDatabase, where baseUrl is the constructor parameter.",
+            "confidence": 0.99
+          },
+          {
+            "title": "JDBCCatalog.tableExists does not default the schema to public",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/JDBCCatalog.java",
+            "line": 79,
+            "trigger": "Through JDBCCatalog, query table `t1` in database postgres without a schema prefix.",
+            "wrong_behavior": "tableExists returns false because listTables yields \"public.t1\". CatalogManager reports the table as not found, although getTable(\"t1\") on the internal catalog would succeed, and PostgresCatalog used directly returns true.",
+            "evidence": "JDBCCatalog.java:79-80 does listTables(db).contains(tablePath.getObjectName()) instead of delegating to internal.tableExists. PostgresCatalog.java:321 normalizes with PostgresTablePath.fromFlinkTableName. CatalogManager.java:336 gates getTable on tableExists.",
+            "confidence": 0.97
+          },
+          {
+            "title": "getFunction and functionExists throw UnsupportedOperationException, which breaks function resolution",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 204,
+            "trigger": "USE CATALOG mypg, then a query calling a function that is neither a temporary nor a module function (for example a name only Calcite's operator table knows, or a mistyped name); or a fully qualified mypg.db.fn() call.",
+            "wrong_behavior": "FunctionCatalog catches only FunctionNotExistException, so UnsupportedOperationException escapes and the query fails instead of falling back to other operator tables or reporting that the function does not exist.",
+            "evidence": "AbstractJDBCCatalog getFunction/functionExists throw UnsupportedOperationException. FunctionCatalog.java:575-593 catches only FunctionNotExistException; lines 621-623 fall through to it for unresolved ambiguous names. blink FunctionCatalogOperatorTable.java:98 calls lookupFunction for every function identifier.",
+            "confidence": 0.85
+          },
+          {
+            "title": "serial and bigserial columns are rejected as unsupported types",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 244,
+            "trigger": "getTable on CREATE TABLE u(id serial PRIMARY KEY, name text), or on a bigserial or identity column.",
+            "wrong_behavior": "pgjdbc's getColumnTypeName returns \"serial\"/\"bigserial\" (not int4/int8) for auto-increment columns. The switch has no such case, so getTable throws CatalogException wrapping \"Doesn't support Postgres type 'serial' yet\".",
+            "evidence": "PostgresCatalog.fromJDBCType switches on metadata.getColumnTypeName and handles only int2/int4/int8. The pgjdbc behavior (PgResultSetMetaData.getColumnTypeName checks isAutoIncrement) is from library knowledge; the jar source was not read.",
+            "confidence": 0.85
+          },
+          {
+            "title": "numeric without precision, or with precision above 38, cannot be mapped",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 269,
+            "trigger": "A column declared `numeric` or `numeric[]` with no precision, or numeric(50,2).",
+            "wrong_behavior": "pgjdbc reports precision 0 for unconstrained numeric, and DataTypes.DECIMAL(0,0) or DECIMAL(50,2) throws. The whole getTable fails with CatalogException.",
+            "evidence": "PostgresCatalog.fromJDBCType passes metadata.getPrecision and getScale straight to DataTypes.DECIMAL; Flink DecimalType allows only precision 1..38. The precision-0 result is pgjdbc library behavior, not read here.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Table and schema names are interpolated into SQL unquoted",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 184,
+            "trigger": "A table created as \"UserTable\" (mixed case) or \"my-table\"; also with both \"T\" and t present.",
+            "wrong_behavior": "listTables and tableExists find it, but SELECT * FROM public.UserTable folds to lower case and fails (or a hyphen gives a syntax error). If a lower-case twin exists, the other table's schema is silently returned.",
+            "evidence": "Line 183-184: String.format(\"SELECT * FROM %s;\", pgPath.getFullPath()); PostgresTablePath.getFullPath is \"%s.%s\" without double quotes.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Postgres time columns are declared TIME(0), losing microseconds",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 298,
+            "trigger": "A time or time(6) column holding 12:00:00.123456.",
+            "wrong_behavior": "The catalog schema says TIME with precision 0, so fractional seconds are not represented in the declared type (time[] likewise).",
+            "evidence": "fromJDBCType returns DataTypes.TIME() and DataTypes.ARRAY(DataTypes.TIME()), whose default precision is 0; the declared scale is never read. Whether the runtime actually truncates values was not traced.",
+            "confidence": 0.55
+          },
+          {
+            "title": "timestamptz columns map to a type the Postgres dialect rejects",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 292,
+            "trigger": "Read or write a catalog table containing a timestamptz column, once connector properties are present.",
+            "wrong_behavior": "JDBCValidator runs PostgresDialect.validate, which lists TIMESTAMP_WITH_LOCAL_TIME_ZONE as unsupported, so the whole table is rejected with ValidationException although the catalog advertises it.",
+            "evidence": "PostgresCatalog maps PG_TIMESTAMPTZ to TIMESTAMP_WITH_LOCAL_TIME_ZONE; JDBCDialects.java:385 lists it in unsupportedTypes; JDBCValidator.java:81 calls validate(schema). Currently masked by the missing connector properties.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 11871,
+        "cache_read_input_tokens": 413287,
+        "cache_creation_input_tokens": 66622,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 11871,
+            "cacheReadInputTokens": 413287,
+            "cacheCreationInputTokens": 66622,
+            "webSearchRequests": 0,
+            "costUSD": 0.42655470000000006,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4935,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 66622,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.42655470000000006,
+        "estimated_cost_usd": null,
+        "duration_s": 72.884
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C3",
+              "statements-C1"
+            ],
+            "claim": "Running SELECT from or INSERT INTO any table of a registered PostgresCatalog/JDBCCatalog: PostgresCatalog.getTable returns new CatalogTableImpl(tableSchema, new HashMap<>(), \"\") with no connector.url, connector.table, username or password. AbstractJDBCCatalog.getTableFactory returns JDBCTableSourceSinkFactory, which the planner calls with those properties, so validation / getString(CONNECTOR_URL) fails and no catalog table can be read or written.",
+            "reason": "Read the path: CatalogSourceTable.scala:153-159 and PlannerBase.scala:299-300 use the catalog's factory, and JDBCTableSourceSinkFactory.getValidatedProperties/getJDBCOptions require the URL and table. Nothing on the path adds them.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C4"
+            ],
+            "claim": "With the JDBC catalog as current catalog and the blink planner, a SQL query using a function that is not a module function (e.g. TUMBLE, which exists only in FlinkSqlOperatorTable) makes FunctionCatalog call catalog.getFunction. AbstractJDBCCatalog.getFunction throws UnsupportedOperationException instead of FunctionNotExistException (functionExists also throws instead of returning false), so the query fails instead of falling through to the next operator table.",
+            "reason": "FunctionCatalogOperatorTable is first in the chain (PlannerContext:322-327) and calls lookupFunction. resolveAmbiguousFunctionReference falls through to resolvePreciseFunctionReference, which catches only FunctionNotExistException. TUMBLE is not in BuiltInFunctionDefinitions.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C5",
+              "statements-C3"
+            ],
+            "claim": "Referencing a public-schema table without its schema through the public JDBCCatalog, e.g. ObjectPath(\"postgres\",\"t1\"): JDBCCatalog.tableExists checks listTables(db).contains(\"t1\"), but the list holds \"public.t1\", so it returns false. CatalogManager then reports the table as missing, although PostgresCatalog.tableExists and getTable accept the same name. The wrapper should delegate to internal.tableExists.",
+            "reason": "Visible in the diff, and CatalogManager.getPermanentTable:336 gates getTable on tableExists.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "claim": "Constructing the catalog with baseUrl \"jdbc:postgresql://localhost:5432\" (no trailing slash, explicitly accepted by validateJDBCUrl and its test): AbstractJDBCCatalog appends the slash to this.baseUrl but builds defaultUrl from the raw constructor parameter, giving \"jdbc:postgresql://localhost:5432postgres\". open() and listDatabases() fail, and with them all table lookups.",
+            "reason": "Proven by the two adjacent constructor assignments; the input form is documented as supported.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C6",
+              "statements-C7"
+            ],
+            "claim": "For a Postgres table or schema with a mixed-case, reserved or otherwise quoted name (e.g. \"MyTable\", \"order\"), listTables and tableExists report it. PostgresCatalog.getTable then runs String.format(\"SELECT * FROM %s;\", pgPath.getFullPath()) with unquoted identifiers, so Postgres folds the name to lower case or hits a syntax error. getTable throws CatalogException, or silently returns the schema of a different lower-case table if one exists.",
+            "reason": "getFullPath is a plain \"%s.%s\" with no quoting, while names come verbatim from information_schema. Folding of unquoted identifiers is standard Postgres behavior.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C7",
+              "statements-C6"
+            ],
+            "claim": "getTable on a Postgres table with a `numeric` or `numeric[]` column declared without precision (or with precision above 38): PostgresCatalog.fromJDBCType passes ResultSetMetaData.getPrecision/getScale straight to DataTypes.DECIMAL, which accepts only precision 1..38. If the driver reports 0 for the unconstrained type, DECIMAL(0,0) throws and the whole table cannot be loaded.",
+            "reason": "DecimalType's 1..38 bound is confirmed, but the value pgjdbc reports for unconstrained numeric is library behavior nobody has read.",
+            "route": "verify",
+            "question": "What do getPrecision and getScale of pgjdbc 42.2.10's result set metadata return for a numeric or numeric[] column declared without precision?"
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C5"
+            ],
+            "claim": "getTable on a Postgres table with a serial or bigserial column (e.g. `id serial PRIMARY KEY`): PostgresCatalog.fromJDBCType switches on ResultSetMetaData.getColumnTypeName and handles only int2/int4/int8 for integers. If the driver reports \"serial\"/\"bigserial\" for auto-increment columns, the default branch throws UnsupportedOperationException, wrapped in CatalogException, and the table cannot be loaded.",
+            "reason": "The switch has no serial cases, but the driver's returned type name is library behavior nobody has read.",
+            "route": "verify",
+            "question": "Which type name does pgjdbc 42.2.10's getColumnTypeName return for serial and bigserial columns in the metadata of a prepared SELECT?"
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "claim": "Connecting as a non-superuser role that can read tables in a schema it does not own (e.g. public owned by postgres): PostgresCatalog.listTables enumerates schemas from information_schema.schemata. If that view hides schemas the role does not own, their tables are missing from listTables, tableExists returns false and getTable throws TableNotExistException for readable tables.",
+            "reason": "Depends on the PostgreSQL view definition, which is not in the repo. The test connects only as superuser.",
+            "route": "verify",
+            "question": "In PostgreSQL versions supported in 2020 (9.5 to 12), does information_schema.schemata list a schema to a role that has USAGE on it but does not own it?"
+          },
+          {
+            "ids": [
+              "runtime-C8",
+              "statements-C8"
+            ],
+            "claim": "For a Postgres `time` or `time(6)` column holding fractional seconds, PostgresCatalog.fromJDBCType returns DataTypes.TIME() (precision 0) and ignores the column's scale, likewise for time[]. The declared Flink type has no fractional seconds, which may lose them when values are read or written.",
+            "reason": "DataTypes.TIME() is documented as having no fractional seconds, but whether the declared precision changes any value relative to what the JDBC connector and planners support was not traced.",
+            "route": "verify",
+            "question": "In the JDBC connector and the planners at this commit, does declaring a time column TIME(0) rather than TIME(p) change the values a query reads or writes?"
+          },
+          {
+            "ids": [
+              "runtime-C9"
+            ],
+            "claim": "A baseUrl such as \"jdbc:postgresql://host:5432?ssl=true\" passes JDBCCatalogUtils.validateJDBCUrl, and the database name is then appended after the query parameter, giving a malformed URL.",
+            "reason": "Hypothetical misuse: the documented format is a bare host:port base URL with optional trailing slash. Stricter validation would be generic hardening.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C10"
+            ],
+            "claim": "When the Postgres driver is visible only to a user classloader and DriverManager is already initialized, AbstractJDBCCatalog.open() calls DriverManager.getConnection without loading the driver class and may fail with \"No suitable driver\".",
+            "reason": "Speculative rare setup that would fail immediately at open() with a clear error and has an easy workaround (driver in lib or loaded beforehand).",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C9"
+            ],
+            "claim": "PostgresCatalog maps timestamptz to TIMESTAMP_WITH_LOCAL_TIME_ZONE, which PostgresDialect.unsupportedTypes rejects, so a table with such a column would fail validation in the JDBC connector.",
+            "reason": "The restriction is an existing limitation of the shared dialect, not changed here, and yields a clear ValidationException. The catalog's mapping is the faithful one, and the path is not reachable while catalog tables lack connector properties.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 7850,
+        "cache_read_input_tokens": 292586,
+        "cache_creation_input_tokens": 68419,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 7850,
+            "cacheReadInputTokens": 292586,
+            "cacheCreationInputTokens": 68419,
+            "webSearchRequests": 0,
+            "costUSD": 0.7629092,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1772,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 68419,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7629092,
+        "estimated_cost_usd": null,
+        "duration_s": 60.682
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "proof": "PostgresCatalog.java:238 reads `int precision = metadata.getPrecision(colIndex)`. Lines 269-273 pass it unchecked to `DataTypes.DECIMAL(precision, metadata.getScale(colIndex))`, for both `numeric` and `_numeric`. DecimalType.java:43-45 sets MIN_PRECISION = 1 and MAX_PRECISION = 38, and line 67 (`if (precision < MIN_PRECISION || precision > MAX_PRECISION)`) rejects anything else. The call path is getTable (line 186) -> fromJDBCType. The catch at 196-198 turns the exception into `CatalogException(\"Failed getting table ...\")`, so one such column makes the whole table unloadable. There is no guard on this path.\n\nDriver behavior: the 42.2.10 jar (pom.xml:39) is not in the local Maven repository, so this part comes from knowledge of the pgjdbc source, not from code read or run here. PgResultSetMetaData.getPrecision delegates to TypeInfoCache.getPrecision(oid, typmod). That maps an array oid to its base oid and, for Oid.NUMERIC, returns 0 when typmod == -1, otherwise the declared precision. getScale also returns 0 for typmod == -1. Unconstrained numeric and numeric[] therefore give DECIMAL(0, 0).\n\nThe declared-precision case does not depend on the typmod -1 behavior: numeric(50,2) reports 50, which is above 38. JDBCDialects.java:321 itself records that Postgres allows precision up to 1000. The tests cover only numeric(10, 5) (PostgresCatalogITCase.java:273-274).",
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "getTable fails for tables with a numeric column without precision or with precision above 38",
+        "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+        "line": 270,
+        "failure": "A Postgres column declared as plain `numeric` or `numeric[]`, which is common, has no type modifier, and pgjdbc reports precision 0 and scale 0 for it. `fromJDBCType` passes these values straight to `DataTypes.DECIMAL`, which accepts only precision 1 to 38, so `DECIMAL(0, 0)` throws a ValidationException. `getTable` then fails with \"Failed getting table ...\", and the whole table is unusable through the catalog, even for queries that do not read that column. A declared precision above 38, such as `numeric(50, 2)`, fails the same way.",
+        "fix": "In both numeric cases, map a reported precision of 0 to a bounded default such as `DECIMAL(DecimalType.MAX_PRECISION, 18)`. For a precision above 38, either apply a documented fallback or throw an error that names the column and the limit. Add `numeric` and `numeric[]` columns without precision to PostgresCatalogITCase.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 2853,
+        "cache_read_input_tokens": 75002,
+        "cache_creation_input_tokens": 16482,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 2853,
+            "cacheReadInputTokens": 75002,
+            "cacheCreationInputTokens": 16482,
+            "webSearchRequests": 0,
+            "costUSD": 0.2039404,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 534,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 16482,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2039404,
+        "estimated_cost_usd": null,
+        "duration_s": 23.033
+      }
+    },
+    {
+      "name": "verify-2",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "getTable fails for Postgres tables with serial or bigserial columns",
+        "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+        "line": 253,
+        "proof": "Checkout: getTable (PostgresCatalog.java:176-187) prepares `SELECT * FROM <table>;`, takes ps.getMetaData() and calls fromJDBCType for every column. fromJDBCType switches on the raw metadata.getColumnTypeName(colIndex) (line 236). Its only scalar integer cases are \"int2\" (249), \"int4\" (253) and \"int8\" (257). Nothing normalizes the name first. The default branch (304-306) throws UnsupportedOperationException, and the catch at 196-198 wraps it in CatalogException, so the whole table fails to load.\n\nDriver: pom.xml:39 pins pgjdbc 42.2.10. Its org.postgresql.jdbc.PgResultSetMetaData.getColumnTypeName is:\n`String type = getPGType(column); if (isAutoIncrement(column)) { if (\"int4\".equals(type)) return \"serial\"; else if (\"int8\".equals(type)) return \"bigserial\"; } return type;`\nisAutoIncrement is resolved by fetchFieldMetaData, which looks up the base table column by table OID and attribute number and checks for a nextval( default. A prepared `SELECT *` carries those OIDs, so serial columns are detected.\n\nLimits: the driver code is quoted from knowledge of pgjdbc. No driver jar or source was found under ~/.m2 or ~/.gradle, and nothing was executed. No test in the flink-jdbc module mentions serial or bigserial.",
+        "failure": "Calling getTable on a table such as `CREATE TABLE u (id serial PRIMARY KEY, name text)` fails. For auto-increment int4 and int8 columns, pgjdbc's getColumnTypeName returns \"serial\" and \"bigserial\" instead of \"int4\" and \"int8\". fromJDBCType has no case for either name, so it throws \"Doesn't support Postgres type 'serial' yet\", wrapped in a CatalogException. Any table with such a column, a very common primary key style, cannot be read through the catalog.",
+        "fix": "Add `case \"serial\":` next to PG_INTEGER returning DataTypes.INT(), and `case \"bigserial\":` next to PG_BIGINT returning DataTypes.BIGINT(). Also map \"smallserial\" to SMALLINT for newer drivers, and add a table with serial and bigserial columns to PostgresCatalogITCase.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 2853,
+        "cache_read_input_tokens": 105562,
+        "cache_creation_input_tokens": 14722,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 2853,
+            "cacheReadInputTokens": 105562,
+            "cacheCreationInputTokens": 14722,
+            "webSearchRequests": 0,
+            "costUSD": 0.1959804,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 562,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 14722,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.1959804,
+        "estimated_cost_usd": null,
+        "duration_s": 23.881
+      }
+    },
+    {
+      "name": "verify-3",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "refuted",
+        "worth_reporting": false,
+        "severity": "MINOR",
+        "title": "Schemas owned by another role are not hidden in supported PostgreSQL versions",
+        "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+        "line": 126,
+        "proof": "PostgresCatalog.java:126 runs `SELECT schema_name FROM information_schema.schemata;`, and tableExists (line 315) and getTable (line 168) depend on the result. The claim therefore rests entirely on how PostgreSQL defines that view.\n\nThe owner-only filter `pg_has_role(n.nspowner, 'USAGE')` is the old definition, used up to 9.3. The change \"Show schemas in information_schema.schemata that the current has access to\" (January 2014, released in 9.4) extended it to: `WHERE n.nspowner = u.oid AND (pg_has_role(n.nspowner, 'USAGE') OR has_schema_privilege(n.oid, 'CREATE, USAGE'))`. The documentation for later versions says the view contains schemas the current user has access to \"by way of being the owner or having some privilege\".\n\nIn 9.5 to 12, the `has_schema_privilege(n.oid, 'CREATE, USAGE')` branch therefore lists any schema on which the role has USAGE. Reading a table by its qualified name already requires USAGE on its schema, so a schema with readable tables is always listed. `public` also grants USAGE to PUBLIC by default. The table query at lines 142-147 uses information_schema.tables, which includes tables on which the role has SELECT. The specialist's statement that the owner-only rule holds \"at least up to 14\" is wrong.\n\nSource note: the view definition is from my knowledge of PostgreSQL's information_schema.sql. It is not in this checkout, and I could not run a server to test it.",
+        "failure": "",
+        "fix": "",
+        "also_found": [
+          {
+            "severity": "MAJOR",
+            "title": "defaultUrl ignores the normalized base URL, so the documented URL without a trailing slash fails",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 85,
+            "failure": "JDBCCatalogUtils.java:31 documents \"jdbc:postgresql://localhost:5432\" as a valid base URL, and validateJDBCUrl accepts it (JDBCCatalogUtilsTest.java:36). Line 84 adds the missing slash only to this.baseUrl, while line 85 builds defaultUrl from the raw constructor parameter. The result is \"jdbc:postgresql://localhost:5432postgres\". open() (line 91) and listDatabases() (PostgresCatalog.java:87) connect with that malformed URL, so the catalog always fails to open for this documented form.",
+            "fix": "Use the normalized field: `this.defaultUrl = this.baseUrl + defaultDatabase;`"
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 3466,
+        "cache_read_input_tokens": 106204,
+        "cache_creation_input_tokens": 26112,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 3466,
+            "cacheReadInputTokens": 106204,
+            "cacheCreationInputTokens": 26112,
+            "webSearchRequests": 0,
+            "costUSD": 0.2994888,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1155,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 26112,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2994888,
+        "estimated_cost_usd": null,
+        "duration_s": 28.134
+      }
+    },
+    {
+      "name": "verify-4",
+      "model": "claude-opus-5-6",
+      "output": {
+        "proof": "The mapping itself is as described: PostgresCatalog.fromJDBCType returns DataTypes.TIME(), which is precision 0. That declaration does not change any value at this commit, and TIME(p) with p>0 would not work here.\n\n1. **The connector ignores the precision.** JdbcTypeUtil.java:126-127 bridges every TIME column to java.sql.Time. JDBCInputFormat.java:296 reads it with resultSet.getObject, and JDBCLookupFunction reads it through JDBCUtils.java:198 (getTime). Writes use setTime (JDBCUtils.java:116). None of these look at the declared precision. java.sql.Time carries milliseconds at most, so microseconds are dropped by that class whatever the catalog declares.\n\n2. **The Blink runtime does not truncate to precision 0.** DataFormatConverters.java:120 maps TIME(0) with Time.class to TimeConverter, which calls SqlDateTimeUtils.timeToInternal (lines 189-192). That returns `(int)(ts % MILLIS_PER_DAY)`, so milliseconds are kept. internalToTime (165-168) restores them.\n\n3. **The Blink planner discards the precision anyway.** FlinkTypeFactory.scala:77 does `case TIME_WITHOUT_TIME_ZONE => createSqlType(TIME)` without a precision. Lines 437-443 always convert back to `new TimeType()`, with the comment \"blink runner support precision 3, but for consistent with flink runner, we set to 0\". This also covers array elements, because the ARRAY case at 106-108 recurses into the same method.\n\n4. **Declaring TIME(6) would break the source.** JDBCTableSource calls fromDataTypeToLegacyInfo(producedDataType). In LegacyTypeInfoDataTypeConverter, only TIME(0) bridged to java.sql.Time is mapped (line 110). The relaxed-precision branch at 228-231 accepts only LocalTime, so TIME(6) with Time.class falls through to the TableException at line 259. DataFormatConverters has the same limit: only TIME() is registered (120-123), and the switch has no TIME case, so it reaches the default throw at 284.\n\nThe legacy planner works on SqlTimeTypeInfo.TIME, which has no precision. TIME(0) is therefore the only TIME declaration the scalar JDBC path supports, and it changes no value that is read or written.",
+        "verdict": "refuted",
+        "worth_reporting": false,
+        "severity": "MINOR",
+        "title": "Postgres time(p) columns are declared TIME(0)",
+        "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+        "line": 294,
+        "failure": "",
+        "fix": "",
+        "also_found": [
+          {
+            "severity": "MAJOR",
+            "title": "defaultUrl is built from the raw baseUrl, so the documented URL without a trailing slash fails",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 85,
+            "failure": "JDBCCatalogUtils.validateJDBCUrl documents and accepts \"jdbc:postgresql://localhost:5432\" without a trailing slash, and JDBCCatalogUtilsTest covers that form. Line 84 adds the missing slash only to the field this.baseUrl, while line 85 concatenates the constructor parameter baseUrl with defaultDatabase. The result is \"jdbc:postgresql://localhost:5432postgres\", which is not a valid URL. open() and listDatabases() both connect with defaultUrl, so the catalog cannot be opened with this supported URL form.",
+            "fix": "Use the normalized field: this.defaultUrl = this.baseUrl + defaultDatabase;"
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 8315,
+        "cache_read_input_tokens": 385008,
+        "cache_creation_input_tokens": 99587,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 8315,
+            "cacheReadInputTokens": 385008,
+            "cacheCreationInputTokens": 99587,
+            "webSearchRequests": 0,
+            "costUSD": 1.0400536,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 939,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 99587,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0400536,
+        "estimated_cost_usd": null,
+        "duration_s": 61.755
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "getTable returns tables without connector properties, so no catalog table can be read or written",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 193,
+            "failure": "Any SELECT from or INSERT INTO a table of a registered PostgresCatalog/JDBCCatalog fails. getTable returns `new CatalogTableImpl(tableSchema, new HashMap<>(), \"\")` with no connector.url, connector.table, username or password. AbstractJDBCCatalog.getTableFactory returns a JDBCTableSourceSinkFactory, which the planner calls directly with those empty properties (CatalogSourceTable.scala:153-159, PlannerBase.scala:299-300). The factory's getValidatedProperties/getJDBCOptions require the URL and table, and nothing on the path adds them, so validation fails.",
+            "fix": "Populate the table properties in getTable: connector type, connector.url (baseUrl + database name), connector.table (the resolved schema and table), connector.username and connector.password, plus any others the factory requires. Alternatively, return a catalog-specific table factory that injects them. Add an ITCase that runs a SELECT and an INSERT through the registered catalog."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "defaultUrl is built from the raw baseUrl, so the documented URL without a trailing slash fails",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 85,
+            "failure": "With baseUrl \"jdbc:postgresql://localhost:5432\", a form that validateJDBCUrl documents and accepts and JDBCCatalogUtilsTest covers, line 84 adds the missing slash only to the field this.baseUrl. Line 85 concatenates the raw constructor parameter, giving \"jdbc:postgresql://localhost:5432postgres\". open() and listDatabases() connect with this malformed URL and fail, and all table lookups fail with them.",
+            "fix": "Use the normalized field: `this.defaultUrl = this.baseUrl + defaultDatabase;`. Add a test that constructs the catalog without a trailing slash."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "getFunction and functionExists throw UnsupportedOperationException, which breaks function resolution",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/AbstractJDBCCatalog.java",
+            "line": 213,
+            "failure": "With the JDBC catalog as current catalog and the blink planner, a SQL query that uses a function which is not a module function (e.g. TUMBLE, which exists only in FlinkSqlOperatorTable) makes FunctionCatalog call catalog.getFunction. FunctionCatalogOperatorTable is first in the operator table chain, and resolvePreciseFunctionReference catches only FunctionNotExistException. The UnsupportedOperationException therefore escapes and the query fails instead of falling through to the next operator table. functionExists likewise throws instead of returning false.",
+            "fix": "Make getFunction throw `new FunctionNotExistException(getName(), functionPath)` and make functionExists return false."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "JDBCCatalog.tableExists returns false for public-schema tables referenced without a schema",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/JDBCCatalog.java",
+            "line": 79,
+            "failure": "For ObjectPath(\"postgres\", \"t1\"), JDBCCatalog.tableExists checks `listTables(db).contains(\"t1\")`, but the list holds schema-qualified names such as \"public.t1\", so it returns false. CatalogManager.getPermanentTable calls getTable only if tableExists is true, so it reports the table as missing. PostgresCatalog.tableExists and getTable accept the same name because they normalize it through PostgresTablePath.",
+            "fix": "Delegate to the wrapped catalog: `return internal.tableExists(tablePath);`. Test the unqualified name through JDBCCatalog."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "getTable does not quote identifiers, so mixed-case or reserved table and schema names fail or resolve to the wrong table",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 177,
+            "failure": "For a Postgres table or schema whose name needs quoting (e.g. \"MyTable\" or \"order\"), listTables and tableExists report it because names come verbatim from information_schema. getTable then runs `SELECT * FROM %s;` with the unquoted `schema.table` from getFullPath(). Postgres folds the name to lower case or reports a syntax error, so getTable throws CatalogException. If a table with the lower-case name exists, getTable silently returns that table's schema instead.",
+            "fix": "Quote the schema and table names separately in the query, doubling embedded double quotes (e.g. `\"schema\".\"table\"`). Keep the unquoted getFullPath() for comparison with listTables. Add tests with mixed-case and reserved names."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "getTable fails for tables with a numeric column without precision or with precision above 38",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 270,
+            "failure": "A Postgres column declared as plain `numeric` or `numeric[]` has no type modifier, and pgjdbc reports precision 0 and scale 0 for it. fromJDBCType passes these values straight to DataTypes.DECIMAL (lines 270 and 273), which accepts only precision 1 to 38, so DECIMAL(0, 0) throws a ValidationException. getTable then fails with \"Failed getting table ...\", and the whole table is unusable through the catalog, even for queries that do not read that column. A declared precision above 38, such as `numeric(50, 2)`, fails the same way.",
+            "fix": "In both numeric cases, map a reported precision of 0 to a bounded default such as `DECIMAL(DecimalType.MAX_PRECISION, 18)`. For a precision above 38, either apply a documented fallback or throw an error that names the column and the limit. Add `numeric` and `numeric[]` columns without precision to PostgresCatalogITCase."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "getTable fails for Postgres tables with serial or bigserial columns",
+            "file": "flink-connectors/flink-jdbc/src/main/java/org/apache/flink/api/java/io/jdbc/catalog/PostgresCatalog.java",
+            "line": 253,
+            "failure": "Calling getTable on a table such as `CREATE TABLE u (id serial PRIMARY KEY, name text)` fails. For auto-increment int4 and int8 columns, pgjdbc's getColumnTypeName returns \"serial\" and \"bigserial\" instead of \"int4\" and \"int8\". fromJDBCType has no case for either name, so the default branch throws \"Doesn't support Postgres type 'serial' yet\", wrapped in a CatalogException. Any table with such a column, a very common primary key style, cannot be read through the catalog.",
+            "fix": "Add `case \"serial\":` next to PG_INTEGER returning DataTypes.INT(), and `case \"bigserial\":` next to PG_BIGINT returning DataTypes.BIGINT(). Also map \"smallserial\" to SMALLINT for newer drivers, and add a table with serial and bigserial columns to PostgresCatalogITCase."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 2982,
+        "cache_read_input_tokens": 50011,
+        "cache_creation_input_tokens": 21169,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 2982,
+            "cacheReadInputTokens": 50011,
+            "cacheCreationInputTokens": 21169,
+            "webSearchRequests": 0,
+            "costUSD": 0.23901019999999998,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 44,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 21169,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.23901019999999998,
+        "estimated_cost_usd": null,
+        "duration_s": 21.53
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T18:37:17.027847+00:00"
+}

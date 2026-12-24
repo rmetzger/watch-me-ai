@@ -1,0 +1,895 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18583",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "ccd2d531d1cb577113d5021efd6277031eeef9d1",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Index name is used as the document id when there is no primary key\n`flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java:222`\n\n- **Failure:** For an `elasticsearch-6` table without a PRIMARY KEY, `KeyExtractor` returns null and `RowElasticsearchSinkFunction.processUpsert` calls `createIndexRequest`, which builds `new IndexRequest(index, docType, index)`. The third constructor argument is the document id, so every row written to an index gets the same id and overwrites the previous one. A plain append-only INSERT of N rows silently leaves one document per index. `testWritingDocumentsNoPrimaryKey` misses this because it inserts only one row. The ES7 sink (`.id(key)`) and the legacy `Elasticsearch6UpsertTableSink` (no id) are correct.\n- **Fix:** Use `new IndexRequest(index, docType)` (or pass `key` as the id, which is null here) so Elasticsearch generates the id. Make `testWritingDocumentsNoPrimaryKey` insert at least two rows and check the hit count.\n\n## 2. [MAJOR] 'sink.bulk-flush.max-size' validation compares mebibytes to a byte count and rejects all normal values\n`flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSinkFactory.java:120`\n\n- **Failure:** Setting `'sink.bulk-flush.max-size'` to a normal value such as `'2mb'` or `'10mb'` makes table creation fail with a ValidationException saying it must be at least 1mb. `ElasticsearchConfiguration.getBulkFlushMaxSize()` already returns mebibytes (`MemorySize::getMebiBytes`), but the factory requires `maxSize >= 1024 * 1024` as if it were bytes. Only values of at least 1 TiB pass, so the option is unusable.\n- **Fix:** Compare in mebibytes (`maxSize >= 1`), or validate `originalConfiguration.get(BULK_FLASH_MAX_SIZE_OPTION).getBytes()` against `1024 * 1024`. Add a factory test that accepts a value such as `'2mb'`.\n\n## 3. [MAJOR] Date-formatted dynamic index fails with a NullPointerException because IndexGenerator.open() is never called\n`flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java:117`\n\n- **Failure:** With `'index'='logs-{ts|yyyy-MM-dd}'` on an `elasticsearch-6` table, the first record with a non-null `ts` fails with a NullPointerException, and again after each restart. `ElasticsearchSinkBase.open()` calls the sink function's `open()`, but the `RowElasticsearchSinkFunction` wired up here does not override that default no-op. `IndexGenerator.open()` is therefore never called, and the transient `dateTimeFormatter` in `AbstractTimeIndexGenerator` is still null when `generate()` uses it. The legacy sink function forwards `open()`. The documented dynamic index feature is broken in the new connector.\n- **Fix:** Override `open()` in `RowElasticsearchSinkFunction` and call `indexGenerator.open()`. Add a test that writes through the new sink with a date-formatted dynamic index.\n\n## 4. [MAJOR] Updating queries are accepted for tables without a primary key\n`flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java:101`\n\n- **Failure:** `INSERT INTO` an `elasticsearch-6` table without a PRIMARY KEY is accepted for an updating query such as `SELECT a, COUNT(*) FROM t GROUP BY a`. `getChangelogMode` drops only UPDATE_BEFORE and keeps UPDATE_AFTER and DELETE whatever the schema is, `validatePrimaryKey` accepts a missing key, and the planner has no other key check for `DynamicTableSink`. At runtime the key is null, so UPDATE_AFTER rows are written as plain index requests that do not update the row they belong to, and the index silently holds wrong results. A DELETE row builds `new DeleteRequest(index, docType, null)`, which the client should reject, failing the job with the default failure handler. The legacy upsert sink rejected such queries at planning time.\n- **Fix:** In `getChangelogMode`, return `ChangelogMode.insertOnly()` when `schema.getPrimaryKey()` is empty, so the planner rejects updating queries. The ES7 sink needs the same change.\n\n## 5. [MAJOR] 'connection.max-retry-timeout' is accepted but silently ignored\n`flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java:139`\n\n- **Failure:** `Elasticsearch6DynamicSinkFactory` lists `CONNECTION_MAX_RETRY_TIMEOUT_OPTION` in its optional options, so setting `'connection.max-retry-timeout'` passes validation. `ElasticsearchConfiguration` has no accessor for it, and `DefaultRestClientFactory` sets only the path prefix. The REST client silently keeps its default max retry timeout, although the ES6 client supports `setMaxRetryTimeoutMillis` and the legacy ES6 sink calls it.\n- **Fix:** Add an accessor for the option to the configuration, pass the value to `DefaultRestClientFactory`, and call `restClientBuilder.setMaxRetryTimeoutMillis(...)` when it is set. Install the factory when either the path prefix or the timeout is configured, and include the timeout in its `equals`/`hashCode`.\n\n## 6. [MAJOR] Documented failure handler value 'retry_rejected' is rejected\n`flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/ElasticsearchConfiguration.java:65`\n\n- **Failure:** Setting `'failure-handler'='retry_rejected'` on an `elasticsearch-6` table, exactly as the description of `ElasticsearchOptions.FAILURE_HANDLER_OPTION` instructs, makes table creation fail with ValidationException \"Could not instantiate the failure handler class: retry_rejected\". `getFailureHandler()` matches only `\"RETRY-REJECTED\"` (hyphen), so the documented underscore value falls through to `Class.forName`. The base code is older than this commit, but the new ES6 factory calls this method during validation (`Elasticsearch6DynamicSinkFactory.java:107`) and so exposes the problem.\n- **Fix:** Make the switch and the option description agree: match `\"RETRY_REJECTED\"` (optionally keeping the hyphenated form as an alias), or change the documentation to `retry-rejected`. Add a test that uses the documented value.\n\n## 7. [MINOR] ES6 sink reports itself as \"Elasticsearch7\"\n`flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java:159`\n\n- **Failure:** `Elasticsearch6DynamicSink.asSummaryString()` returns `\"Elasticsearch7\"`, copied from the ES7 sink. Any output that uses the sink's summary string names the wrong connector version for an `elasticsearch-6` table. The nested `Elasticsearch7RequestFactory` class has the same copy-paste name.\n- **Fix:** Return `\"Elasticsearch6\"` and rename the nested class to `Elasticsearch6RequestFactory`.",
+  "review_usage": {
+    "input_tokens": 64,
+    "output_tokens": 49631,
+    "cache_read_input_tokens": 1662746,
+    "cache_creation_input_tokens": 345007,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 40,
+        "outputTokens": 32291,
+        "cacheReadInputTokens": 1206001,
+        "cacheCreationInputTokens": 223353,
+        "webSearchRequests": 0,
+        "costUSD": 1.3370020999999999,
+        "thinkingTokens": 11057,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 223353
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 24,
+        "outputTokens": 17340,
+        "cacheReadInputTokens": 456745,
+        "cacheCreationInputTokens": 121654,
+        "webSearchRequests": 0,
+        "costUSD": 1.411477,
+        "thinkingTokens": 1885,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 121654
+      }
+    },
+    "reported_cost_usd": 2.7484791,
+    "estimated_cost_usd": null,
+    "duration_s": 207.316
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`createIndexRequest`, which builds `new IndexRequest(index, docType, index)`. The third constructor argument is the document id, so every row written to an index gets the same id and overwrites the previous one.",
+    "reasoning": "Finding #1 identifies the exact root cause: the index name is passed as the document id in createIndexRequest instead of the key. It also describes the same effect (rows overwrite each other, leaving one document per index) on the append-only, no-primary-key path.\n\nThere are seven distinct findings. Findings 1–6 describe concrete functional defects with plausible mechanisms. These were judged from the review text only and not verified against code. Finding 7 is a minor copy-paste naming issue in the summary string and class name; it is cosmetic, so it is counted as noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 424,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3986,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 424,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3986,
+          "webSearchRequests": 0,
+          "costUSD": 0.0204661,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3986,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0204661,
+      "estimated_cost_usd": null,
+      "duration_s": 3.309
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "605afb06a97f",
+  "scoring_hash": "c97100a59643",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-connector-elasticsearch6/pom.xml (test dependency, surefire forkCount)",
+            "checked": "Only a test-scope planner dependency and a surefire setting. The sql-connector shade config bundles a single Factory services file, so discovery is kept."
+          },
+          {
+            "location": "Elasticsearch6Configuration constructor and getHosts",
+            "checked": "Compared with the base class and the legacy sink. HOSTS_OPTION is a required list option, parsed and passed to the builder."
+          },
+          {
+            "location": "Elasticsearch6Configuration.validateAndParseHostsString",
+            "checked": "A missing port is rejected, and the ValidationException is re-wrapped with the same type. HttpHost.create supplies a default scheme."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink constructors and builder provider",
+            "checked": "Argument order matches the callers and the ES7 sibling."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink.getChangelogMode",
+            "checked": "Same as ES7: drops UPDATE_BEFORE. It does not account for a missing primary key."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink.getSinkRuntimeProvider",
+            "checked": "Traced each option to the builder. document-type is passed through. max-retry-timeout is never applied."
+          },
+          {
+            "location": "copy / asSummaryString",
+            "checked": "Returning this is safe for an immutable sink. The summary string names Elasticsearch 7."
+          },
+          {
+            "location": "DefaultRestClientFactory",
+            "checked": "Compared with the legacy ES6 factory: path prefix is applied, max retry timeout is missing."
+          },
+          {
+            "location": "RequestFactory.createUpdateRequest / createDeleteRequest",
+            "checked": "Argument order (index, docType, key) matches the legacy ES6 factory."
+          },
+          {
+            "location": "RequestFactory.createIndexRequest",
+            "checked": "The document id argument is wrong: the index name is used."
+          },
+          {
+            "location": "equals / hashCode",
+            "checked": "Cover format, schema, config and builderProvider. No field is missing."
+          },
+          {
+            "location": "Elasticsearch6DynamicSinkFactory.createDynamicTableSink",
+            "checked": "Order of primary key validation, format discovery, helper.validate and physical schema (which keeps the primary key) matches ES7."
+          },
+          {
+            "location": "Factory.validate",
+            "checked": "Checked units of each bound against the accessors. The max-size bound is in the wrong unit."
+          },
+          {
+            "location": "factoryIdentifier / requiredOptions / optionalOptions",
+            "checked": "Identifier is distinct. Each declared option was followed to its consumer."
+          },
+          {
+            "location": "META-INF/services/org.apache.flink.table.factories.Factory",
+            "checked": "Class name matches the new factory."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Append writes use the index name as document id, so records overwrite each other",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 218,
+            "trigger": "A table with connector 'elasticsearch-6' and no PRIMARY KEY, receiving two or more rows for the same index.",
+            "wrong_behavior": "Every IndexRequest has id equal to the index name, so each row replaces the previous one. Only one document per index and type survives, which is silent data loss.",
+            "evidence": "Line 218: `new IndexRequest(index, docType, index)`. RowElasticsearchSinkFunction.java:101-108 takes this path when the key is null. The legacy Elasticsearch6UpsertTableSink.java:260 uses `new IndexRequest(index, docType)` (auto id). ES7 uses `.id(key)` with a null key. The ITCase writes only one row, so it cannot catch this.",
+            "confidence": 0.99
+          },
+          {
+            "title": "sink.bulk-flush.max-size validation compares MiB against a byte threshold",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSinkFactory.java",
+            "line": 123,
+            "trigger": "Any realistic value, for example 'sink.bulk-flush.max-size'='2mb' or '10mb'.",
+            "wrong_behavior": "Table creation fails with ValidationException \"must be at least 1mb\". The option is unusable through the factory.",
+            "evidence": "ElasticsearchConfiguration.java:88-90 maps the value with MemorySize::getMebiBytes, which is bytes >> 20 (MemorySize.java:109-111). The factory then requires maxSize >= 1024 * 1024, that is at least 1 TiB. Elasticsearch7DynamicSinkFactory.java:119 has the same check. Elasticsearch6DynamicSinkTest builds the config directly and bypasses this validation.",
+            "confidence": 0.98
+          },
+          {
+            "title": "connection.max-retry-timeout is accepted but silently ignored on ES6",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 141,
+            "trigger": "Setting 'connection.max-retry-timeout'='60s' on an elasticsearch-6 table.",
+            "wrong_behavior": "Validation passes, but the REST client keeps its default max retry timeout.",
+            "evidence": "The factory lists CONNECTION_MAX_RETRY_TIMEOUT_OPTION as optional. ElasticsearchConfiguration has no accessor for it, and DefaultRestClientFactory (Elasticsearch6DynamicSink.java:166-181) sets only the path prefix. The legacy ES6 sink calls restClientBuilder.setMaxRetryTimeoutMillis (Elasticsearch6UpsertTableSink.java:207-213).",
+            "confidence": 0.97
+          },
+          {
+            "title": "Changelog input is accepted without a primary key, producing deletes with a null id",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 100,
+            "trigger": "INSERT INTO an elasticsearch-6 table without PRIMARY KEY from a query that emits updates or deletes, such as a non-windowed GROUP BY with retraction.",
+            "wrong_behavior": "The planner is told DELETE and UPDATE_AFTER are supported. A DELETE builds DeleteRequest(index, docType, null), which fails at runtime, and UPDATE_AFTER rows are written as new appends instead of updating.",
+            "evidence": "getChangelogMode (lines 100-108) keeps every kind except UPDATE_BEFORE regardless of the schema. KeyExtractor.java:109 returns null without a primary key. RowElasticsearchSinkFunction.java:112-118 passes that null to createDeleteRequest. I did not verify that the planner adds no other primary key check for this sink. ES7 behaves the same.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Documented failure-handler value 'retry_rejected' is rejected",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/ElasticsearchConfiguration.java",
+            "line": 65,
+            "trigger": "'failure-handler'='retry_rejected' on an elasticsearch-6 table, as the option description instructs.",
+            "wrong_behavior": "The value misses the switch case \"RETRY-REJECTED\", is loaded as a class name, and table creation fails with \"Could not instantiate the failure handler class\".",
+            "evidence": "ElasticsearchOptions.java:76 documents \"retry_rejected\". ElasticsearchConfiguration.java:58-74 matches only RETRY-REJECTED. This base code predates the commit; the new ES6 factory now depends on it.",
+            "confidence": 0.75
+          },
+          {
+            "title": "ES6 sink reports itself as Elasticsearch7",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 157,
+            "trigger": "EXPLAIN or running a job with an elasticsearch-6 sink, wherever asSummaryString is shown.",
+            "wrong_behavior": "The sink is described as \"Elasticsearch7\", which misleads users diagnosing plans.",
+            "evidence": "asSummaryString returns \"Elasticsearch7\" (Elasticsearch6DynamicSink.java, asSummaryString method), copied from the ES7 sibling.",
+            "confidence": 0.7
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "The shaded SQL jar might drop the new Factory service registration",
+            "file": "flink-connectors/flink-sql-connector-elasticsearch6/pom.xml",
+            "line": 105,
+            "reason": "The shade filters exclude only META-INF/services for fasterxml, lucene and elasticsearch. Only the ES6 connector contributes org.apache.flink.table.factories.Factory, so no merge transformer is needed."
+          },
+          {
+            "title": "getPhysicalSchema might lose the primary key, disabling upserts",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/utils/TableSchemaUtils.java",
+            "line": 58,
+            "reason": "getPhysicalSchema copies the primary key onto the new schema (lines 58-60)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9994,
+        "cache_read_input_tokens": 245659,
+        "cache_creation_input_tokens": 65896,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 9994,
+            "cacheReadInputTokens": 245659,
+            "cacheCreationInputTokens": 65896,
+            "webSearchRequests": 0,
+            "costUSD": 0.3881099,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4068,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 65896,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3881099,
+        "estimated_cost_usd": null,
+        "duration_s": 61.952
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-connector-elasticsearch6/pom.xml",
+            "checked": "Only test-scoped planner dependency and surefire forkCount; no production runtime effect."
+          },
+          {
+            "location": "Elasticsearch6Configuration constructor / getHosts / validateAndParseHostsString",
+            "checked": "Pure parsing with no shared state; host list is rebuilt per createSinkFunction call."
+          },
+          {
+            "location": "ElasticsearchConfiguration getters used by the sink (base)",
+            "checked": "Checked bulk-flush size units, the failure handler instantiation per call, and backoff mapping."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink constructors / builderProvider",
+            "checked": "Fields are final; the provider is used only on the planner side and is not shipped to tasks."
+          },
+          {
+            "location": "getChangelogMode",
+            "checked": "Same as the ES7 sibling; UPDATE_BEFORE is dropped, while DELETE passes even without a primary key."
+          },
+          {
+            "location": "getSinkRuntimeProvider lambda",
+            "checked": "Traced sink function open(), serialization, bulk and backoff wiring, flush-on-checkpoint and path prefix; checked ElasticsearchSinkBase open/invoke/snapshot/close."
+          },
+          {
+            "location": "copy / asSummaryString",
+            "checked": "Returning this is safe because the sink is immutable; the summary string is cosmetic."
+          },
+          {
+            "location": "DefaultRestClientFactory",
+            "checked": "Serializable through RestClientFactory, with one final string; configures only the path prefix."
+          },
+          {
+            "location": "Elasticsearch7RequestFactory (update/index/delete)",
+            "checked": "Stateless; checked the id and type arguments against the ES7 sibling and RowElasticsearchSinkFunction."
+          },
+          {
+            "location": "Sink equals / hashCode",
+            "checked": "No runtime or recovery effect."
+          },
+          {
+            "location": "Elasticsearch6DynamicSinkFactory option sets / createDynamicTableSink",
+            "checked": "getPhysicalSchema keeps the primary key; checked that each accepted option is consumed."
+          },
+          {
+            "location": "Factory validate methods / factoryIdentifier / requiredOptions / optionalOptions",
+            "checked": "Checked validation units against the getters."
+          },
+          {
+            "location": "META-INF/services Factory",
+            "checked": "Registers the correct class name."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "IndexRequest uses the index name as the document id",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 225,
+            "trigger": "A table without a PRIMARY KEY receives more than one row for the same index.",
+            "wrong_behavior": "Every IndexRequest has id equal to the index name, so each row overwrites the previous one. Only one document per index survives and the rest of the data is silently lost.",
+            "evidence": "Line 225 is `new IndexRequest(index, docType, index)`, ignoring `key`. KeyExtractor.java:109 returns null without a primary key, and RowElasticsearchSinkFunction.java:102-108 then calls createIndexRequest. The ES7 sibling uses `.id(key)` (Elasticsearch7DynamicSink.java:222-223). The ITCase inserts only one row.",
+            "confidence": 1
+          },
+          {
+            "title": "Formatted dynamic index throws NPE because the index generator is never opened",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/RowElasticsearchSinkFunction.java",
+            "line": 45,
+            "trigger": "An elasticsearch-6 table with a date-formatted index such as 'index'='logs-{ts|yyyy-MM-dd}', on the first record with a non-null ts.",
+            "wrong_behavior": "`dateTimeFormatter` is null, so formatting throws NullPointerException and the job fails, then fails again after every restart.",
+            "evidence": "ElasticsearchSinkBase.java:304 calls elasticsearchSinkFunction.open(). RowElasticsearchSinkFunction does not override the default no-op (ElasticsearchSinkFunction.java:66), so IndexGenerator.open() is never invoked. AbstractTimeIndexGenerator.java:32,40-41 initializes the transient formatter only in open(). IndexGeneratorFactory.java:111 then uses it. The base class is unchanged, but the new ES6 sink (Elasticsearch6DynamicSink.java:121) depends on it.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Bulk-flush max-size validation compares MiB against bytes",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSinkFactory.java",
+            "line": 122,
+            "trigger": "Any realistic value, for example 'sink.bulk-flush.max-size'='2mb', set on an elasticsearch-6 table.",
+            "wrong_behavior": "Planning fails with ValidationException \"must be at least 1mb\". Only values of at least 1048576 MiB (1 TiB) pass, so the option is unusable.",
+            "evidence": "ElasticsearchConfiguration.java:89 maps the value with MemorySize::getMebiBytes (MemorySize.java:109-110, bytes >> 20). The factory then requires `maxSize >= 1024 * 1024`. Elasticsearch6DynamicSinkTest builds the sink directly and bypasses this validation.",
+            "confidence": 1
+          },
+          {
+            "title": "connection.max-retry-timeout is accepted but ignored",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 141,
+            "trigger": "A user sets 'connection.max-retry-timeout'='60s' on an elasticsearch-6 table.",
+            "wrong_behavior": "The option passes validation but is never applied to the REST client, so the client keeps its default retry timeout and slow requests can fail despite the setting.",
+            "evidence": "The option is listed in optionalOptions (Elasticsearch6DynamicSinkFactory.java:76) with no getter or use. DefaultRestClientFactory sets only the path prefix, and it is installed only when a prefix exists. The existing ES6 upsert sink applies it with setMaxRetryTimeoutMillis (Elasticsearch6UpsertTableSink.java:209). The ES7 omission is expected if that client lacks the setter.",
+            "confidence": 0.85
+          },
+          {
+            "title": "DELETE rows on a table without primary key produce a delete with null id",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 101,
+            "trigger": "A retracting or updating query, such as a non-windowed aggregation, writes into an elasticsearch-6 table with no PRIMARY KEY and emits DELETE.",
+            "wrong_behavior": "createDeleteRequest gets a null id, so the request is invalid and the bulk add or execution fails the job. It is not rejected at planning time.",
+            "evidence": "getChangelogMode keeps DELETE regardless of the primary key (lines 101-108). KeyExtractor.java:109 returns null and RowElasticsearchSinkFunction.java:112-118 passes it to the DeleteRequest. The ES7 sibling behaves the same way. The exact point of failure inside the ES client was not verified.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Documented failure-handler value retry_rejected is rejected",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/ElasticsearchConfiguration.java",
+            "line": 65,
+            "trigger": "'failure-handler'='retry_rejected' on an elasticsearch-6 table, as the option description instructs.",
+            "wrong_behavior": "The value matches no case, is treated as a class name, and fails with ValidationException \"Could not instantiate the failure handler class\".",
+            "evidence": "The switch matches only \"RETRY-REJECTED\" (line 65), while ElasticsearchOptions.java:76 documents \"retry_rejected\". The base code is unchanged, but the new ES6 factory exposes it.",
+            "confidence": 0.9
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Primary key lost by getPhysicalSchema, so every row would take the insert path",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSinkFactory.java",
+            "line": 103,
+            "reason": "TableSchemaUtils.getPhysicalSchema (lines 58-60) copies the primary key onto the rebuilt schema."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 9076,
+        "cache_read_input_tokens": 431919,
+        "cache_creation_input_tokens": 76202,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 9076,
+            "cacheReadInputTokens": 431919,
+            "cacheCreationInputTokens": 76202,
+            "webSearchRequests": 0,
+            "costUSD": 0.4387879,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2253,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 76202,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4387879,
+        "estimated_cost_usd": null,
+        "duration_s": 55.611
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "flink-connector-elasticsearch6/pom.xml",
+            "checked": "Only a test-scope planner dependency and surefire forkCount=1. No production effect seen."
+          },
+          {
+            "location": "Elasticsearch6Configuration constructor and getHosts",
+            "checked": "Traced host:port, a missing port, a missing scheme and a trailing path. A missing port or path fails validation. A missing scheme defaults to http, which is harmless."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink constructors and ElasticSearchBuilderProvider",
+            "checked": "Field assignment and Builder::new delegation are correct."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink.getChangelogMode",
+            "checked": "Drops UPDATE_BEFORE, same as ES7."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink.getSinkRuntimeProvider",
+            "checked": "Traced each builder setter, the path prefix, flush-on-checkpoint, and the index generator and key extractor lifecycle. Found the missing open() call and the ignored retry timeout."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink.copy and asSummaryString",
+            "checked": "copy returns an immutable this. The summary string says Elasticsearch7, which is cosmetic."
+          },
+          {
+            "location": "DefaultRestClientFactory",
+            "checked": "Path prefix handling, equals and hashCode are correct. It has no max retry timeout, unlike the legacy ES6 factory."
+          },
+          {
+            "location": "Elasticsearch7RequestFactory inside Elasticsearch6DynamicSink",
+            "checked": "Update and delete pass index, type and key correctly. The index request passes the index name as the document id."
+          },
+          {
+            "location": "Elasticsearch6DynamicSink.equals and hashCode",
+            "checked": "Field comparison matches ES7. The method-reference identity has no observable effect found, since copy returns this."
+          },
+          {
+            "location": "Elasticsearch6DynamicSinkFactory option sets and createDynamicTableSink",
+            "checked": "Required and optional sets, format default discovery, physical schema keeping the primary key, and option copying."
+          },
+          {
+            "location": "Elasticsearch6DynamicSinkFactory.validate",
+            "checked": "Traced each bound and its units. The max-size bound compares MiB to bytes."
+          },
+          {
+            "location": "factoryIdentifier, requiredOptions, optionalOptions, META-INF Factory file",
+            "checked": "Identifier and service class name are consistent."
+          },
+          {
+            "location": "Base classes newly used: ElasticsearchConfiguration, KeyExtractor, IndexGeneratorFactory, RowElasticsearchSinkFunction",
+            "checked": "Traced failure-handler parsing, interval formatting, dynamic index generation and the upsert/delete paths."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Append-only writes use the index name as document id, so records overwrite each other",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 222,
+            "trigger": "An elasticsearch-6 table without a PRIMARY KEY receives two or more rows. KeyExtractor returns null and RowElasticsearchSinkFunction takes the createIndexRequest path.",
+            "wrong_behavior": "createIndexRequest returns new IndexRequest(index, docType, index), so the id is the index name. Every row replaces the previous one and only one document per index survives. This is silent data loss.",
+            "evidence": "Elasticsearch6DynamicSink.java:222 passes `index` as the third (id) argument and ignores `key`. KeyExtractor.java:109 returns null without a primary key. RowElasticsearchSinkFunction.java:101-108 calls this path. ES7 uses new IndexRequest(index).id(key) (Elasticsearch7DynamicSink.java:222-224), and legacy ES6 uses new IndexRequest(index, docType). The no-primary-key ITCase writes only one row.",
+            "confidence": 1
+          },
+          {
+            "title": "sink.bulk-flush.max-size validation compares mebibytes to a byte count, rejecting every normal value",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSinkFactory.java",
+            "line": 120,
+            "trigger": "'sink.bulk-flush.max-size'='2mb' (or 10mb, 1gb) on an elasticsearch-6 table.",
+            "wrong_behavior": "Table sink creation throws ValidationException \"must be at least 1mb character. Got: 2 mb\". Only values of at least 1048576 MiB (1 TiB) pass, so the option is unusable.",
+            "evidence": "ElasticsearchConfiguration.java:88-89 maps the value with MemorySize::getMebiBytes (bytes >> 20). The factory then requires maxSize >= 1024 * 1024. The unit test only tries 1kb, and testBuilder bypasses the factory. The same check exists in Elasticsearch7DynamicSinkFactory:119.",
+            "confidence": 1
+          },
+          {
+            "title": "Index generator is never opened, so date-formatted dynamic indexes throw NPE",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/RowElasticsearchSinkFunction.java",
+            "line": 45,
+            "trigger": "'index'='logs-{ts|yyyy-MM-dd}' with a non-null TIMESTAMP, DATE or TIME field ts, on the new elasticsearch-6 sink. The first record triggers it.",
+            "wrong_behavior": "AbstractTimeIndexGenerator.dateTimeFormatter stays null and format(null) throws NullPointerException. The job fails on the first record and keeps failing after restarts.",
+            "evidence": "ElasticsearchSinkBase.java:304 calls elasticsearchSinkFunction.open(). RowElasticsearchSinkFunction does not override the default no-op (ElasticsearchSinkFunction.java:66), so indexGenerator.open() is never called. AbstractTimeIndexGenerator.java:32-41 initializes the transient formatter only in open(). The legacy ElasticsearchUpsertTableSinkBase.java:449-450 does forward open(). Elasticsearch6DynamicSink.java:117-124 newly wires this class up.",
+            "confidence": 0.98
+          },
+          {
+            "title": "connection.max-retry-timeout is accepted but silently ignored on ES6",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 140,
+            "trigger": "'connection.max-retry-timeout'='100s' on an elasticsearch-6 table.",
+            "wrong_behavior": "The option passes validation but is never applied, so the REST client keeps its default max retry timeout. Requests can time out contrary to the configuration.",
+            "evidence": "The factory lists CONNECTION_MAX_RETRY_TIMEOUT_OPTION (Elasticsearch6DynamicSinkFactory.java:76). ElasticsearchConfiguration has no accessor for it, and DefaultRestClientFactory only sets the path prefix. Legacy Elasticsearch6UpsertTableSink.java:208-210 calls setMaxRetryTimeoutMillis, which the ES6 client supports. The new code looks copied from ES7.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Documented failure-handler value \"retry_rejected\" is not recognized",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/ElasticsearchConfiguration.java",
+            "line": 65,
+            "trigger": "'failure-handler'='retry_rejected', as the option description instructs, on the new elasticsearch-6 connector.",
+            "wrong_behavior": "The switch only matches \"RETRY-REJECTED\". The value falls through to Class.forName(\"retry_rejected\") and sink creation fails with ValidationException.",
+            "evidence": "ElasticsearchOptions.java:76 documents \"retry_rejected\". ElasticsearchConfiguration.java:58-73 matches only the hyphenated form. The file predates this commit, but the ES6 factory newly depends on it.",
+            "confidence": 0.75
+          },
+          {
+            "title": "INTERVAL YEAR TO MONTH primary key is formatted as days",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/KeyExtractor.java",
+            "line": 119,
+            "trigger": "A primary key column of type INTERVAL YEAR TO MONTH with value 14 months on the new ES6 sink.",
+            "wrong_behavior": "The document id is P14D (days) instead of a 14-month period. Ids are still distinct but do not represent the value.",
+            "evidence": "KeyExtractor.java:118-119 uses Period.ofDays(row.getInt(index)), while the internal int counts months. Base code that the new sink starts using through createKeyExtractor.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 13221,
+        "cache_read_input_tokens": 528423,
+        "cache_creation_input_tokens": 81255,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 13221,
+            "cacheReadInputTokens": 528423,
+            "cacheCreationInputTokens": 81255,
+            "webSearchRequests": 0,
+            "costUSD": 0.5101043,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4736,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 81255,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5101043,
+        "estimated_cost_usd": null,
+        "duration_s": 82.389
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "When an 'elasticsearch-6' table has no PRIMARY KEY, KeyExtractor returns null and RowElasticsearchSinkFunction.processUpsert calls createIndexRequest. Elasticsearch6DynamicSink.java:222 then builds `new IndexRequest(index, docType, index)`, passing the index name as document id instead of the (null) key. Every row written to the same index overwrites the previous one, so only one document survives and the rest is silently lost.",
+            "reason": "Confirmed in the code: the third constructor argument is the id, the append path is reached whenever no primary key is defined, and both the legacy ES6 sink (no id) and the ES7 sink (.id(key)) do it correctly.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "claim": "Setting 'sink.bulk-flush.max-size' to any normal value (e.g. '2mb' or '10mb') on an 'elasticsearch-6' table makes Elasticsearch6DynamicSinkFactory.validate throw a ValidationException saying it must be at least 1mb. ElasticsearchConfiguration.getBulkFlushMaxSize() already returns mebibytes (MemorySize::getMebiBytes), but the factory compares it to 1024 * 1024 as if it were bytes. Only values of at least 1 TiB pass, so the option is unusable.",
+            "reason": "Confirmed: getMebiBytes is bytes >> 20 and the new factory requires maxSize >= 1024 * 1024. The check is in code added by this commit.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C2",
+              "statements-C3"
+            ],
+            "claim": "With a date-formatted dynamic index such as 'index'='logs-{ts|yyyy-MM-dd}' on an 'elasticsearch-6' table, the first record with a non-null ts fails with a NullPointerException, and again after each restart. RowElasticsearchSinkFunction does not override ElasticsearchSinkFunction.open(), so IndexGenerator.open() is never called and AbstractTimeIndexGenerator's transient dateTimeFormatter stays null when generate() uses it. The new ES6 sink wires up this function.",
+            "reason": "Confirmed: ElasticsearchSinkBase.open() calls the sink function's open(), which is the default no-op here. The formatter is assigned only in AbstractTimeIndexGenerator.open(), and the legacy sink function forwards open(). The documented dynamic index feature is broken in the new connector.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "claim": "Setting 'connection.max-retry-timeout' on an 'elasticsearch-6' table is accepted by Elasticsearch6DynamicSinkFactory (listed in optionalOptions) but never applied. ElasticsearchConfiguration has no accessor for it and Elasticsearch6DynamicSink.DefaultRestClientFactory sets only the path prefix. The REST client silently keeps its default max retry timeout, although the ES6 client supports setMaxRetryTimeoutMillis and the legacy ES6 sink calls it.",
+            "reason": "Confirmed: a search of the connector main sources finds setMaxRetryTimeoutMillis only in the legacy Elasticsearch6UpsertTableSink, and neither the configuration class nor the new sink reads the option. A documented option is silently ignored.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C6",
+              "statements-C5"
+            ],
+            "claim": "Setting 'failure-handler'='retry_rejected' on an 'elasticsearch-6' table, exactly as the description of ElasticsearchOptions.FAILURE_HANDLER_OPTION instructs, makes table creation fail with ValidationException \"Could not instantiate the failure handler class: retry_rejected\". ElasticsearchConfiguration.getFailureHandler() only matches \"RETRY-REJECTED\" (hyphen), so the documented value falls through to Class.forName. The new ES6 factory calls this method during validation.",
+            "reason": "Confirmed: the option documents the underscore form while the switch matches only the hyphenated one. The base code is older, but the new connector exposes it, and a documented value fails.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C5"
+            ],
+            "claim": "When an updating or retracting query that emits DELETE rows is inserted into an 'elasticsearch-6' table without PRIMARY KEY, Elasticsearch6DynamicSink.getChangelogMode still accepts UPDATE_AFTER and DELETE regardless of the schema. KeyExtractor then returns null, so UPDATE_AFTER rows are appended as new documents instead of updating, and DELETE rows build `new DeleteRequest(index, docType, null)`, which fails the job at runtime instead of being rejected at planning time.",
+            "reason": "The sink code accepts these kinds without looking at the primary key, and StreamExecSink shows no primary key check. Whether another planner or validation step rejects such a query, and what the ES6 client does with a null delete id, was not settled.",
+            "route": "verify",
+            "question": "For an INSERT of an updating query into an 'elasticsearch-6' table without PRIMARY KEY, does any planner or validation step reject it before execution, and if not, what happens at runtime to the UPDATE_AFTER rows and to a DeleteRequest with a null id in the ES6 client's bulk path?"
+          },
+          {
+            "ids": [
+              "contracts-C6"
+            ],
+            "claim": "Elasticsearch6DynamicSink.asSummaryString() returns \"Elasticsearch7\", so plans and descriptions of an 'elasticsearch-6' sink show the wrong version.",
+            "reason": "True, but it is only a display label with no effect on behavior or data, so it is a naming issue.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "claim": "For a primary key column of type INTERVAL YEAR TO MONTH, KeyExtractor.toFormatter uses Period.ofDays on an int that counts months, so 14 months becomes the document id part P14D.",
+            "reason": "Unchanged shared base code that the ES7 sink already uses in the same form. The ids stay distinct and deterministic, so upserts and deletes still hit the right document and no data is lost; only the textual id is odd for a very unusual key type.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "runtime-D1"
+            ],
+            "claim": "Dismissed candidates: the shaded SQL jar could drop the new Factory service file, and TableSchemaUtils.getPhysicalSchema could lose the primary key and disable upserts.",
+            "reason": "The dismissals hold. The shade filters in flink-sql-connector-elasticsearch6/pom.xml exclude only the fasterxml, lucene and elasticsearch service files, and TableSchemaUtils.java:58-59 copies the primary key onto the physical schema.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 6754,
+        "cache_read_input_tokens": 207219,
+        "cache_creation_input_tokens": 63972,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 6754,
+            "cacheReadInputTokens": 207219,
+            "cacheCreationInputTokens": 63972,
+            "webSearchRequests": 0,
+            "costUSD": 0.6883318,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 882,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 63972,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6883318,
+        "estimated_cost_usd": null,
+        "duration_s": 48.892
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Updating queries are accepted for tables without a primary key",
+        "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+        "line": 101,
+        "proof": "Planning:\n- Elasticsearch6DynamicSink.getChangelogMode (lines 101-109) drops only UPDATE_BEFORE and never looks at `schema.getPrimaryKey()`.\n- FlinkChangelogModeInferenceProgram.scala:116-123 takes the sink's accepted kinds only from `sink.tableSink.getChangelogMode(FULL_CHANGELOG_MODE)`, so updates and deletes are allowed.\n- PlannerBase.scala:214-228 calls TableSinkUtils.validateTableSink (162-198), which checks only partitions and overwrite. StreamExecSink.translateToPlanInternal (72-109) has no key check.\n- The only primary key check in the planner's sink code is StreamExecLegacySink.scala:90-96 (\"UpsertStreamTableSink requires that Table has a full primary keys if it is updated\"). It covers legacy sinks only, so the old ES connector rejected this case and the new one does not.\n- The factory calls ElasticsearchValidationUtils.validatePrimaryKey (Elasticsearch6DynamicSinkFactory.java:84), which uses `getPrimaryKey().ifPresent(...)` and therefore accepts a missing key.\n\nRuntime:\n- KeyExtractor.createKeyExtractor returns `(row) -> null` when there is no primary key.\n- RowElasticsearchSinkFunction.processUpsert sends INSERT and UPDATE_AFTER with a null key to createIndexRequest, so no update by key happens.\n- processDelete has no null check and builds `new DeleteRequest(index, docType, null)` (Elasticsearch6DynamicSink.java:228). Elasticsearch6BulkProcessorIndexer.add (57-64) forwards it unchecked.\n- The ES client jar was not available locally. From knowledge of the ES6 client, DeleteRequest.validate() reports \"id is missing\" and the bulk request fails. The default failure handler is \"fail\" (ElasticsearchOptions.java:67-70), so the job fails.\n\nCorrection to the claim: UPDATE_AFTER rows are not appended as new documents. Line 222 passes `index` as the document id, so they overwrite one single document (see also_found).",
+        "failure": "`INSERT INTO` an `elasticsearch-6` table without a PRIMARY KEY is accepted for an updating query such as `SELECT a, COUNT(*) FROM t GROUP BY a`, because `getChangelogMode` keeps UPDATE_AFTER and DELETE whatever the schema is and the planner has no other key check for `DynamicTableSink`. At runtime the key is null, so UPDATE_AFTER rows are written as plain index requests that do not update the row they belong to, and the index silently holds wrong results. A DELETE row builds a `DeleteRequest` with a null id, which the client should reject, failing the job with the default failure handler. The legacy upsert sink rejected such queries at planning time.",
+        "fix": "In `getChangelogMode`, return `ChangelogMode.insertOnly()` when `schema.getPrimaryKey()` is empty, so the planner rejects updating queries. The ES7 sink needs the same change.",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "Index name is used as the document id when there is no primary key",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 222,
+            "failure": "For a table without a PRIMARY KEY, `RowElasticsearchSinkFunction.processUpsert` calls `createIndexRequest`, which returns `new IndexRequest(index, docType, index)`. The third constructor argument is the document id, so every row written to an index gets the same id and overwrites the previous one. A plain append-only INSERT of N rows silently leaves one document per index. `testWritingDocumentsNoPrimaryKey` misses this because it inserts only one row; the ES7 sink and the legacy `Elasticsearch6UpsertTableSink` (line 260) do not set an id.",
+            "fix": "Use `new IndexRequest(index, docType)` so Elasticsearch generates the id, and make `testWritingDocumentsNoPrimaryKey` insert at least two rows and check the hit count."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 6466,
+        "cache_read_input_tokens": 174366,
+        "cache_creation_input_tokens": 40002,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 6466,
+            "cacheReadInputTokens": 174366,
+            "cacheCreationInputTokens": 40002,
+            "webSearchRequests": 0,
+            "costUSD": 0.48424920000000005,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 793,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 40002,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.48424920000000005,
+        "estimated_cost_usd": null,
+        "duration_s": 47.201
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Index name is used as the document id when there is no primary key",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 222,
+            "failure": "For an `elasticsearch-6` table without a PRIMARY KEY, `KeyExtractor` returns null and `RowElasticsearchSinkFunction.processUpsert` calls `createIndexRequest`, which builds `new IndexRequest(index, docType, index)`. The third constructor argument is the document id, so every row written to an index gets the same id and overwrites the previous one. A plain append-only INSERT of N rows silently leaves one document per index. `testWritingDocumentsNoPrimaryKey` misses this because it inserts only one row. The ES7 sink (`.id(key)`) and the legacy `Elasticsearch6UpsertTableSink` (no id) are correct.",
+            "fix": "Use `new IndexRequest(index, docType)` (or pass `key` as the id, which is null here) so Elasticsearch generates the id. Make `testWritingDocumentsNoPrimaryKey` insert at least two rows and check the hit count."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "'sink.bulk-flush.max-size' validation compares mebibytes to a byte count and rejects all normal values",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSinkFactory.java",
+            "line": 120,
+            "failure": "Setting `'sink.bulk-flush.max-size'` to a normal value such as `'2mb'` or `'10mb'` makes table creation fail with a ValidationException saying it must be at least 1mb. `ElasticsearchConfiguration.getBulkFlushMaxSize()` already returns mebibytes (`MemorySize::getMebiBytes`), but the factory requires `maxSize >= 1024 * 1024` as if it were bytes. Only values of at least 1 TiB pass, so the option is unusable.",
+            "fix": "Compare in mebibytes (`maxSize >= 1`), or validate `originalConfiguration.get(BULK_FLASH_MAX_SIZE_OPTION).getBytes()` against `1024 * 1024`. Add a factory test that accepts a value such as `'2mb'`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Date-formatted dynamic index fails with a NullPointerException because IndexGenerator.open() is never called",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 117,
+            "failure": "With `'index'='logs-{ts|yyyy-MM-dd}'` on an `elasticsearch-6` table, the first record with a non-null `ts` fails with a NullPointerException, and again after each restart. `ElasticsearchSinkBase.open()` calls the sink function's `open()`, but the `RowElasticsearchSinkFunction` wired up here does not override that default no-op. `IndexGenerator.open()` is therefore never called, and the transient `dateTimeFormatter` in `AbstractTimeIndexGenerator` is still null when `generate()` uses it. The legacy sink function forwards `open()`. The documented dynamic index feature is broken in the new connector.",
+            "fix": "Override `open()` in `RowElasticsearchSinkFunction` and call `indexGenerator.open()`. Add a test that writes through the new sink with a date-formatted dynamic index."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Updating queries are accepted for tables without a primary key",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 101,
+            "failure": "`INSERT INTO` an `elasticsearch-6` table without a PRIMARY KEY is accepted for an updating query such as `SELECT a, COUNT(*) FROM t GROUP BY a`. `getChangelogMode` drops only UPDATE_BEFORE and keeps UPDATE_AFTER and DELETE whatever the schema is, `validatePrimaryKey` accepts a missing key, and the planner has no other key check for `DynamicTableSink`. At runtime the key is null, so UPDATE_AFTER rows are written as plain index requests that do not update the row they belong to, and the index silently holds wrong results. A DELETE row builds `new DeleteRequest(index, docType, null)`, which the client should reject, failing the job with the default failure handler. The legacy upsert sink rejected such queries at planning time.",
+            "fix": "In `getChangelogMode`, return `ChangelogMode.insertOnly()` when `schema.getPrimaryKey()` is empty, so the planner rejects updating queries. The ES7 sink needs the same change."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "'connection.max-retry-timeout' is accepted but silently ignored",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 139,
+            "failure": "`Elasticsearch6DynamicSinkFactory` lists `CONNECTION_MAX_RETRY_TIMEOUT_OPTION` in its optional options, so setting `'connection.max-retry-timeout'` passes validation. `ElasticsearchConfiguration` has no accessor for it, and `DefaultRestClientFactory` sets only the path prefix. The REST client silently keeps its default max retry timeout, although the ES6 client supports `setMaxRetryTimeoutMillis` and the legacy ES6 sink calls it.",
+            "fix": "Add an accessor for the option to the configuration, pass the value to `DefaultRestClientFactory`, and call `restClientBuilder.setMaxRetryTimeoutMillis(...)` when it is set. Install the factory when either the path prefix or the timeout is configured, and include the timeout in its `equals`/`hashCode`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Documented failure handler value 'retry_rejected' is rejected",
+            "file": "flink-connectors/flink-connector-elasticsearch-base/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/ElasticsearchConfiguration.java",
+            "line": 65,
+            "failure": "Setting `'failure-handler'='retry_rejected'` on an `elasticsearch-6` table, exactly as the description of `ElasticsearchOptions.FAILURE_HANDLER_OPTION` instructs, makes table creation fail with ValidationException \"Could not instantiate the failure handler class: retry_rejected\". `getFailureHandler()` matches only `\"RETRY-REJECTED\"` (hyphen), so the documented underscore value falls through to `Class.forName`. The base code is older than this commit, but the new ES6 factory calls this method during validation (`Elasticsearch6DynamicSinkFactory.java:107`) and so exposes the problem.",
+            "fix": "Make the switch and the option description agree: match `\"RETRY_REJECTED\"` (optionally keeping the hyphenated form as an alias), or change the documentation to `retry-rejected`. Add a test that uses the documented value."
+          },
+          {
+            "severity": "MINOR",
+            "title": "ES6 sink reports itself as \"Elasticsearch7\"",
+            "file": "flink-connectors/flink-connector-elasticsearch6/src/main/java/org/apache/flink/streaming/connectors/elasticsearch/table/Elasticsearch6DynamicSink.java",
+            "line": 159,
+            "failure": "`Elasticsearch6DynamicSink.asSummaryString()` returns `\"Elasticsearch7\"`, copied from the ES7 sink. Any output that uses the sink's summary string names the wrong connector version for an `elasticsearch-6` table. The nested `Elasticsearch7RequestFactory` class has the same copy-paste name.",
+            "fix": "Return `\"Elasticsearch6\"` and rename the nested class to `Elasticsearch6RequestFactory`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 4120,
+        "cache_read_input_tokens": 75160,
+        "cache_creation_input_tokens": 17680,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 4120,
+            "cacheReadInputTokens": 75160,
+            "cacheCreationInputTokens": 17680,
+            "webSearchRequests": 0,
+            "costUSD": 0.238896,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 210,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 17680,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.238896,
+        "estimated_cost_usd": null,
+        "duration_s": 28.834
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Index name is used as the document id when there is no primary key",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Elasticsearch6DynamicSink.java:222 builds new IndexRequest(index, docType, index), and the third argument is the document id. With no primary key, KeyExtractor returns null, so RowElasticsearchSinkFunction.processUpsert (line 102) takes the createIndexRequest path for every row. All rows in an index therefore overwrite one document. ES7 uses .id(key) (Elasticsearch7DynamicSink.java:222-223), and the legacy ES6 sink sets no id (Elasticsearch6UpsertTableSink.java:260). The IT case inserts only one row, so it misses this silent data loss."
+      },
+      {
+        "title": "'sink.bulk-flush.max-size' validation compares mebibytes to a byte count",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ElasticsearchConfiguration.getBulkFlushMaxSize() maps with MemorySize::getMebiBytes, which is bytes >> 20 (MemorySize.java:109-110). The validate() method in Elasticsearch6DynamicSinkFactory then requires maxSize >= 1024 * 1024. '10mb' becomes 10 and is rejected, so only values of 1 TiB or more pass. The factory test covers only the rejected '1kb' value, and the sink test bypasses the factory."
+      },
+      {
+        "title": "Date-formatted dynamic index NPE because IndexGenerator.open() is never called",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ElasticsearchSinkBase.java:304 calls elasticsearchSinkFunction.open(), whose default is a no-op (ElasticsearchSinkFunction.java:66). RowElasticsearchSinkFunction does not override it. The transient dateTimeFormatter is set only in table/AbstractTimeIndexGenerator.java:40, so it is null when IndexGeneratorFactory's generate() formats a non-null field. The legacy function forwards open() (ElasticsearchUpsertTableSinkBase.java:449-450). The root cause is in the base module, but the new ES6 sink wires this function in and ships with the feature broken."
+      },
+      {
+        "title": "Updating queries are accepted for tables without a primary key",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Elasticsearch6DynamicSink.getChangelogMode drops only UPDATE_BEFORE, whatever the schema. FlinkChangelogModeInferenceProgram.scala:116-120 and 383-396 rely only on that mode. StreamExecSink.scala:75-109 and CommonPhysicalSink have no primary key check, and ElasticsearchValidationUtils.validatePrimaryKey ignores a missing key. The legacy path did reject this case (StreamExecLegacySink.scala:91-95). Updates are therefore written as unkeyed index requests, giving silently wrong results, and deletes carry a null id."
+      },
+      {
+        "title": "'connection.max-retry-timeout' is accepted but silently ignored",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Elasticsearch6DynamicSinkFactory lists CONNECTION_MAX_RETRY_TIMEOUT_OPTION as an optional option, but ElasticsearchConfiguration has no accessor for it. Elasticsearch6DynamicSink.DefaultRestClientFactory applies only pathPrefix. The legacy ES6 sink in the same module calls setMaxRetryTimeoutMillis (Elasticsearch6UpsertTableSink.java:208-209), so the client supports it and this is a silent regression in the new connector."
+      },
+      {
+        "title": "Documented failure handler value 'retry_rejected' is rejected",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ElasticsearchOptions.java:76 documents \"retry_rejected\", but ElasticsearchConfiguration.java:65 matches only \"RETRY-REJECTED\". The underscore form falls through to Class.forName and throws a ValidationException, which the new factory's validate() triggers through getFailureHandler(). The mismatch is in the older base module and connect.md uses the hyphenated value, so the impact is low and the error is loud. It is still a one-word correction to the new option's own description."
+      },
+      {
+        "title": "ES6 sink reports itself as \"Elasticsearch7\"",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "Elasticsearch6DynamicSink.asSummaryString() returns \"Elasticsearch7\", and the nested request factory is named Elasticsearch7RequestFactory. The planner uses the summary string in StreamExecSinkRule.scala:79 and BatchExecSinkRule.scala:82, so users can see the wrong connector version. This is a minor copy-paste error with a trivial fix."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 5714,
+      "cache_read_input_tokens": 267625,
+      "cache_creation_input_tokens": 85625,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 5714,
+          "cacheReadInputTokens": 267625,
+          "cacheCreationInputTokens": 85625,
+          "webSearchRequests": 0,
+          "costUSD": 0.8528450000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1092,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 85625,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.8528450000000001,
+      "estimated_cost_usd": null,
+      "duration_s": 46.377
+    }
+  },
+  "timestamp": "2026-12-24T18:21:47.060972+00:00"
+}

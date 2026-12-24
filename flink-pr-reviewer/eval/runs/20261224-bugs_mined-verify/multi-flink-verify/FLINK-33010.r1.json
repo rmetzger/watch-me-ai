@@ -1,0 +1,889 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-33010",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "cd7ca292b6c479aa7529bdc45813236fc0eaf3d0",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] GREATEST/LEAST reads the first argument's result before its code runs, so computed or nested first arguments break\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala:1811`\n\n- **Failure:** The generated code starts with `$resultTypeTerm $result = ${castIfNumeric(elements.head)};`, but `elements.head.code` is only emitted later, inside `$elementsCode`. For `GREATEST(f1 + 1, 2)`, `LEAST(ABS(x), y)` or `GREATEST(GREATEST(a, b), c)`, the initializer therefore reads the operand's result variable before it is declared or assigned. The generated class fails to compile, or, if the variable is held as a member, a stale value from a previous record is used and the result is wrong. The tests only pass plain column references, whose code is already emitted by input unboxing.\n- **Fix:** Do not initialize from `elements.head` up front. Emit `$resultTypeTerm $result = null;` and, in the loop after `${element.code}` and the null check, assign `$result = $cur` when `$result == null` or the comparison requires it. Add tests with an arithmetic expression, a function call and a nested GREATEST/LEAST as the first argument.\n\n## 2. [MAJOR] NULL DECIMAL arguments are cast before the null check and throw NullPointerException\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala:1796`\n\n- **Failure:** `$cur = ${castIfNumeric(element)}` runs before `element.nullTerm` is tested, and the initial `$result = castIfNumeric(elements.head)` at line 1811 is not guarded at all. For a nullable DECIMAL that needs conversion, e.g. `GREATEST(d1 DECIMAL(3,2), d2 DECIMAL(10,4))` or `LEAST(dec_col, double_col)`, a NULL value has a null result term. `DecimalDataUtils.castToDecimal(null, ...)` or `castToDouble(null)` dereferences it and throws NullPointerException. The job fails, although the documentation promises NULL.\n- **Fix:** Test `element.nullTerm` first and evaluate `castIfNumeric(element)` only in the non-null branch. Remove the unguarded cast of `elements.head` from the initializer. Add tests with NULL DECIMAL values of differing precision/scale and DECIMAL mixed with DOUBLE.\n\n## 3. [MAJOR] A NULL result is returned as a boxed null, so consumers that unbox the result term throw NullPointerException\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala:1815`\n\n- **Failure:** The result is declared with the boxed type and set to `null` when any argument is NULL. Other generators leave the primitive default value in the result term, and consumers rely on that convention. In `WHERE GREATEST(nullable_bool, FALSE)`, CalcCodeGenerator emits `if (result)` without checking the null term. In `GREATEST(bigint_col, GREATEST(nullable_int, 1))`, the outer call emits `new Integer(result).longValue()`. Both unbox null and throw NullPointerException, so the job fails instead of filtering the row or returning NULL.\n- **Fix:** Return a result term that follows the codegen convention: declare it with `primitiveTypeTermForType(resultType)`, initialize it to `primitiveDefaultValue(resultType)`, and assign it from the boxed working variable only when `$nullTerm` is false. Add tests for a nullable BOOLEAN call in WHERE and for a nested call that returns NULL and is widened.\n\n## 4. [MAJOR] GREATEST/LEAST on BINARY/VARBINARY/BYTES passes validation but generates code that does not compile\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala:1800`\n\n- **Failure:** ComparableTypeStrategy and `requireComparable` both accept binary types. For `GREATEST(bytes_a, bytes_b)`, the values are declared as `byte[]` and the generator emits `$result.compareTo($cur)`. `byte[]` has no `compareTo`, so an accepted query fails with an internal code generation error.\n- **Fix:** Generate the comparison by type, and for binary types use `SqlFunctionUtils.byteArrayCompare(result, cur)`, as the regular comparison codegen in this file does. Add tests for BINARY/VARBINARY/BYTES arguments. Otherwise reject binary types during validation.\n\n## 5. [MAJOR] Mixed temporal arguments are never converted to the common type, giving wrong results or uncompilable code\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala:1788`\n\n- **Failure:** `castIfNumeric` converts operands only when the common type is numeric and otherwise returns the raw term. ComparableTypeStrategy accepts any pair of datetime types and requests no casts. For TIMESTAMP mixed with TIMESTAMP_LTZ, the common type is TIMESTAMP_LTZ and both values are TimestampData, so a wall-clock value is compared with, and returned as, an epoch instant. In a non-UTC session time zone this silently picks the wrong winner or returns a value shifted by the zone offset. For DATE mixed with TIMESTAMP, the common type is DATE, so a TimestampData term is assigned to an Integer variable and the generated class does not compile.\n- **Fix:** Cast every operand whose type differs from the common type using the regular cast codegen (with the session time zone), after the null check, or have the input type strategy request implicit casts to the common type. If a temporal combination has no sensible common type, reject it during validation. Add tests for TIMESTAMP with TIMESTAMP_LTZ in a non-UTC session time zone and for DATE with TIMESTAMP.\n\n## 6. [MAJOR] GREATEST/LEAST with an untyped NULL literal fails in code generation instead of returning NULL\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala:1786`\n\n- **Failure:** `SELECT GREATEST(int_col, NULL)` passes validation because ComparableTypeStrategy accepts NULL with any type, and the literal reaches `generateGreatestLeast` still typed NULL. `findCommonType` ignores NULL and returns INT, so `castIfNumeric` calls `numericCasting(NULL, INT)`. That method has no branch for NULL and throws `CodeGenException: Unsupported casting from NULL to INT`. For non-numeric common types, the raw term `((java.lang.Object) null)` is assigned to e.g. a BinaryStringData or TimestampData variable without a cast. The documentation added in this commit says the function returns NULL if any argument is NULL.\n- **Fix:** In `castIfNumeric`, handle operands whose type root is `NULL` first and return `s\"(($resultTypeTerm) null)\"`, for numeric and non-numeric common types alike. The existing `nullTerm` check then yields NULL. Add tests for `GREATEST(f1, NULL)`, `GREATEST(NULL, f1)` and a STRING variant.\n\n## 7. [MAJOR] Renaming StructuredType's serialized field makes old aggregation state incompatible on restore\n`flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java:297`\n\n- **Failure:** Take a savepoint before this commit of a SQL job whose aggregate has a structured accumulator, e.g. MAX/MIN over a retracting input, COLLECT, or a UDAF with a POJO accumulator, and restore it with this commit. `serialVersionUID` is still 1, so Java deserialization silently drops the old `comparision` value and the restored StructuredType has `comparison == null`. `RowDataSerializerSnapshot.resolveSchemaCompatibility` compares the restored types with the new ones using equals(), and null differs from NONE. It returns incompatible, and both the heap and RocksDB backends throw StateMigrationException, so the unchanged query cannot be restored.\n- **Fix:** Drop the rename of the `comparision` field and the `StructuredComparision` enum from this commit, since GREATEST/LEAST does not need it. That also keeps this @PublicEvolving API (`getComparision()`, `Builder.comparision()`) source compatible. If the rename must stay, keep the old enum class and read the old field in a custom `readObject` (via `serialPersistentFields`/`GetField`), mapping it to the new value, and add a restore test with a snapshot written by the old version.",
+  "review_usage": {
+    "input_tokens": 88,
+    "output_tokens": 73163,
+    "cache_read_input_tokens": 3977299,
+    "cache_creation_input_tokens": 679625,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 52,
+        "outputTokens": 42487,
+        "cacheReadInputTokens": 3024887,
+        "cacheCreationInputTokens": 386139,
+        "webSearchRequests": 0,
+        "costUSD": 2.2720187000000003,
+        "thinkingTokens": 19808,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 386139
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 36,
+        "outputTokens": 31242,
+        "cacheReadInputTokens": 952412,
+        "cacheCreationInputTokens": 293486,
+        "webSearchRequests": 0,
+        "costUSD": 3.1633544,
+        "thinkingTokens": 8899,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 293486
+      }
+    },
+    "reported_cost_usd": 5.4353731,
+    "estimated_cost_usd": null,
+    "duration_s": 500.454
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The generated code starts with `$resultTypeTerm $result = ${castIfNumeric(elements.head)};`, but `elements.head.code` is only emitted later, inside `$elementsCode`.",
+    "reasoning": "Finding 1 names the exact root cause: in generateGreatestLeast, the result is initialized from elements.head's result term before the head's code is emitted. It also gives the same consequences (compile failure or a stale value) for computed or nested first arguments, and proposes a suitable fix.\n\nThe review raises 7 findings. Findings 2–7 are concrete defect claims with described failure mechanisms; none is stylistic or pedantic. Their correctness cannot be verified from the text alone. Finding 7, on savepoint compatibility after a field rename in StructuredType, is unrelated to GREATEST/LEAST logic but describes a plausible real compatibility problem, so it is not counted as noise. None is counted as noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 480,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4269,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 480,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4269,
+          "webSearchRequests": 0,
+          "costUSD": 0.0221581,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4269,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0221581,
+      "estimated_cost_usd": null,
+      "duration_s": 3.738
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "da96825a7e04",
+  "scoring_hash": "80d5dfac7862",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "docs/data/sql_functions(_zh).yml; comment/message typo fixes (NullAwareComparator, RowUtils, GenericMapData, LogicalTypeRoot, GenerateUtils, NormalizableKeyTest)",
+            "checked": "Docs or comment/message text only; no behaviour change."
+          },
+          {
+            "location": "AggregateOperationFactory.visit(StructuredType)",
+            "checked": "Rename only; the logic is the same."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions BETWEEN/NOT_BETWEEN/MAX/MIN",
+            "checked": "Enum rename only."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions.GREATEST/LEAST",
+            "checked": "Compared the input strategy (comparable FULL) and output strategy (nullable COMMON) with what codegen supports; searched for Expressions/Python counterparts (none, only call(name)); considered name shadowing of module and catalog functions."
+          },
+          {
+            "location": "InputTypeStrategies.comparable, ComparableTypeStrategy, SpecificInputTypeStrategies",
+            "checked": "Rename only. Read the comparability rules to see which types reach the new codegen."
+          },
+          {
+            "location": "StructuredType enum, Builder.comparison, field, getter, copy, equals, hashCode",
+            "checked": "All usages renamed; checked Java-serialization and public API compatibility (concerns)."
+          },
+          {
+            "location": "LogicalTypeDuplicator, DataTypeUtils",
+            "checked": "Rename only; both copy the comparison value into the builder, which rejects null."
+          },
+          {
+            "location": "LogicalTypeJsonSerializer/Deserializer",
+            "checked": "Writer and reader use the same new key; a plan with the old key is not accepted (concern)."
+          },
+          {
+            "location": "StructuredRelDataType.createRelDataTypeComparability",
+            "checked": "Rename only; a switch on a null enum would throw."
+          },
+          {
+            "location": "ExprCodeGenerator BridgingSqlFunction match",
+            "checked": "CURRENT_WATERMARK and fallback are preserved; checked requireComparable against the accepted input types."
+          },
+          {
+            "location": "ScalarOperatorGens.generateGreatestLeast",
+            "checked": "Compared with numericCasting, findCommonType and boxed types; checked statement ordering, null handling and compareTo availability."
+          },
+          {
+            "location": "*.out JSON plan resources; PartitionTimeCommitPredicate, SortLimitOperator",
+            "checked": ".out files show the embedded Java serial form of StructuredType changed; the two runtime files are one-line text edits according to the diffstat, not opened."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "First argument's result term is used before its code is emitted",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1810,
+            "trigger": "The first argument is a computed expression, e.g. GREATEST(f1 + 1, 2), LEAST(UPPER(s), 'a') or a nested GREATEST.",
+            "wrong_behavior": "The generated Java reads the first argument's result variable before the declaration in element.code, so Janino compilation fails and the job cannot run.",
+            "evidence": "ScalarOperatorGens.scala:1808-1813 emits `$result = ${castIfNumeric(elements.head)};` before `$elementsCode`, and elements.head.code is only inside elementsCode. The ITCase only uses field references, whose code is hoisted into the reusable unboxing section.",
+            "confidence": 0.9
+          },
+          {
+            "title": "NULL arguments are cast before the null check, which can throw NPE",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1790,
+            "trigger": "A nullable DECIMAL column that is NULL and needs widening, e.g. GREATEST(dec_10_2_col, dec_5_3_col); or a nested GREATEST that returned null and is widened to BIGINT.",
+            "wrong_behavior": "castToDecimal(null, ...) or unboxing of a null Integer throws NullPointerException instead of returning NULL.",
+            "evidence": "ScalarOperatorGens.scala:1794 computes `$cur = castIfNumeric(element)` before testing element.nullTerm, and line 1809 does the same for the head. numericCasting (2421-2425) passes the term straight into castToDecimal. A null DecimalData term is the default for a NULL input; castToDecimal itself was not opened.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Validation accepts BINARY/VARBINARY but the generated code calls compareTo on byte[]",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1798,
+            "trigger": "GREATEST(x'01', x'02') or two VARBINARY columns.",
+            "wrong_behavior": "Compilation of the generated code fails, because byte[] has no compareTo. The existing comparison codegen handles binary types separately.",
+            "evidence": "ComparableTypeStrategy accepts the BINARY_STRING family; TypeCheckUtils.isComparable (TypeCheckUtils.java:129-131) does not exclude binary; boxedTypeTermForType maps BINARY/VARBINARY to byte[] (CodeGenUtils.scala:193); line 1798 emits `$result.compareTo($cur)`.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Input strategy accepts ARRAY/ROW/MAP/MULTISET/RAW which codegen then rejects",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/ExprCodeGenerator.scala",
+            "line": 813,
+            "trigger": "GREATEST(array_col1, array_col2) or GREATEST(row_col1, row_col2).",
+            "wrong_behavior": "The query passes validation and then fails in code generation with 'Comparable type expected'.",
+            "evidence": "ComparableTypeStrategy.areTypesOfSameRootComparable accepts constructed and Comparable RAW types; TypeCheckUtils.isComparable rejects raw, map, multiset, row and array; requireComparable is called at ExprCodeGenerator.scala:812-821.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Mixed temporal arguments are compared without any conversion",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1788,
+            "trigger": "GREATEST(timestamp_col, timestamp_ltz_col) with a non-UTC session time zone, or other mixed temporal types for which findCommonType returns a type.",
+            "wrong_behavior": "castIfNumeric leaves non-numeric values unchanged, so wall-clock and instant values are compared directly (wrong winner). Types with different internal representations would fail to compile.",
+            "evidence": "ScalarOperatorGens.scala:1783-1789 converts only numeric types. areSimilarTypes (LogicalTypeMerging.java:507) treats the whole TIMESTAMP family as similar. Which common type results and whether implicit DATE to TIMESTAMP is found were not verified.",
+            "confidence": 0.45
+          },
+          {
+            "title": "Renaming the serialized StructuredType field loses its value when restoring old serializer snapshots",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java",
+            "line": 297,
+            "trigger": "Restoring a savepoint written by an earlier build whose ExternalSerializerSnapshot holds a DataType containing a StructuredType (structured or POJO accumulator, MapView/ListView).",
+            "wrong_behavior": "serialVersionUID is still 1, so Java deserialization skips the stream field `comparision` and leaves `comparison` null. The restored type is unequal to the new one, and copying it through LogicalTypeDuplicator or DataTypeUtils fails checkNotNull (StructuredRelDataType's switch would NPE).",
+            "evidence": "ExternalSerializer.java:261 and 271 Java-serialize the DataType into the snapshot. StructuredType.java:83 keeps serialVersionUID=1L while the field and enum class were renamed. The updated .out plan files show the changed serial form. It is open whether the restore path itself ever invokes a method that fails on null.",
+            "confidence": 0.45
+          },
+          {
+            "title": "Public @PublicEvolving StructuredType API and JSON plan key renamed without a fallback",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java",
+            "line": 268,
+            "trigger": "User or connector code compiled against Builder.comparision(), getComparision() or StructuredComparision; or a previously written JSON plan containing the key `comparision`.",
+            "wrong_behavior": "NoSuchMethodError or NoClassDefFoundError (or a compile failure) for API users. The deserializer gets null for `comparison` and throws NPE on the old plan.",
+            "evidence": "StructuredType.java:173 and 268 rename with no deprecated aliases. LogicalTypeJsonDeserializer.java:~307 calls logicalTypeNode.get(FIELD_NAME_COMPARISON).asText() without a fallback. The JSON plan feature may not be released yet.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Nullability of the result type is lost by COMMON",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java",
+            "line": 292,
+            "reason": "The output strategy is wrapped in nullable(...), and findCommonType also keeps nullability when any argument is nullable (LogicalTypeMerging.java:192)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 15510,
+        "cache_read_input_tokens": 942167,
+        "cache_creation_input_tokens": 133131,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15510,
+            "cacheReadInputTokens": 942167,
+            "cacheCreationInputTokens": 133131,
+            "webSearchRequests": 0,
+            "costUSD": 0.7818727,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6720,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 133131,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7818727,
+        "estimated_cost_usd": null,
+        "duration_s": 109.977
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "NullAwareComparator / RowUtils / GenericMapData / LogicalTypeRoot",
+            "checked": "Message and comment typo fixes only; no runtime state."
+          },
+          {
+            "location": "AggregateOperationFactory.visit(StructuredType)",
+            "checked": "Pure rename of the accessor and enum."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions GREATEST/LEAST/between/min/max",
+            "checked": "Static immutable definitions; no shared mutable state."
+          },
+          {
+            "location": "InputTypeStrategies.comparable / ComparableTypeStrategy / SpecificInputTypeStrategies",
+            "checked": "Rename only; fields are final."
+          },
+          {
+            "location": "StructuredType (enum, builder, field, equals/hashCode, copy)",
+            "checked": "Renamed serialized field and enum class while serialVersionUID stays 1; affects Java-serialized DataType in ExternalSerializerSnapshot."
+          },
+          {
+            "location": "LogicalTypeDuplicator / DataTypeUtils",
+            "checked": "Both pass getComparison() to builder.comparison, which rejects null (relevant to old deserialized instances)."
+          },
+          {
+            "location": "LogicalTypeJsonSerializer/Deserializer",
+            "checked": "JSON key changed with no fallback for the old key."
+          },
+          {
+            "location": "StructuredRelDataType.createRelDataTypeComparability",
+            "checked": "Rename only."
+          },
+          {
+            "location": "ExprCodeGenerator BridgingSqlFunction branch",
+            "checked": "CURRENT_WATERMARK and default branches preserved; GREATEST/LEAST dispatch added."
+          },
+          {
+            "location": "GenerateUtils",
+            "checked": "Message typo only."
+          },
+          {
+            "location": "ScalarOperatorGens.generateGreatestLeast",
+            "checked": "Checked evaluation order, per-record variable assignment and null handling."
+          },
+          {
+            "location": "PartitionTimeCommitPredicate / SortLimitOperator",
+            "checked": "Comment-only changes."
+          },
+          {
+            "location": "JSON plan .out files",
+            "checked": "Only reflect the renamed Java-serialized field and enum."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "GREATEST/LEAST read the first argument's result before its code has run",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1811,
+            "trigger": "The first argument is a computed expression with non-empty code, e.g. GREATEST(f1 + 1, f2), GREATEST(ABS(f1), f2) or GREATEST(LEAST(a, b), c).",
+            "wrong_behavior": "`T result = <head.resultTerm>;` is emitted before `$elementsCode`, which holds head.code. A nested GREATEST/LEAST refers to a local that is not yet declared, so compilation fails. For reusable local or member variables the value is unassigned (compile or verify failure) or, if held as a member, left over from the previous record, so it can win the comparison and give a wrong result.",
+            "evidence": "ScalarOperatorGens.scala:1808-1814 initialises result before $elementsCode; element.code appears only at :1791-1793. generateCallWithStmtIfArgsNotNull (GenerateUtils.scala:86-107) assigns its reusable resultTerm only inside the returned code. The ITCase uses only plain input refs as arguments.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Nullable DECIMAL argument that needs a precision or scale cast causes NPE",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1794,
+            "trigger": "GREATEST(d1, d2) with d1 DECIMAL(3,2) nullable and d2 DECIMAL(10,4), and a row where d1 is NULL.",
+            "wrong_behavior": "`cur = castIfNumeric(element)` is evaluated before `if (element.nullTerm)`, and line 1809 does the same for the head. DecimalDataUtils.castToDecimal(null, ..) calls dec.toBigDecimal() and throws NPE, failing the task (again after every restart on the same record) instead of returning NULL.",
+            "evidence": "ScalarOperatorGens.scala:1793-1797 and 1809; numericCasting decimal-to-decimal at :2421-2424; DecimalDataUtils.java:200-201. Open step: that the DECIMAL null default term is null.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Renaming the serialized field/enum of StructuredType leaves comparison null when old state is restored",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java",
+            "line": 297,
+            "trigger": "Restore a savepoint taken before this commit whose serializer snapshot holds an ExternalSerializer with a structured DataType (e.g. a RAW MapView accumulator field, or a POJO DataType).",
+            "wrong_behavior": "serialVersionUID is still 1, so Java deserialization succeeds but drops the old `comparision` field and leaves `comparison` null. The restored type is unequal to the same new type (NONE != null), and getComparison() users such as LogicalTypeDuplicator/DataTypeUtils (builder.comparison has checkNotNull) or createRelDataTypeComparability (switch on null) would throw NPE. If the JDK instead surfaces ClassNotFoundException for the removed enum class StructuredComparision, readOuterSnapshot fails and the restore fails.",
+            "evidence": "ExternalSerializer.java:261 and :271 Java-serialize and deserialize dataType; StructuredType.java:83 serialVersionUID=1L; the .out plan diffs show the serialized field name `comparision` and enum class name changing. Open step: whether a restore path actually calls getComparison on the restored type, and whether JDK ignores the missing enum class for a skipped field (I believe it does).",
+            "confidence": 0.5
+          },
+          {
+            "title": "JSON plan key renamed from \"comparision\" to \"comparison\" without reading the old key",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/serde/LogicalTypeJsonDeserializer.java",
+            "line": 307,
+            "trigger": "Deserialize a JSON plan persisted before this commit that contains a STRUCTURED_TYPE logical type.",
+            "wrong_behavior": "logicalTypeNode.get(\"comparison\") returns null and .asText() throws NPE, so the stored plan cannot be loaded.",
+            "evidence": "LogicalTypeJsonDeserializer.java:305-308; LogicalTypeJsonSerializer.java FIELD_NAME_COMPARISON = \"comparison\". JSON plans were still experimental at this time.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 9589,
+        "cache_read_input_tokens": 597172,
+        "cache_creation_input_tokens": 116300,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 9589,
+            "cacheReadInputTokens": 597172,
+            "cacheCreationInputTokens": 116300,
+            "webSearchRequests": 0,
+            "costUSD": 0.6208312,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4633,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 116300,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6208312,
+        "estimated_cost_usd": null,
+        "duration_s": 73.639
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "NullAwareComparator / RowUtils / GenericMapData / LogicalTypeRoot comment edits",
+            "checked": "Only message and comment spelling changes."
+          },
+          {
+            "location": "AggregateOperationFactory.visit(StructuredType)",
+            "checked": "Rename only; same FULL/EQUALS logic."
+          },
+          {
+            "location": "BuiltInFunctionDefinitions GREATEST/LEAST (and between/max/min renames)",
+            "checked": "Argument count from(1), comparable FULL, nullable(COMMON) output, runtimeProvided. Traced mixed, NULL and datetime argument types into codegen."
+          },
+          {
+            "location": "InputTypeStrategies.comparable, ComparableTypeStrategy, SpecificInputTypeStrategies",
+            "checked": "Rename only; checked which type pairs they admit for the new functions."
+          },
+          {
+            "location": "StructuredType enum, builder, field, getter, copy, equals, hashCode",
+            "checked": "Consistent rename; checked effect on the Java-serialized form and public API."
+          },
+          {
+            "location": "LogicalTypeDuplicator, DataTypeUtils builder calls",
+            "checked": "Rename only."
+          },
+          {
+            "location": "LogicalTypeJsonSerializer/Deserializer",
+            "checked": "JSON key changed on both sides; old key is no longer read."
+          },
+          {
+            "location": "StructuredRelDataType.createRelDataTypeComparability",
+            "checked": "Rename only; a null comparison would NPE in the switch."
+          },
+          {
+            "location": "ExprCodeGenerator BridgingSqlFunction match",
+            "checked": "CURRENT_WATERMARK and default paths are preserved; GREATEST/LEAST requireComparable and the greatest flag are right."
+          },
+          {
+            "location": "GenerateUtils raw type error message",
+            "checked": "Spelling only."
+          },
+          {
+            "location": "ScalarOperatorGens.generateGreatestLeast",
+            "checked": "Hand-traced the emitted Java for input refs, computed operands, nulls, numeric widening, datetime, binary and NULL literals."
+          },
+          {
+            "location": "PartitionTimeCommitPredicate, SortLimitOperator",
+            "checked": "Comment spelling only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "GREATEST/LEAST reads the first operand before that operand's code has run",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1812,
+            "trigger": "A computed first argument, e.g. GREATEST(f1 + 1, 0), LEAST(ABS(x), y) or GREATEST(GREATEST(a, b), c).",
+            "wrong_behavior": "The emitted code is `T result = <head.resultTerm>; boolean nullTerm = false; <head.code> ...`. For ordinary calls, result$N is a method local that head.code has not assigned yet. The generated class then fails compilation or bytecode verification, or starts from a stale value if the local is held as a field. For a nested GREATEST the term is declared inside head.code, so it is an unknown variable and compilation fails. The query fails or returns a wrong maximum or minimum.",
+            "evidence": "ScalarOperatorGens.scala generateGreatestLeast: `$resultTypeTerm $result = ${castIfNumeric(elements.head)};` precedes `$elementsCode`, which holds `${element.code}`. GenerateUtils.scala:86-124 assigns resultTerm only inside operand code. CodeGeneratorContext.scala:168-173 declares it uninitialized. The tests only use input refs first, whose code is empty.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Widening cast runs before the null check, so a NULL DECIMAL argument throws NPE",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1800,
+            "trigger": "A nullable DECIMAL column holding NULL, combined with a different precision, scale or numeric type, e.g. GREATEST(dec_10_2_col, 1.555) or LEAST(dec_col, double_col).",
+            "wrong_behavior": "The job fails with NullPointerException instead of returning NULL. The first-argument initialisation `result = cast(head)` and `cur = cast(element)` both execute before `element.nullTerm` is tested.",
+            "evidence": "Lines 1798-1803 and 1814. primitiveDefaultValue(DECIMAL) is \"null\" (CodeGenUtils.scala:230). DecimalDataUtils.castToDecimal and castToDouble call methods on dec (DecimalDataUtils.java:196-202). numericCasting emits exactly these calls (ScalarOperatorGens.scala:2421-2436).",
+            "confidence": 0.9
+          },
+          {
+            "title": "A NULL result leaves resultTerm as a null boxed object, breaking the codegen default-value convention",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1817,
+            "trigger": "`WHERE GREATEST(nullable_bool, FALSE)` with a NULL row. Also a nested widening such as GREATEST(bigint_col, GREATEST(nullable_int, 1)), once the ordering bug is fixed or when the nested call is not first.",
+            "wrong_behavior": "`if (result)` in the filter unboxes null and throws NPE. `new java.lang.Integer(innerResult).longValue()` in an outer call likewise unboxes null and throws NPE. Other generators expect a primitive default with nullTerm set.",
+            "evidence": "`if ($nullTerm) { $result = null; }` with result of the boxed type from boxedTypeTermForType. CalcCodeGenerator.scala:174 emits `if (${filterCondition.resultTerm})` with no null guard. numericCasting at ScalarOperatorGens.scala:2439-2444 passes the term to a primitive constructor.",
+            "confidence": 0.82
+          },
+          {
+            "title": "An untyped NULL literal argument makes code generation throw",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1786,
+            "trigger": "SELECT GREATEST(int_col, NULL), which validation admits because ComparableTypeStrategy treats NULL as comparable with everything.",
+            "wrong_behavior": "The common type is INT, so numericCasting(NULL, INT) is called. It reaches `throw CodeGenException(\"Unsupported casting from NULL to INT\")` instead of returning NULL. Unproven step: that the planner keeps the operand typed NULL rather than inserting a cast.",
+            "evidence": "ComparableTypeStrategy.java:130-133; LogicalTypeMerging.java:186-197; ScalarOperatorGens.scala:2416-2450 has no NULL branch.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Admitted argument types without a usable compareTo or cast produce uncompilable code (BINARY, DATE mixed with TIMESTAMP)",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1806,
+            "trigger": "GREATEST(bytes_a, bytes_b), or GREATEST(date_col, timestamp_col).",
+            "wrong_behavior": "Validation and requireComparable accept these. For BINARY the code calls `byte[].compareTo`, which does not compile. For DATE with TIMESTAMP, one int operand or TimestampData operand is assigned unconverted to the other's type, since only numerics are cast, so compilation fails.",
+            "evidence": "boxedTypeTermForType(BINARY) is \"byte[]\" (CodeGenUtils.scala:193). TypeCheckUtils.java:129-131 excludes only raw, map, multiset, row and array. ComparableTypeStrategy.java:144-160 admits DATETIME and BINARY mixes. castIfNumeric leaves non-numerics unchanged. LogicalTypeCasts.java:181-182 allows the DATE/TIMESTAMP implicit cast used by findCommonType.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Renaming the serialized StructuredType field and enum breaks previously serialized types and the public API",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java",
+            "line": 297,
+            "trigger": "Restoring a savepoint or plan written before this commit whose ExternalSerializer snapshot holds a Java-serialized DataType with a StructuredType (e.g. MapView accumulators). Or user code calling comparision() or getComparision().",
+            "wrong_behavior": "serialVersionUID is still 1, so old bytes deserialize with the unknown `comparision` field skipped and `comparison` left null. Later getComparison().name(), the StructuredRelDataType switch, or builder.comparison(null) throws NPE, and equals() differs from a freshly built type. Old JSON plans with key \"comparision\" NPE in the deserializer, and user code using the old names no longer compiles. Unproven step: which restore paths call getComparison on the deserialized type.",
+            "evidence": "StructuredType.java:83 (serialVersionUID = 1L) and the renamed field; ExternalSerializer.java:261,271 Java-serialize and deserialize dataType; LogicalTypeJsonDeserializer.java:305-308 reads only the new key. The updated .out plan blobs show the changed serialized form.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 24,
+        "output_tokens": 17388,
+        "cache_read_input_tokens": 1485548,
+        "cache_creation_input_tokens": 136708,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 24,
+            "outputTokens": 17388,
+            "cacheReadInputTokens": 1485548,
+            "cacheCreationInputTokens": 136708,
+            "webSearchRequests": 0,
+            "costUSD": 0.8693148,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8455,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 136708,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8693148,
+        "estimated_cost_usd": null,
+        "duration_s": 124.758
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "Trigger: the first argument of GREATEST/LEAST is a computed expression with non-empty code, e.g. GREATEST(f1 + 1, 2), LEAST(ABS(x), y) or GREATEST(LEAST(a, b), c). In ScalarOperatorGens.generateGreatestLeast the emitted code starts with `$result = castIfNumeric(elements.head)`, but elements.head.code is only emitted later inside $elementsCode. The generated Java therefore reads the operand's result variable before it is declared or assigned. Compilation of the generated class fails (undeclared or unassigned local), or a stale value from a previous record is used if the variable is held as a member, giving a wrong result.",
+            "reason": "The template puts the head initialisation before $elementsCode, which is the only place element.code is emitted. GenerateUtils.generateCallWithStmtIfArgsNotNull assigns its resultTerm only inside the returned code, and a nested GREATEST declares its result inside its own code. The tests only pass plain input references.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "claim": "Trigger: a nullable DECIMAL argument that is NULL in a row and needs conversion to the common type, e.g. GREATEST(d1 DECIMAL(3,2), d2 DECIMAL(10,4)) or LEAST(dec_col, double_col). generateGreatestLeast evaluates castIfNumeric(element) for `cur`, and castIfNumeric(elements.head) for the initial `result`, before it tests element.nullTerm. DecimalDataUtils.castToDecimal(null, ...) or castToDouble(null) then throws NullPointerException and the job fails, although the documentation promises NULL.",
+            "reason": "primitiveDefaultValue for DECIMAL is null, numericCasting emits an unguarded DECIMAL_UTIL.castToDecimal/castToX call, and castToDecimal dereferences dec immediately. The null check comes only after the cast.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C3"
+            ],
+            "claim": "Trigger: a GREATEST/LEAST call that evaluates to NULL is used where the generated code reads the result term without a null guard, e.g. `WHERE GREATEST(nullable_bool, FALSE)`, or a nested call that is widened, such as GREATEST(bigint_col, GREATEST(nullable_int, 1)). generateGreatestLeast declares the result with the boxed type and sets `$result = null` when any argument is NULL, instead of leaving the primitive default value that other generators provide. `if (result)` in the Calc filter, or `new Integer(result).longValue()` in the outer call, unboxes null and throws NullPointerException, so the job fails instead of filtering the row or returning NULL.",
+            "reason": "CalcCodeGenerator emits `if (${filterCondition.resultTerm})` without looking at nullTerm, and relies on the convention that a null boolean has the default false (GenerateUtils sets resultTerm to primitiveDefaultValue). The new code sets a boxed null. BOOLEAN passes both ComparableTypeStrategy and requireComparable.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3"
+            ],
+            "claim": "Trigger: GREATEST/LEAST over BINARY/VARBINARY/BYTES arguments, e.g. GREATEST(bytes_a, bytes_b). Validation (ComparableTypeStrategy) and requireComparable both accept binary types, but generateGreatestLeast declares the values as `byte[]` and emits `result.compareTo(cur)`. byte[] has no compareTo, so the generated class does not compile and an accepted query fails with an internal code generation error.",
+            "reason": "boxedTypeTermForType maps BINARY/VARBINARY to byte[], and TypeCheckUtils.isComparable does not exclude binary. The regular comparison codegen in the same file handles binary explicitly with SqlFunctionUtils.byteArrayCompare; the new code has no such branch.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C5"
+            ],
+            "claim": "Trigger: GREATEST/LEAST with mixed temporal argument types that validation accepts. generateGreatestLeast converts operands to the common type only when that type is numeric (castIfNumeric), so temporal operands are used unconverted. For TIMESTAMP mixed with TIMESTAMP_LTZ the common type is TIMESTAMP_LTZ and both are TimestampData, so a wall-clock value is compared with, and returned as, an epoch instant. In a non-UTC session time zone this silently gives a wrong winner or a value shifted by the zone offset. For DATE mixed with TIMESTAMP the common type is DATE, so a TimestampData term is assigned to an Integer variable and the generated code does not compile. (The BINARY part of statements-C5 is the separate byte[] case.)",
+            "reason": "ComparableTypeStrategy accepts any DATETIME pair and returns the argument types unchanged, so it requests no casts. createCommonTimestampType yields TIMESTAMP_LTZ, and the implicit cast rules allow TIMESTAMP to DATE, so findCommonType succeeds in both cases. castIfNumeric then returns the raw term. The regular comparison codegen refuses to compare TIMESTAMP with TIMESTAMP_LTZ directly.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "statements-C4"
+            ],
+            "claim": "Trigger: an untyped NULL literal together with a numeric argument, e.g. SELECT GREATEST(int_col, NULL). ComparableTypeStrategy accepts NULL with every type and findCommonType ignores it, so the common type is INT. generateGreatestLeast then calls numericCasting(NULL, INT), which has no branch for the NULL type and throws CodeGenException \"Unsupported casting from NULL to INT\" instead of returning NULL.",
+            "reason": "The strategy, the type merging and numericCasting behave as claimed. Whether the operand still has type NULL when it reaches code generation depends on the validator, operand inference and SQL-to-Rel conversion, which have not been read.",
+            "route": "verify",
+            "question": "For SELECT GREATEST(int_col, NULL), or the equivalent Table API call, which logical type does the NULL operand have when ExprCodeGenerator passes it to generateGreatestLeast?"
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C3",
+              "statements-C6"
+            ],
+            "claim": "Trigger: restoring a savepoint written before this commit whose state serializer snapshot is an ExternalSerializerSnapshot holding a Java-serialized DataType with a StructuredType (e.g. MapView/ListView or structured/POJO accumulators). The commit renames the serialized field `comparision` to `comparison` and the enum StructuredComparision to StructuredComparison, while StructuredType keeps serialVersionUID = 1L. Old bytes would then deserialize with `comparison` == null, or fail because the old enum class is missing. The restore could fail with ClassNotFoundException or NullPointerException, or the restored type could be unequal to the new one and be treated as incompatible.",
+            "reason": "ExternalSerializerSnapshot does write and read the DataType with Java serialization, and the field and enum were renamed. Still open are how deserialization treats the missing enum class, and whether anything on the restore path fails on, or compares, the null field.",
+            "route": "verify",
+            "question": "When state with an ExternalSerializerSnapshot containing a StructuredType written before the rename is restored with the new classes, what happens in readOuterSnapshot, restoring the serializer and the schema compatibility check: does any step throw or report incompatibility because of the renamed field or enum class?"
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "contracts-C7",
+              "runtime-C4",
+              "contracts-D1"
+            ],
+            "claim": "Remaining candidates without a change request: ARRAY/ROW/MAP/RAW arguments pass validation and are then rejected in code generation; the @PublicEvolving StructuredType API is renamed without deprecated aliases; the JSON plan key `comparision` is renamed without reading the old key; and the dismissed concern that result nullability is lost.",
+            "reason": "Unsupported constructed and RAW types fail immediately at planning with a clear 'Comparable type expected' error, a limit that comes from the shared isComparable check. The API and JSON key renames are a deliberate typo fix in an evolving API and an experimental plan format. The nullability dismissal holds: the output strategy is wrapped in nullable(...), and findCommonType keeps nullability when any argument is nullable.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 8950,
+        "cache_read_input_tokens": 378504,
+        "cache_creation_input_tokens": 141252,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 9516,
+            "cacheReadInputTokens": 378504,
+            "cacheCreationInputTokens": 141252,
+            "webSearchRequests": 0,
+            "costUSD": 1.3960688,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3493,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 141252,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.3960688,
+        "estimated_cost_usd": null,
+        "duration_s": 260.208
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "proof": "Answer to the deciding question: the operand has logical type NULL. Traced by reading the code; no query was run.\n\nSQL path:\n1. SqlValidatorImpl.inferUnknownTypes (1896-1914) calls TypeInferenceOperandInference, which uses ComparableTypeStrategy.inferInputTypes. That method accepts NULL with any type (ComparableTypeStrategy.java:130-133) and returns the argument types unchanged (line 109), so the literal's inferred type is NULL.\n2. NULL is not `unknownType`, so the \"Illegal use of 'NULL'\" branch (SqlValidatorImpl.java:1830-1838) is skipped. Line 1853 sets the validated type to NULL.\n3. TypeInferenceOperandChecker.insertImplicitCasts compares the argument type with that same expected type (NULL with NULL), so it adds no cast.\n\nTable API path: ExpressionConverter.java:107-114 builds makeNullLiteral with the literal's own NULL type.\n\nCode generation:\n1. ExprCodeGenerator.visitCall (490-501) gives a type to an untyped NULL only for operand 0 of operators whose return type inference is ReturnTypes.ARG0. Other operands go through visitLiteral (414-423), then generateNullLiteral with resultType NULL.\n2. requireComparable lets NULL through (TypeCheckUtils.java:129-131).\n3. In generateGreatestLeast, findCommonType skips NULL (LogicalTypeMerging.java:358-361) and returns INT. castIfNumeric (ScalarOperatorGens.scala:1784-1786) then calls numericCasting(NULL, INT).\n4. In numericCasting, isInteroperable is false because the type roots differ (PlannerTypeUtils.java:102). Every other branch needs a numeric, decimal or integer operand, so it reaches `throw new CodeGenException(\"Unsupported casting from $operandType to $resultType.\")`.\n\nNon-numeric common types are not handled either. castIfNumeric returns the raw term, which is `((java.lang.Object) null)` because CodeGenUtils.scala:209 maps NULL to Object. That term is assigned to a BinaryStringData or TimestampData variable without a cast.\n\nThe new ITCase covers only a typed nullable INT column (f0), never an untyped NULL.",
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "GREATEST/LEAST with an untyped NULL literal fails in code generation instead of returning NULL",
+        "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+        "line": 1786,
+        "failure": "`SELECT GREATEST(int_col, NULL)` passes validation because `ComparableTypeStrategy` accepts NULL with any type, and the literal reaches `generateGreatestLeast` still typed `NULL`. `findCommonType` ignores NULL and returns INT, so `castIfNumeric` calls `numericCasting(NULL, INT)`. That method has no branch for NULL and throws `CodeGenException: Unsupported casting from NULL to INT`. The documentation added in this commit says the function returns NULL if any argument is NULL.",
+        "fix": "In `castIfNumeric`, handle operands whose type root is `NULL` first and return `s\"(($resultTypeTerm) null)\"`, for numeric and non-numeric common types alike. The existing `nullTerm` check then yields NULL. Add tests for `GREATEST(f1, NULL)`, `GREATEST(NULL, f1)` and a STRING variant.",
+        "also_found": [
+          {
+            "severity": "BLOCKING",
+            "title": "The first argument's result is read before its code runs, so nested or computed first arguments break",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1811,
+            "failure": "For `GREATEST(GREATEST(a, b), c)`, line 1811 emits `Integer result$N = <head.resultTerm>;` before `$elementsCode`, which contains `elements.head.code`. The inner call declares its result variable inside that code, so the outer initializer refers to a variable that is not declared yet and the generated class does not compile. With a computed first argument such as `GREATEST(a + 1, b)`, the initializer reads the reusable `result$` variable (declared without a value by `addReusableLocalVariable`) before `a + 1` is assigned to it. The tests only pass plain columns, whose code is already emitted by input unboxing.",
+            "fix": "Do not initialize from `elements.head` up front. Emit `$resultTypeTerm $result = null;` and, in the loop after `${element.code}`, assign `$result = $cur` when `$result == null` or the comparison requires it. Add tests for a nested call and an arithmetic expression as the first argument."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 11807,
+        "cache_read_input_tokens": 341273,
+        "cache_creation_input_tokens": 73845,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 11807,
+            "cacheReadInputTokens": 341273,
+            "cacheCreationInputTokens": 73845,
+            "webSearchRequests": 0,
+            "costUSD": 0.8952106,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3165,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 73845,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8952106,
+        "estimated_cost_usd": null,
+        "duration_s": 86.841
+      }
+    },
+    {
+      "name": "verify-2",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Renaming StructuredType's serialized field makes old aggregation state incompatible on restore",
+        "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java",
+        "line": 297,
+        "proof": "Settled by reading the code; I could not run a restore. The failure goes through RowDataSerializerSnapshot, not ExternalSerializerSnapshot.\n\n1. Lost value: StructuredType.java:83 keeps `serialVersionUID = 1L`, while the field at :297 is renamed from `comparision` to `comparison` and its enum class is renamed too. Standard Java deserialization accepts the old stream and discards the field that no longer exists locally, including the unresolvable enum class. The new `comparison` field stays null, and there is no readObject/readResolve to repair it.\n\n2. ExternalSerializerSnapshot alone does not fail: it does not override resolveOuterSchemaCompatibility, and the default in CompositeTypeSerializerSnapshot.java:332-335 is COMPATIBLE_AS_IS. It never compares the DataType or calls getComparison().\n\n3. RowDataSerializerSnapshot does fail: writeSnapshot Java-serializes every field's LogicalType (`InstantiationUtil.serializeObject(stream, previousType)`) and readSnapshot deserializes them. resolveSchemaCompatibility then does `if (!Arrays.equals(previousTypes, newRowSerializer.types)) return TypeSerializerSchemaCompatibility.incompatible();`. StructuredType.equals (:455) checks `comparison == that.comparison`, which is null (restored) against NONE (the builder default at :209), so the types are unequal.\n\n4. Reachable from ordinary SQL: GroupAggFunction.java:114 builds its accumulator state type with `InternalTypeInfo.ofFields(accTypes)`, and WindowOperator.java:260 uses `new RowDataSerializer(accumulatorTypes)`. accTypes contains a StructuredType for built-in aggregates whose accumulator is `DataTypes.STRUCTURED(...)`: MaxWithRetractAggFunction:60, MinWithRetractAggFunction:60, FirstValueWithRetractAggFunction:61, LastValueWithRetractAggFunction:61, ListAggWithRetractAggFunction:57, CollectAggFunction:61, LagAggFunction:71. It also does for UDAFs with POJO accumulators (DataTypeExtractor.java:519). DataViewUtils.adjustDataViews replaces only the inner MapView/ListView fields with RAW, so the outer StructuredType remains.\n\n5. The job fails: HeapKeyedStateBackend.java:210-211 and RocksDBKeyedStateBackend.java:703-704 throw StateMigrationException when the state serializer is incompatible.",
+        "failure": "Take a savepoint before this commit of a SQL job whose aggregate has a structured accumulator, e.g. MAX/MIN over a retracting input, COLLECT, or a UDAF with a POJO accumulator, and restore it with this commit. `serialVersionUID` is still 1, so the old `comparision` value is silently dropped and the restored StructuredType has `comparison == null`. RowDataSerializerSnapshot.resolveSchemaCompatibility compares the restored types with the new ones using equals(), and null differs from NONE. It returns incompatible, and both the heap and RocksDB backends throw StateMigrationException, so the unchanged query cannot be restored.",
+        "fix": "Drop the rename of the `comparision` field and the `StructuredComparision` enum from this commit, since GREATEST/LEAST does not need it. That also keeps this @PublicEvolving API (`getComparision()`, `Builder.comparision()`) source compatible. If the rename must stay, keep the old enum class and read the old field in a custom `readObject` (via `serialPersistentFields`/`GetField`), mapping it to the new value, and add a restore test with a snapshot written by the old version.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 5947,
+        "cache_read_input_tokens": 150566,
+        "cache_creation_input_tokens": 63516,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 5947,
+            "cacheReadInputTokens": 150566,
+            "cacheCreationInputTokens": 63516,
+            "webSearchRequests": 0,
+            "costUSD": 0.6572131999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1950,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 63516,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6572131999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 46.284
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "GREATEST/LEAST reads the first argument's result before its code runs, so computed or nested first arguments break",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1811,
+            "failure": "The generated code starts with `$resultTypeTerm $result = ${castIfNumeric(elements.head)};`, but `elements.head.code` is only emitted later, inside `$elementsCode`. For `GREATEST(f1 + 1, 2)`, `LEAST(ABS(x), y)` or `GREATEST(GREATEST(a, b), c)`, the initializer therefore reads the operand's result variable before it is declared or assigned. The generated class fails to compile, or, if the variable is held as a member, a stale value from a previous record is used and the result is wrong. The tests only pass plain column references, whose code is already emitted by input unboxing.",
+            "fix": "Do not initialize from `elements.head` up front. Emit `$resultTypeTerm $result = null;` and, in the loop after `${element.code}` and the null check, assign `$result = $cur` when `$result == null` or the comparison requires it. Add tests with an arithmetic expression, a function call and a nested GREATEST/LEAST as the first argument."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "NULL DECIMAL arguments are cast before the null check and throw NullPointerException",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1796,
+            "failure": "`$cur = ${castIfNumeric(element)}` runs before `element.nullTerm` is tested, and the initial `$result = castIfNumeric(elements.head)` at line 1811 is not guarded at all. For a nullable DECIMAL that needs conversion, e.g. `GREATEST(d1 DECIMAL(3,2), d2 DECIMAL(10,4))` or `LEAST(dec_col, double_col)`, a NULL value has a null result term. `DecimalDataUtils.castToDecimal(null, ...)` or `castToDouble(null)` dereferences it and throws NullPointerException. The job fails, although the documentation promises NULL.",
+            "fix": "Test `element.nullTerm` first and evaluate `castIfNumeric(element)` only in the non-null branch. Remove the unguarded cast of `elements.head` from the initializer. Add tests with NULL DECIMAL values of differing precision/scale and DECIMAL mixed with DOUBLE."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "A NULL result is returned as a boxed null, so consumers that unbox the result term throw NullPointerException",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1815,
+            "failure": "The result is declared with the boxed type and set to `null` when any argument is NULL. Other generators leave the primitive default value in the result term, and consumers rely on that convention. In `WHERE GREATEST(nullable_bool, FALSE)`, CalcCodeGenerator emits `if (result)` without checking the null term. In `GREATEST(bigint_col, GREATEST(nullable_int, 1))`, the outer call emits `new Integer(result).longValue()`. Both unbox null and throw NullPointerException, so the job fails instead of filtering the row or returning NULL.",
+            "fix": "Return a result term that follows the codegen convention: declare it with `primitiveTypeTermForType(resultType)`, initialize it to `primitiveDefaultValue(resultType)`, and assign it from the boxed working variable only when `$nullTerm` is false. Add tests for a nullable BOOLEAN call in WHERE and for a nested call that returns NULL and is widened."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "GREATEST/LEAST on BINARY/VARBINARY/BYTES passes validation but generates code that does not compile",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1800,
+            "failure": "ComparableTypeStrategy and `requireComparable` both accept binary types. For `GREATEST(bytes_a, bytes_b)`, the values are declared as `byte[]` and the generator emits `$result.compareTo($cur)`. `byte[]` has no `compareTo`, so an accepted query fails with an internal code generation error.",
+            "fix": "Generate the comparison by type, and for binary types use `SqlFunctionUtils.byteArrayCompare(result, cur)`, as the regular comparison codegen in this file does. Add tests for BINARY/VARBINARY/BYTES arguments. Otherwise reject binary types during validation."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Mixed temporal arguments are never converted to the common type, giving wrong results or uncompilable code",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1788,
+            "failure": "`castIfNumeric` converts operands only when the common type is numeric and otherwise returns the raw term. ComparableTypeStrategy accepts any pair of datetime types and requests no casts. For TIMESTAMP mixed with TIMESTAMP_LTZ, the common type is TIMESTAMP_LTZ and both values are TimestampData, so a wall-clock value is compared with, and returned as, an epoch instant. In a non-UTC session time zone this silently picks the wrong winner or returns a value shifted by the zone offset. For DATE mixed with TIMESTAMP, the common type is DATE, so a TimestampData term is assigned to an Integer variable and the generated class does not compile.",
+            "fix": "Cast every operand whose type differs from the common type using the regular cast codegen (with the session time zone), after the null check, or have the input type strategy request implicit casts to the common type. If a temporal combination has no sensible common type, reject it during validation. Add tests for TIMESTAMP with TIMESTAMP_LTZ in a non-UTC session time zone and for DATE with TIMESTAMP."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "GREATEST/LEAST with an untyped NULL literal fails in code generation instead of returning NULL",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/ScalarOperatorGens.scala",
+            "line": 1786,
+            "failure": "`SELECT GREATEST(int_col, NULL)` passes validation because ComparableTypeStrategy accepts NULL with any type, and the literal reaches `generateGreatestLeast` still typed NULL. `findCommonType` ignores NULL and returns INT, so `castIfNumeric` calls `numericCasting(NULL, INT)`. That method has no branch for NULL and throws `CodeGenException: Unsupported casting from NULL to INT`. For non-numeric common types, the raw term `((java.lang.Object) null)` is assigned to e.g. a BinaryStringData or TimestampData variable without a cast. The documentation added in this commit says the function returns NULL if any argument is NULL.",
+            "fix": "In `castIfNumeric`, handle operands whose type root is `NULL` first and return `s\"(($resultTypeTerm) null)\"`, for numeric and non-numeric common types alike. The existing `nullTerm` check then yields NULL. Add tests for `GREATEST(f1, NULL)`, `GREATEST(NULL, f1)` and a STRING variant."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Renaming StructuredType's serialized field makes old aggregation state incompatible on restore",
+            "file": "flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/StructuredType.java",
+            "line": 297,
+            "failure": "Take a savepoint before this commit of a SQL job whose aggregate has a structured accumulator, e.g. MAX/MIN over a retracting input, COLLECT, or a UDAF with a POJO accumulator, and restore it with this commit. `serialVersionUID` is still 1, so Java deserialization silently drops the old `comparision` value and the restored StructuredType has `comparison == null`. `RowDataSerializerSnapshot.resolveSchemaCompatibility` compares the restored types with the new ones using equals(), and null differs from NONE. It returns incompatible, and both the heap and RocksDB backends throw StateMigrationException, so the unchanged query cannot be restored.",
+            "fix": "Drop the rename of the `comparision` field and the `StructuredComparision` enum from this commit, since GREATEST/LEAST does not need it. That also keeps this @PublicEvolving API (`getComparision()`, `Builder.comparision()`) source compatible. If the rename must stay, keep the old enum class and read the old field in a custom `readObject` (via `serialPersistentFields`/`GetField`), mapping it to the new value, and add a restore test with a snapshot written by the old version."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 3972,
+        "cache_read_input_tokens": 82069,
+        "cache_creation_input_tokens": 14873,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 3972,
+            "cacheReadInputTokens": 82069,
+            "cacheCreationInputTokens": 14873,
+            "webSearchRequests": 0,
+            "costUSD": 0.2148618,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 291,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 14873,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2148618,
+        "estimated_cost_usd": null,
+        "duration_s": 28.647
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "GREATEST/LEAST reads the first argument's result before its code runs",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In ScalarOperatorGens.generateGreatestLeast, the emitted code starts with `$result = ${castIfNumeric(elements.head)}`. `elements.head.code` is only emitted afterwards, inside $elementsCode. Only plain input references are safe, because generateInputAccess (GenerateUtils.scala:599-600) hoists their code and returns empty code. Computed operands carry their assignment in `.code` (GenerateUtils.scala:98-108), so the initializer reads an unassigned local. A nested GREATEST declares its result inside its own code, so it is not even declared yet. Calls such as GREATEST(a + 1, b) are ordinary usage, and the tests only cover column references."
+      },
+      {
+        "title": "NULL DECIMAL arguments are cast before the null check and throw NPE",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "`$cur = castIfNumeric(element)` is emitted before `if (element.nullTerm)`, and the initial `$result` cast has no guard at all. When precision/scale differ or the common type is DOUBLE, numericCasting (ScalarOperatorGens.scala:2421-2436) emits castToDecimal/castToDouble. DecimalDataUtils.castToDecimal (DecimalDataUtils.java:200-201) calls dec.toBigDecimal() directly. A null DECIMAL field has a null result term, so a nullable DECIMAL column mixed with another numeric type fails the job instead of returning the documented NULL."
+      },
+      {
+        "title": "NULL result is returned as a boxed null, so consumers that unbox it throw NPE",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "generateGreatestLeast declares `$result` with boxedTypeTermForType and sets it to null when any argument is NULL. Other generators leave a primitive default value (GenerateUtils.scala:88-102). CalcCodeGenerator.scala:174 and 191 emit `if (${filterCondition.resultTerm})` without checking the null term, so WHERE GREATEST(nullable_bool, FALSE) unboxes null; BOOLEAN passes ComparableTypeStrategy. A nested call that needs widening also emits `new Integer(result).longValue()` (ScalarOperatorGens.scala:2439-2443) before the null check."
+      },
+      {
+        "title": "GREATEST/LEAST on BINARY/VARBINARY generates code that does not compile",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ComparableTypeStrategy.java:156-160 and 178-179 accept binary types, and TypeCheckUtils.isComparable (TypeCheckUtils.java:129-131) does not exclude them. boxedTypeTermForType returns `byte[]` for BINARY/VARBINARY (CodeGenUtils.scala:193). The generator always emits `$result.compareTo($cur)`, which does not exist on byte[]. The regular comparison codegen special-cases this with byteArrayCompare (ScalarOperatorGens.scala:625). A validated query therefore fails with an internal compile error."
+      },
+      {
+        "title": "Mixed temporal arguments are never converted to the common type",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ComparableTypeStrategy.java:144-148 accepts any DATETIME pair and returns the argument types unchanged (line 109), so no implicit casts are inserted. castIfNumeric converts only when the common type is numeric. For DATE with TIMESTAMP, findCommonCastableType yields DATE, because LogicalTypeCasts.java:181-182 allows an implicit TIMESTAMP to DATE cast. A TimestampData term is then assigned to an Integer variable, which does not compile. TIMESTAMP and TIMESTAMP_LTZ both map to TimestampData, so they are compared raw without session time zone conversion and can silently give wrong results."
+      },
+      {
+        "title": "GREATEST/LEAST with an untyped NULL literal fails in code generation",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "ComparableTypeStrategy.java:130-133 explicitly accepts NULL and says the result should be null. Operand inference assigns the NULL type to the literal (TypeInferenceOperandInference.java:100-103), and FunctionITCase.java:535 already passes a bare NULL to a function with a NULL-typed parameter through SQL. findCommonType skips NULL and returns e.g. INT. numericCasting(NULL, INT) then matches no branch and throws 'Unsupported casting' (ScalarOperatorGens.scala:2449-2451). visitCall only gives a type to NULL literals for ReturnTypes.ARG0 operators (ExprCodeGenerator.scala:495-498). This contradicts the documented NULL result."
+      },
+      {
+        "title": "Renaming StructuredType's serialized field makes old aggregation state incompatible on restore",
+        "status": "confirmed",
+        "would_fix": false,
+        "reason": "The mechanism holds by reading the code. StructuredType keeps serialVersionUID = 1 (StructuredType.java:83), so the old `comparision` field is dropped and `comparison` is restored as null. equals() compares that field, and RowDataSerializer.java:343-344 returns incompatible when the types differ. However, Flink does not guarantee SQL/Table state compatibility across versions, and the rename is a deliberate typo cleanup that also regenerated the affected JSON plan files. A maintainer would not revert it or add custom readObject migration code for this."
+      }
+    ],
+    "usage": {
+      "input_tokens": 16,
+      "output_tokens": 15517,
+      "cache_read_input_tokens": 1092141,
+      "cache_creation_input_tokens": 196540,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 16,
+          "outputTokens": 15517,
+          "cacheReadInputTokens": 1092141,
+          "cacheCreationInputTokens": 196540,
+          "webSearchRequests": 0,
+          "costUSD": 2.1011522,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 4163,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 196540,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 2.1011522,
+      "estimated_cost_usd": null,
+      "duration_s": 115.093
+    }
+  },
+  "timestamp": "2026-12-24T18:11:46.191272+00:00"
+}

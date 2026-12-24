@@ -1,0 +1,734 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-22167",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "cb4bc980bd6700b4d3d9ce90de1bfe2a2b4d1f63",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] reorder applies the inverse permutation, so reordered column lists write values to the wrong columns\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala:275`\n\n- **Failure:** `targetPosition[k]` holds the source index of the k-th sink field (built at line 182 with `targetColumns.indexOf(targetField)`). `reorder` uses it the other way round: `targetList(targetPosition.get(idx)) = sourceList.get(idx)`. This is only correct when the permutation is its own inverse. For sink `(a INT, b INT, c INT)` and `INSERT INTO t (b, c, a) SELECT vb, vc, va FROM s` (or the VALUES form), `targetPosition` is `[2, 0, 1]` and the projection becomes `(vc, va, vb)` instead of `(va, vb, vc)`. When the types are compatible, values are silently written to the wrong columns. Otherwise a spurious type mismatch is raised. The new tests only use the self-inverse order `(e, d, c)`, so they do not catch this.\n- **Fix:** Build the list as `targetList(idx) = sourceList.get(targetPosition.get(idx))`, iterating over `targetPosition`. Add SELECT and VALUES tests with a non-self-inverse order such as `(b, c, a)`.\n\n## 2. [MAJOR] Target row type drops persisted METADATA columns, breaking or corrupting inserts into such sinks\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala:297`\n\n- **Failure:** `createTargetRowType` now uses `buildPhysicalRelNodeRowType`, which keeps only physical columns. `DynamicSinkUtils` validates the query against `schema.toPersistedRowDataType()`, which includes non-VIRTUAL METADATA columns. For `t (a STRING, m STRING METADATA, p STRING) PARTITIONED BY (p)`, `INSERT INTO t PARTITION (p='x') SELECT a, m FROM s` is rewritten to `(a, 'x', m)`. This silently swaps `m` and `p`, or fails if the types are incompatible. It is a regression, because static-partition inserts used the full row type before this commit. In addition, naming `m` in a column list fails with an unknown target column error. Omitting `m` does not pad it with NULL, so the insert fails with 'Different number of columns'.\n- **Fix:** Derive the target row type from the persisted columns (physical plus non-virtual metadata, excluding computed columns), in the same order as `schema.toPersistedRowDataType()`. Add tests for static-partition and column-list inserts into a sink with a persisted METADATA column.\n\n## 3. [MAJOR] INSERT with table hints and a column list fails with ClassCastException\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala:113`\n\n- **Failure:** For `INSERT INTO t /*+ OPTIONS('k'='v') */ (a, b) SELECT ...`, the insert target is a `SqlTableRef`, not a `SqlIdentifier`. The guard widened to `r.getTargetColumnList != null` now sends this statement into the rewriter. There `sqlInsert.getTargetTable.asInstanceOf[SqlIdentifier]` throws a ClassCastException, surfaced as 'SQL validation failed'. Before this commit, such statements without static partitions never reached the cast.\n- **Fix:** Resolve the table name with `sqlInsert.getTargetTableID`, which already handles `SqlTableRef` and is what `SqlToOperationConverter` uses. Add a test that combines an OPTIONS hint with a column list.\n\n## 4. [MAJOR] Column-list inserts from UNION, ORDER BY/LIMIT or WITH queries are now rejected\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala:52`\n\n- **Failure:** The guard now matches every insert with a column list. Any source that is neither a `SqlSelect` nor VALUES falls through to the throw at lines 59-62. For example, `INSERT INTO t (a, b) SELECT a, b FROM s1 UNION ALL SELECT a, b FROM s2`, or the same insert with an ORDER BY/LIMIT or WITH source, fails with a ValidationException saying only SELECT and VALUES are supported. Before this commit the column list was ignored when there were no static partitions, so statements listing all columns in sink order ran successfully. They now regress.\n- **Fix:** Support these sources: rewrite UNION branches recursively, and handle the query inside `SqlOrderBy` and `SqlWith`, or wrap the source in an outer SELECT that does the reordering and padding. At a minimum, skip the rewrite when there are no static partitions and the column list names all sink columns in sink order. Add tests for each source kind.\n\n## 5. [MAJOR] Hive-dialect insert with a column list and a dynamic partition fails with IndexOutOfBoundsException\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala:166`\n\n- **Failure:** In the Hive dialect, take `INSERT INTO t (a, b) PARTITION (p) SELECT a, b, p FROM s`. `RichSqlHiveInsert` exposes only the static spec through `getStaticPartitions`, so the dynamic key `p` is in neither `partitionColumns` nor `targetColumns`. The loop at lines 165-185 therefore treats `p` as omitted, pads it with NULL, and builds a `targetPosition` with 2 entries. `reorder` then iterates over the 3 source expressions and calls `targetPosition.get(2)`, which throws IndexOutOfBoundsException, surfaced as 'SQL validation failed'. Before this commit the rewriter was skipped for this statement and the column list was ignored, so it planned successfully.\n- **Fix:** Take the dynamic partition keys of `RichSqlHiveInsert` into account: treat them as target columns appended after the explicit column list, so they are mapped to the trailing source expressions and not null-padded. Also check that the source expression count matches the target column count before calling `reorder`, and raise a clear validation error if not. Add a Hive-dialect test for this form.\n\n## 6. [MAJOR] Partial insert fails when an omitted nullable column is MAP, RAW or a structured type\n`flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala:175`\n\n- **Failure:** For a sink `(a INT, m MAP<STRING, INT>)`, `INSERT INTO t (a) SELECT x FROM s` pads `m` with a NULL through `maybeCast`. That calls Calcite 1.26's `SqlTypeUtil.convertTypeToSpec` (line 337), which supports only basic, ARRAY/MULTISET and ROW types and throws `UnsupportedOperationException` for MAP. The legal partial insert is rejected with \"SQL validation failed. Unsupported type when convertTypeToSpec: MAP\" instead of writing NULL. Omitted RAW and structured-type columns, and ROW or ARRAY columns that contain a MAP, fail the same way. The Calcite behavior is from knowledge of version 1.26 and was not reproduced by running it.\n- **Fix:** In `maybeCast`, do not rely on `SqlTypeUtil.convertTypeToSpec` for types it does not support. For example, build the `SqlDataTypeSpec` from a small `SqlTypeNameSpec` whose `deriveType` returns the already known `desiredType`, which covers MAP, RAW, structured and nested types. Add a partial-insert test that omits a MAP column.",
+  "review_usage": {
+    "input_tokens": 68,
+    "output_tokens": 57054,
+    "cache_read_input_tokens": 1907132,
+    "cache_creation_input_tokens": 365982,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 44,
+        "outputTokens": 37970,
+        "cacheReadInputTokens": 1334230,
+        "cacheCreationInputTokens": 237850,
+        "webSearchRequests": 0,
+        "costUSD": 1.464611,
+        "thinkingTokens": 17638,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 237850
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 24,
+        "outputTokens": 19084,
+        "cacheReadInputTokens": 572902,
+        "cacheCreationInputTokens": 128132,
+        "webSearchRequests": 0,
+        "costUSD": 1.5214124,
+        "thinkingTokens": 5756,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 128132
+      }
+    },
+    "reported_cost_usd": 2.9860234,
+    "estimated_cost_usd": null,
+    "duration_s": 250.94899999999998
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`reorder` uses it the other way round: `targetList(targetPosition.get(idx)) = sourceList.get(idx)`. This is only correct when the permutation is its own inverse.",
+    "reasoning": "Finding 1 identifies the exact root cause: reorder applies the inverse permutation. It explains that only self-inverse orders work, gives a three-column cycle example, names both consequences (wrong data and type errors), and proposes the correct fix, matching the ground truth.\n\nThe review raises six distinct findings. Findings 2–6 describe concrete failure scenarios with specific mechanisms (persisted metadata columns, the table-hint ClassCastException, UNION/ORDER BY rejection, the Hive dynamic partition index error, and MAP null padding). None is stylistic or pedantic. Finding 6 is explicitly not reproduced and relies on recollection of Calcite 1.26, but it is a concrete functional concern. I have not verified findings 2–6 against the code; on the text alone, only finding 6 is counted as speculative or unproven.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 520,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3991,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 520,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3991,
+          "webSearchRequests": 0,
+          "costUSD": 0.0214461,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3991,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0214461,
+      "estimated_cost_usd": null,
+      "duration_s": 4.086
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "b47e65e8e265",
+  "scoring_hash": "d3769cc149fa",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CatalogSourceTable.getCatalogTable",
+            "checked": "Plain accessor over the constructor field; used only by createTargetRowType."
+          },
+          {
+            "location": "FlinkTypeFactory.buildPhysicalRelNodeRowType",
+            "checked": "getPhysicalSchema keeps physical columns and nullability, and drops computed and ALL metadata columns. Compared with the sink's toPersistedRowDataType, persisted metadata is missing (concern)."
+          },
+          {
+            "location": "PreValidateReWriter.visit",
+            "checked": "Guard widened to any column list. Checked both parsers, non-SELECT/VALUES sources and EXPLAIN (visit does not recurse)."
+          },
+          {
+            "location": "appendPartitionAndNullsProjects: table lookup",
+            "checked": "Target identifier cast with table hints, and catalog reader behaviour for every table kind, including sink-only ConnectorCatalogTable."
+          },
+          {
+            "location": "appendPartitionAndNullsProjects: partition and padding loop",
+            "checked": "NOT NULL, duplicates, padding CAST for complex types, target-position construction."
+          },
+          {
+            "location": "rewriteSelect / rewriteValues",
+            "checked": "Reorder application and indices combined with assignedFields; SELECT is mutated in place and VALUES replaced through setOperand."
+          },
+          {
+            "location": "reorder",
+            "checked": "Permutation direction and size assumptions (concern)."
+          },
+          {
+            "location": "createTargetRowType",
+            "checked": "All FlinkPreparingTableBase subclasses built by FlinkCalciteCatalogReader; compared with DynamicSinkUtils' expected sink schema."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Target row type drops persisted metadata columns, so values are misplaced or inserts are rejected",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 297,
+            "trigger": "Sink `t (a INT, ts STRING METADATA, dt STRING) PARTITIONED BY (dt)` running `INSERT INTO t PARTITION (dt='x') SELECT a, ts FROM s`. Or the same table with a column list: `INSERT INTO t (a, ts, dt) ...` or `INSERT INTO t (a, dt) ...`.",
+            "wrong_behavior": "The target type is [a, dt]. The partition literal goes to index 1 and the leftover ts is appended, giving [a, 'x', ts]. The sink expects [a, ts, dt], so ts receives 'x' and dt receives the metadata value: silently wrong data when types are compatible, otherwise a schema mismatch. This static-partition case worked before, when table.getRowType (all columns) was used. With a column list, naming ts fails with 'Unknown target column'. Omitting it pads nothing, so the query has fewer columns than the sink requires and fails.",
+            "evidence": "createTargetRowType (PreValidateReWriter.scala:295-297) calls buildPhysicalRelNodeRowType, which calls TableSchemaUtils.getPhysicalSchema; that keeps only isPhysical() columns (TableSchemaUtils.java:55-61). DynamicSinkUtils.java:126-132 validates the query against schema.toPersistedRowDataType() (physical plus persisted metadata, in schema order), and pushMetadataProjection (lines 196-249) indexes the query on that layout. rewriteSelect appends leftover nodes at the end.",
+            "confidence": 0.92
+          },
+          {
+            "title": "reorder applies the inverse permutation to the source expressions",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 270,
+            "trigger": "Table (a, b, c): `INSERT INTO t (b, c, a) SELECT vb, vc, va FROM s`, or the equivalent VALUES.",
+            "wrong_behavior": "targetPosition is [2,0,1] (the source index for each target field). reorder does target[targetPosition[i]] = source[i], giving [vc, va, vb] instead of [va, vb, vc]. With compatible types the data is silently written to the wrong columns. Only self-inverse permutations (as in the tests) work. A source arity that differs from targetPosition's size also throws IndexOutOfBounds instead of a validation error, e.g. a wrong SELECT column count, or a static partition column also named in the column list.",
+            "evidence": "Lines 175-188 append targetColumns.indexOf(targetField) in schema order, so output[k] should be source[targetPosition[k]]. Lines 270-278 do targetList(targetPosition.get(idx)) = sourceList.get(idx).",
+            "confidence": 0.97
+          },
+          {
+            "title": "Column-list insert into a registerTableSink sink now fails",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 52,
+            "trigger": "A sink registered with registerTableSinkInternal (sink only), then `INSERT INTO sink (a, b) SELECT a, b FROM s` listing all columns in order.",
+            "wrong_behavior": "The rewriter now looks the target up through FlinkCalciteCatalogReader.getTable, which throws 'Cannot convert a connector table without source.' This statement planned before, because the column list skipped the rewrite and was ignored downstream.",
+            "evidence": "TableEnvironmentImpl.java:1492-1493 creates ConnectorCatalogTable.sink. FlinkCalciteCatalogReader.java:112-124 throws when getTableSource() is empty. The old guard was getStaticPartitions.nonEmpty only, and FlinkPlannerImpl.validate returns early for INSERT (lines 125-141).",
+            "confidence": 0.85
+          },
+          {
+            "title": "Table hints plus a column list cause ClassCastException",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 113,
+            "trigger": "`INSERT INTO t /*+ OPTIONS('k'='v') */ (a, b) SELECT ...`",
+            "wrong_behavior": "getTargetTable is a SqlTableRef, so asInstanceOf[SqlIdentifier] throws, surfacing as 'SQL validation failed'. Hinted inserts with a column list planned before this commit.",
+            "evidence": "The parser uses TableRefWithHintsOpt() (parserImpls.ftl:966), and RichSqlInsert's constructor handles SqlTableRef and exposes getTargetTableID (RichSqlInsert.java:57-63), which SqlToOperationConverter.java:558 uses. The rewriter uses getTargetTable instead, and the widened guard now reaches it for column lists.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Column list with a UNION, ORDER BY or LIMIT source is now rejected",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 59,
+            "trigger": "`INSERT INTO t (a, b) SELECT a, b FROM s1 UNION ALL SELECT a, b FROM s2`, or `... SELECT a, b FROM s ORDER BY a LIMIT 10`.",
+            "wrong_behavior": "ValidationException 'only support SELECT and VALUES clause'. These statements planned before, since the column list was ignored unless static partitions were present.",
+            "evidence": "Lines 51-63: any non-null column list enters the match. The source is a SqlBasicCall(UNION) or SqlOrderBy, neither a SqlSelect nor VALUES, so it falls to the throw. The parser accepts them via OrderedQueryOrExpr.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Padding an omitted MAP (or other non-basic type) column builds an unsupported CAST",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 180,
+            "trigger": "Sink `(a INT, m MAP<STRING, INT>)` with `INSERT INTO t (a) SELECT a FROM s` (RAW or structured columns are similar).",
+            "wrong_behavior": "Planning fails on CAST(NULL AS <map>) instead of writing NULL.",
+            "evidence": "maybeCast wraps the NULL in CAST with SqlTypeUtil.convertTypeToSpec(desiredType). From my knowledge of Calcite 1.26, convertTypeToSpec handles only basic, ARRAY/MULTISET and ROW types, so MAP becomes a basic type name spec that cannot be derived. I did not read the Calcite source here, so that step is unverified.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Hive dialect column list or dynamic partitions bypass or break the rewrite",
+            "file": "flink-table/flink-sql-parser-hive/src/main/java/org/apache/flink/sql/parser/hive/dml/RichSqlHiveInsert.java",
+            "line": 49,
+            "reason": "RichSqlHiveInsert extends RichSqlInsert and passes columnList and only the static spec to super (parserImpls.ftl:889-890), so dynamic partition keys are not treated as static assignments."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 15000,
+        "cache_read_input_tokens": 551588,
+        "cache_creation_input_tokens": 101135,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 15000,
+            "cacheReadInputTokens": 551588,
+            "cacheCreationInputTokens": 101135,
+            "webSearchRequests": 0,
+            "costUSD": 0.6097308,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7273,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 101135,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6097308,
+        "estimated_cost_usd": null,
+        "duration_s": 97.919
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CatalogSourceTable.getCatalogTable",
+            "checked": "Returns the final field set in the constructor; no mutable or shared state. Hinted-option copies are made only in toRel and don't change the schema."
+          },
+          {
+            "location": "FlinkTypeFactory.buildPhysicalRelNodeRowType",
+            "checked": "Stateless. getPhysicalSchema keeps only physical columns, so persisted metadata columns are dropped, unlike the sink's toPersistedRowDataType."
+          },
+          {
+            "location": "PreValidateReWriter.visit",
+            "checked": "In-place SqlNode mutation: traced validate paths (direct and EXPLAIN) and found no double rewrite. New column-list condition routes non-SELECT/VALUES sources to a throw."
+          },
+          {
+            "location": "appendPartitionAndNullsProjects",
+            "checked": "All state is local per call. Checked NOT NULL and duplicate handling and how targetPosition is built, including partition columns named in the column list."
+          },
+          {
+            "location": "rewriteSelect",
+            "checked": "Validates the select, then mutates its select list; the later re-validation of the source is the existing static-partition path. Checked how reorder feeds it."
+          },
+          {
+            "location": "rewriteValues",
+            "checked": "Per-row copy of operands before reorder, with no shared mutation across rows. Same reorder defects apply."
+          },
+          {
+            "location": "reorder",
+            "checked": "Checked permutation direction and size assumptions against how targetPosition is built."
+          },
+          {
+            "location": "createTargetRowType",
+            "checked": "Catalog and legacy table branches and the fallback; compared with the DynamicSinkUtils persisted schema and CatalogSchemaTable.getRowType."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "reorder applies the inverse permutation, so values are written into the wrong columns",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 275,
+            "trigger": "Table (a INT, b INT, c INT); INSERT INTO t (b, c, a) SELECT vb, vc, va (also VALUES). Any non-self-inverse column order, i.e. a cycle of 3 or more columns.",
+            "wrong_behavior": "targetPosition is [2,0,1], meaning the table-order field i takes source[targetPosition[i]]. The code does target[targetPosition[i]] = source[i], which yields [vc, va, vb]. With compatible types the data is silently written to the wrong columns; otherwise a misleading type error is raised.",
+            "evidence": "PreValidateReWriter.scala:165-182 adds targetColumns.indexOf(targetField) in table-field order. Lines 273-276 use it as the destination index. The tests only use (e,d,c), which is its own inverse.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Target row type drops persisted metadata columns",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 297,
+            "trigger": "Sink table with a persisted (non-VIRTUAL) METADATA column, e.g. (a INT, ts TIMESTAMP(3) METADATA, p STRING) PARTITIONED BY (p). Either INSERT INTO t (a, ts) ..., or INSERT INTO t PARTITION (p='x') SELECT a, ts.",
+            "wrong_behavior": "Naming the metadata column in the column list fails with an unknown target column error. An omitted metadata column is not null-padded, so the column count mismatches. In the static-partition case, which used the full row type before this commit, the partition literal is now placed at physical index 1, before ts. The result is a type mismatch, or silently swapped values if the types are compatible.",
+            "evidence": "TableSchemaUtils.java:59 keeps only isPhysical() columns. DynamicSinkUtils.java:127 validates the query against toPersistedRowDataType(), which includes persisted metadata. CatalogSchemaTable.getRowType (lines 121-172), used by the old code, returns all columns.",
+            "confidence": 0.92
+          },
+          {
+            "title": "reorder crashes when the source arity differs from the number of reordered positions",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 273,
+            "trigger": "INSERT INTO t (a, b) SELECT x, y, z (too many) or SELECT x (too few). Also a static partition column repeated in the column list: PARTITION (c='1') (c, e) SELECT v1, v2.",
+            "wrong_behavior": "With more source expressions than positions, targetPosition.get(idx) throws IndexOutOfBoundsException. With fewer, array slots stay null or the index exceeds the array size, causing an exception or a later NPE. The user gets an obscure internal error instead of a column-count or duplicate-column validation error.",
+            "evidence": "Lines 273-276 size the array by sourceList.size() and index targetPosition by source index, with no size check. Lines 166 and 182 skip partition columns when building targetPosition.",
+            "confidence": 0.9
+          },
+          {
+            "title": "INSERT with a column list now rejects UNION, ORDER BY, LIMIT and similar query sources",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 52,
+            "trigger": "INSERT INTO t (a, b) SELECT ... UNION ALL SELECT ..., or a source ending in ORDER BY or LIMIT, with no static partition.",
+            "wrong_behavior": "ValidationException 'only support SELECT and VALUES clause'. Before this commit the rewriter did not run for this case, and validate() returns early for INSERT, so a full in-order column list ran successfully.",
+            "evidence": "PreValidateReWriter.scala:51-62 (new || getTargetColumnList != null condition); FlinkPlannerImpl.scala:125-141 returns early for INSERT.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Column-list INSERT into a sink-only legacy registered TableSink may now fail in catalog lookup",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 114,
+            "trigger": "A sink registered as a ConnectorCatalogTable with only a TableSink (no source), then INSERT INTO sink (a, b) SELECT ... listing all columns.",
+            "wrong_behavior": "The rewriter now calls calciteCatalogReader.getTable for column-list inserts, and toPreparingTable throws 'Cannot convert a connector table without source.' Previously this statement did not go through that lookup.",
+            "evidence": "FlinkCalciteCatalogReader.java:112-125 throws when the table source is absent. PreValidateReWriter.scala:52 and 114 newly reach it for column lists. Open step: I did not confirm that the earlier path never looked up the sink through this reader.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "The in-place rewrite could run twice and pad NULLs twice (e.g. EXPLAIN INSERT)",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 49,
+            "reason": "visit matches only a top-level RichSqlInsert and does not recurse, so validating a SqlExplain does not rewrite its inner insert (PreValidateReWriter.scala:49-65; FlinkPlannerImpl.scala:143-147). The insert is rewritten only when it is itself passed to validate()."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 9305,
+        "cache_read_input_tokens": 301056,
+        "cache_creation_input_tokens": 62048,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 9305,
+            "cacheReadInputTokens": 301056,
+            "cacheCreationInputTokens": 62048,
+            "webSearchRequests": 0,
+            "costUSD": 0.3713716,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3853,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 62048,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3713716,
+        "estimated_cost_usd": null,
+        "duration_s": 61.219
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CatalogSourceTable.getCatalogTable",
+            "checked": "Returns the final field as is. It is the un-hinted catalog table, and only its schema is used."
+          },
+          {
+            "location": "FlinkTypeFactory.buildPhysicalRelNodeRowType",
+            "checked": "getPhysicalSchema keeps only physical columns, so persisted metadata columns are dropped, unlike the sink's toPersistedRowDataType."
+          },
+          {
+            "location": "PreValidateReWriter.visit",
+            "checked": "Widened guard now covers column-list inserts. Traced SELECT, VALUES, ORDER BY/UNION sources, table hints and the setOperand(2) write."
+          },
+          {
+            "location": "appendPartitionAndNullsProjects: table lookup and static partitions",
+            "checked": "Traced null table, the SqlIdentifier cast, ConnectorCatalogTable sinks and the index space of assignedFields."
+          },
+          {
+            "location": "appendPartitionAndNullsProjects: column list and NULL padding",
+            "checked": "Traced unknown, duplicate and NOT NULL columns, listed static partition columns, complex-type NULL casts and how targetPosition is built."
+          },
+          {
+            "location": "rewriteSelect",
+            "checked": "Traced reorder, padding and arity mismatches."
+          },
+          {
+            "location": "rewriteValues",
+            "checked": "Traced ROW and single-value rows, reorder and rows of differing length."
+          },
+          {
+            "location": "reorder",
+            "checked": "Ran a 3-cycle permutation and arity mismatches by hand."
+          },
+          {
+            "location": "createTargetRowType",
+            "checked": "Traced CatalogSourceTable, LegacyCatalogSourceTable, views, a null unwrap and metadata columns against DynamicSinkUtils."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "reorder applies the inverse permutation, so values go to the wrong columns",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 275,
+            "trigger": "Sink (a INT, b INT, c INT): INSERT INTO t (b, c, a) SELECT 2, 3, 1. The same applies to VALUES.",
+            "wrong_behavior": "The result is (a,b,c) = (3,1,2) instead of (1,2,3). With compatible types the data is silently written to the wrong columns; with incompatible types a spurious type error is raised. Any permutation that is not its own inverse is affected.",
+            "evidence": "Lines 165-182 build targetPosition[k] = source index of the k-th target column in sink order, here [2,0,1]. reorder (line 275) does targetList(targetPosition[idx]) = source[idx], giving [3,1,2]. The correct form is targetList(idx) = source(targetPosition(idx)). The tests use only (e,d,c), a self-inverse reversal.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Target row type drops persisted metadata columns that the sink expects",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 297,
+            "trigger": "Sink (a STRING, m STRING METADATA, p STRING) PARTITIONED BY (p). Either INSERT INTO t PARTITION(p='x') SELECT a, m FROM s, or INSERT INTO t (a, m) ..., or INSERT INTO t (a) ...",
+            "wrong_behavior": "With a static partition, p gets physical index 1 and the projection becomes (a, 'x', m). DynamicSinkUtils expects (a, m, p), so p and m are silently swapped when types are compatible. Listing m fails with 'Unknown target column'. Omitting m from the list does not pad it, so the insert fails with 'Different number of columns'. The static partition case worked before, because table.getRowType included m.",
+            "evidence": "createTargetRowType (lines 294-300) uses buildPhysicalRelNodeRowType, and TableSchemaUtils.getPhysicalSchema keeps only isPhysical columns (TableSchemaUtils.java:59). DynamicSinkUtils.java:126-133 checks the query against schema.toPersistedRowDataType(), which includes persisted metadata columns in declared order.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Column-list inserts from UNION, ORDER BY, LIMIT or WITH queries are now rejected",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 52,
+            "trigger": "INSERT INTO t (a, b) SELECT a, b FROM x UNION ALL SELECT a, b FROM y, or INSERT INTO t (a, b) SELECT a, b FROM x ORDER BY a LIMIT 10",
+            "wrong_behavior": "ValidationException 'only support SELECT and VALUES clause'. Before this commit these did not enter the rewrite without static partitions, and they planned whenever the query matched the sink schema.",
+            "evidence": "The guard at line 52 now matches any non-null target column list. These sources are SqlOrderBy, SqlWith or a set-operation SqlBasicCall, so they reach the `case source => throw` at lines 59-62. SqlToOperationConverter.convertSqlInsert (556-585) ignores the column list, which is why they worked before.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Column list together with table hints throws ClassCastException",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 113,
+            "trigger": "INSERT INTO t /*+ OPTIONS('k'='v') */ (a, b) SELECT a, b FROM s",
+            "wrong_behavior": "ClassCastException (SqlTableRef cannot be cast to SqlIdentifier), surfaced as 'SQL validation failed'. Without static partitions this statement did not reach this cast before.",
+            "evidence": "RichSqlInsert.java:57-61 shows the target table is a SqlTableRef when hints are present and exposes getTargetTableID() for this. Line 113 casts getTargetTable to SqlIdentifier.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Column-list inserts into legacy registerTableSink sinks now fail",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 114,
+            "trigger": "A sink registered with tEnv.registerTableSink (a ConnectorCatalogTable with no source), then INSERT INTO sink (a, b) SELECT a, b FROM s",
+            "wrong_behavior": "ValidationException 'Cannot convert a connector table without source.' These statements planned before, because the column list was ignored and getTable was not called.",
+            "evidence": "Line 114 calls calciteCatalogReader.getTable. FlinkCalciteCatalogReader.toPreparingTable (lines 112-125) throws for a ConnectorCatalogTable without a table source. The visit guard at line 52 now sends column-list inserts here.",
+            "confidence": 0.82
+          },
+          {
+            "title": "Omitting a nullable MAP (or similar) column fails while building the NULL cast",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 175,
+            "trigger": "Sink (a INT, m MAP<STRING, INT>): INSERT INTO t (a) SELECT x FROM s",
+            "wrong_behavior": "maybeCast calls SqlTypeUtil.convertTypeToSpec on the MAP type. Calcite throws UnsupportedOperationException for it, so a legal partial insert fails validation. RAW and other non-basic types are likely affected too.",
+            "evidence": "Lines 174-179 pass any target type to maybeCast, which calls convertTypeToSpec at line 337. No SqlTypeUtil override exists in flink-table. The Calcite behavior for MAP is from memory of 1.26 and I did not read the jar.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Listing a static partition column, or a wrong source column count, crashes in reorder",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 275,
+            "trigger": "INSERT INTO t PARTITION(c='1') (c, e) SELECT 'x', 1.0 FROM s, or INSERT INTO t (a, b) SELECT x, y, z FROM s",
+            "wrong_behavior": "A raw IndexOutOfBoundsException surfaces as 'SQL validation failed. Index: ...' instead of a duplicate-column or column-count error. With fewer source items than listed columns, an ArrayIndexOutOfBoundsException or null nodes can result.",
+            "evidence": "Lines 165-166 skip static partition columns when filling targetPosition and nothing rejects them in the column list. reorder loops over sourceList.size and calls targetPosition.get(idx) with no size check (lines 273-276).",
+            "confidence": 0.9
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 13665,
+        "cache_read_input_tokens": 481586,
+        "cache_creation_input_tokens": 74667,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 13665,
+            "cacheReadInputTokens": 481586,
+            "cacheCreationInputTokens": 74667,
+            "webSearchRequests": 0,
+            "costUSD": 0.4835086,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6512,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 74667,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4835086,
+        "estimated_cost_usd": null,
+        "duration_s": 90.135
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "INSERT with a column list whose order is not a self-inverse permutation of the sink order, e.g. sink (a INT, b INT, c INT) with INSERT INTO t (b, c, a) SELECT vb, vc, va (or VALUES), gets its values permuted wrongly. PreValidateReWriter builds targetPosition[k] = source index of the k-th sink field ([2,0,1]), but reorder (PreValidateReWriter.scala:275) does targetList(targetPosition(idx)) = sourceList(idx) instead of targetList(idx) = sourceList(targetPosition(idx)). The projection becomes (vc, va, vb), so values are silently written to the wrong columns when types are compatible, or a spurious type mismatch is raised otherwise.",
+            "reason": "Lines 165-183 and 270-278 prove the inverse permutation. The tests only use the self-inverse order (e, d, c).",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "claim": "For sinks with a persisted (non-VIRTUAL) METADATA column, createTargetRowType (PreValidateReWriter.scala:294-300) uses buildPhysicalRelNodeRowType, which drops metadata columns, while DynamicSinkUtils validates the query against schema.toPersistedRowDataType(), which includes them. With t (a STRING, m STRING METADATA, p STRING) PARTITIONED BY (p), INSERT INTO t PARTITION (p='x') SELECT a, m is rewritten to (a, 'x', m), silently swapping m and p (or failing on incompatible types); this static-partition case used the full row type before the commit. Naming m in a column list fails with an unknown target column error, and omitting it is not null-padded, so the insert fails with 'Different number of columns'.",
+            "reason": "TableSchemaUtils.getPhysicalSchema keeps only isPhysical() columns, DynamicSinkUtils.java:126-133 expects the persisted row type, and the rewrite places values by index in the physical type. All steps were read.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C4"
+            ],
+            "claim": "INSERT INTO t /*+ OPTIONS('k'='v') */ (a, b) SELECT ... now enters the rewriter because of the widened guard. PreValidateReWriter.scala:113 casts sqlInsert.getTargetTable to SqlIdentifier, but with table hints the target is a SqlTableRef, so a ClassCastException surfaces as 'SQL validation failed'. It should use getTargetTableID. Without static partitions such statements did not reach this cast before.",
+            "reason": "The parser uses TableRefWithHintsOpt. RichSqlInsert's constructor handles SqlTableRef and exposes getTargetTableID, which SqlToOperationConverter uses. The rewriter does not, and the new guard sends hinted column-list inserts to the cast.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C4",
+              "statements-C3"
+            ],
+            "claim": "INSERT INTO t (a, b) with a source that is a UNION, ORDER BY/LIMIT or WITH query now throws ValidationException 'only support SELECT and VALUES clause'. The guard at PreValidateReWriter.scala:52 now matches every insert with a column list, and any source that is neither SqlSelect nor VALUES falls to the throw at lines 59-62. Before the commit the column list was ignored without static partitions, so statements listing all columns in order ran successfully.",
+            "reason": "The guard and the throw are visible. validate() returns early for INSERT and convertSqlInsert ignores the column list, so these common statements worked before and now regress.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "claim": "In the Hive dialect, an insert with a column list and a dynamic partition, e.g. INSERT INTO t (a, b) PARTITION (p) SELECT a, b, p FROM s, now fails. RichSqlHiveInsert passes only the static spec as getStaticPartitions, so the dynamic key p is in neither partitionColumns nor targetColumns. PreValidateReWriter.scala:165-185 therefore pads p with NULL and builds targetPosition with 2 entries. reorder (line 275) then iterates over the 3 source expressions and calls targetPosition.get(2), throwing IndexOutOfBoundsException, surfaced as 'SQL validation failed'. Before the commit the rewriter was skipped for this statement and the column list was ignored, so it planned.",
+            "reason": "The dismissal does not hold: it only shows that dynamic keys are not static assignments, which is what causes the wrong padding. The Hive grammar (parserImpls.ftl:873-890) accepts this form, and the rewriter matches every RichSqlInsert and never consults the dynamic partition keys.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C6"
+            ],
+            "claim": "Omitting a nullable MAP (or other non-basic, e.g. RAW) column in a partial insert, e.g. sink (a INT, m MAP<STRING, INT>) with INSERT INTO t (a) SELECT x FROM s, makes the null padding at PreValidateReWriter.scala:174-179 call maybeCast, which calls Calcite's SqlTypeUtil.convertTypeToSpec on the MAP type (line 337). If that method does not support the type, validation fails for a legal partial insert instead of writing NULL.",
+            "reason": "The Flink side is confirmed, but the outcome depends on the Calcite version used by the planner, which nobody has read. Only calcite-core 1.34.0 was found in the local Maven directory searched.",
+            "route": "verify",
+            "question": "In the Calcite version used by flink-table-planner-blink, what does SqlTypeUtil.convertTypeToSpec do for a Flink MAP type (and RAW types), and does the resulting CAST(NULL AS ...) validate and convert successfully?"
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C5",
+              "statements-C5"
+            ],
+            "claim": "A column-list INSERT into a sink-only ConnectorCatalogTable registered through registerTableSinkInternal now calls calciteCatalogReader.getTable, which throws 'Cannot convert a connector table without source.'",
+            "reason": "The path is real, but it only affects sinks registered through the legacy internal API. It fails immediately, dropping the column list avoids it, and PARTITION inserts already had the same limitation.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-C3",
+              "statements-C7"
+            ],
+            "claim": "reorder throws IndexOutOfBoundsException when the source expression count differs from the number of listed columns, or when a static partition column is repeated in the column list.",
+            "reason": "In the default dialect these statements are invalid and are rejected either way, so only the error message is worse. The valid Hive dynamic-partition statement that hits the same line is a separate case.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "claim": "The in-place rewrite could run twice and pad NULLs twice, for example for EXPLAIN INSERT.",
+            "reason": "The dismissal holds: visit matches only a top-level RichSqlInsert and does not recurse, and convertSqlInsert converts only the insert's source afterwards, which is not a RichSqlInsert.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 10814,
+        "cache_read_input_tokens": 389672,
+        "cache_creation_input_tokens": 76849,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 10814,
+            "cacheReadInputTokens": 389672,
+            "cacheCreationInputTokens": 76849,
+            "webSearchRequests": 0,
+            "costUSD": 0.9090544,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3669,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 76849,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9090544,
+        "estimated_cost_usd": null,
+        "duration_s": 86.731
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Partial insert fails when an omitted nullable column is MAP, RAW or a structured type",
+        "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+        "line": 175,
+        "proof": "Read in the checkout:\n- PreValidateReWriter.scala:165-179 (new in this commit) pads every omitted nullable column with maybeCast(NULL literal, unknownType, targetField.getType). Nothing filters by type.\n- In maybeCast (lines 330-338) the unknown type never equals a MAP type, so the else branch always calls SqlTypeUtil.convertTypeToSpec(desiredType).\n- The only two main-code callers of convertTypeToSpec in the blink planner are this one and TypeInferenceOperandChecker.java:155. Neither handles MAP, and no copy of SqlTypeUtil exists in the repository to override Calcite's.\n- flink-table/pom.xml:77 pins Calcite 1.26.0.\n- RawRelDataType.java:35 uses SqlTypeName.OTHER and StructuredRelDataType.java:54 uses SqlTypeName.STRUCTURED, so RAW and structured types are not basic, collection or ROW types either.\n- FlinkPlannerImpl.scala:116 runs the rewriter inside the try block. Lines 152-154 turn any RuntimeException into ValidationException(\"SQL validation failed. ...\").\n\nFrom knowledge of Calcite, not read here: in 1.26 convertTypeToSpec has branches for atomic/NULL types, collections (ARRAY/MULTISET) and ROW. Its final else throws UnsupportedOperationException(\"Unsupported type when convertTypeToSpec: \" + typeName). MAP support was only added in a later release. The 1.26 jar is not in the local Maven repository, and bytecode inspection and test execution were not permitted, so this step was not reproduced.\n\nThe new tests omit only INT and STRING columns, so they do not cover this.",
+        "failure": "For a sink `(a INT, m MAP<STRING, INT>)`, `INSERT INTO t (a) SELECT x FROM s` pads `m` with a NULL through `maybeCast`. That calls Calcite 1.26's `SqlTypeUtil.convertTypeToSpec`, which supports only basic, ARRAY/MULTISET and ROW types and throws `UnsupportedOperationException` for MAP. The legal partial insert is rejected with \"SQL validation failed. Unsupported type when convertTypeToSpec: MAP\" instead of writing NULL. Omitted RAW and structured-type columns, and ROW or ARRAY columns that contain a MAP, fail the same way.",
+        "fix": "In `maybeCast`, do not rely on `SqlTypeUtil.convertTypeToSpec` for types it does not support. For example, build the `SqlDataTypeSpec` from a small `SqlTypeNameSpec` whose `deriveType` returns the already known `desiredType`, which covers MAP, RAW, structured and nested types. Add a partial-insert test that omits a MAP column.",
+        "also_found": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 4945,
+        "cache_read_input_tokens": 136864,
+        "cache_creation_input_tokens": 37548,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 4945,
+            "cacheReadInputTokens": 136864,
+            "cacheCreationInputTokens": 37548,
+            "webSearchRequests": 0,
+            "costUSD": 0.4266888,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1826,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 37548,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4266888,
+        "estimated_cost_usd": null,
+        "duration_s": 42.406
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "reorder applies the inverse permutation, so reordered column lists write values to the wrong columns",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 275,
+            "failure": "`targetPosition[k]` holds the source index of the k-th sink field (built at line 182 with `targetColumns.indexOf(targetField)`). `reorder` uses it the other way round: `targetList(targetPosition.get(idx)) = sourceList.get(idx)`. This is only correct when the permutation is its own inverse. For sink `(a INT, b INT, c INT)` and `INSERT INTO t (b, c, a) SELECT vb, vc, va FROM s` (or the VALUES form), `targetPosition` is `[2, 0, 1]` and the projection becomes `(vc, va, vb)` instead of `(va, vb, vc)`. When the types are compatible, values are silently written to the wrong columns. Otherwise a spurious type mismatch is raised. The new tests only use the self-inverse order `(e, d, c)`, so they do not catch this.",
+            "fix": "Build the list as `targetList(idx) = sourceList.get(targetPosition.get(idx))`, iterating over `targetPosition`. Add SELECT and VALUES tests with a non-self-inverse order such as `(b, c, a)`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Target row type drops persisted METADATA columns, breaking or corrupting inserts into such sinks",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 297,
+            "failure": "`createTargetRowType` now uses `buildPhysicalRelNodeRowType`, which keeps only physical columns. `DynamicSinkUtils` validates the query against `schema.toPersistedRowDataType()`, which includes non-VIRTUAL METADATA columns. For `t (a STRING, m STRING METADATA, p STRING) PARTITIONED BY (p)`, `INSERT INTO t PARTITION (p='x') SELECT a, m FROM s` is rewritten to `(a, 'x', m)`. This silently swaps `m` and `p`, or fails if the types are incompatible. It is a regression, because static-partition inserts used the full row type before this commit. In addition, naming `m` in a column list fails with an unknown target column error. Omitting `m` does not pad it with NULL, so the insert fails with 'Different number of columns'.",
+            "fix": "Derive the target row type from the persisted columns (physical plus non-virtual metadata, excluding computed columns), in the same order as `schema.toPersistedRowDataType()`. Add tests for static-partition and column-list inserts into a sink with a persisted METADATA column."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "INSERT with table hints and a column list fails with ClassCastException",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 113,
+            "failure": "For `INSERT INTO t /*+ OPTIONS('k'='v') */ (a, b) SELECT ...`, the insert target is a `SqlTableRef`, not a `SqlIdentifier`. The guard widened to `r.getTargetColumnList != null` now sends this statement into the rewriter. There `sqlInsert.getTargetTable.asInstanceOf[SqlIdentifier]` throws a ClassCastException, surfaced as 'SQL validation failed'. Before this commit, such statements without static partitions never reached the cast.",
+            "fix": "Resolve the table name with `sqlInsert.getTargetTableID`, which already handles `SqlTableRef` and is what `SqlToOperationConverter` uses. Add a test that combines an OPTIONS hint with a column list."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Column-list inserts from UNION, ORDER BY/LIMIT or WITH queries are now rejected",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 52,
+            "failure": "The guard now matches every insert with a column list. Any source that is neither a `SqlSelect` nor VALUES falls through to the throw at lines 59-62. For example, `INSERT INTO t (a, b) SELECT a, b FROM s1 UNION ALL SELECT a, b FROM s2`, or the same insert with an ORDER BY/LIMIT or WITH source, fails with a ValidationException saying only SELECT and VALUES are supported. Before this commit the column list was ignored when there were no static partitions, so statements listing all columns in sink order ran successfully. They now regress.",
+            "fix": "Support these sources: rewrite UNION branches recursively, and handle the query inside `SqlOrderBy` and `SqlWith`, or wrap the source in an outer SELECT that does the reordering and padding. At a minimum, skip the rewrite when there are no static partitions and the column list names all sink columns in sink order. Add tests for each source kind."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Hive-dialect insert with a column list and a dynamic partition fails with IndexOutOfBoundsException",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 166,
+            "failure": "In the Hive dialect, take `INSERT INTO t (a, b) PARTITION (p) SELECT a, b, p FROM s`. `RichSqlHiveInsert` exposes only the static spec through `getStaticPartitions`, so the dynamic key `p` is in neither `partitionColumns` nor `targetColumns`. The loop at lines 165-185 therefore treats `p` as omitted, pads it with NULL, and builds a `targetPosition` with 2 entries. `reorder` then iterates over the 3 source expressions and calls `targetPosition.get(2)`, which throws IndexOutOfBoundsException, surfaced as 'SQL validation failed'. Before this commit the rewriter was skipped for this statement and the column list was ignored, so it planned successfully.",
+            "fix": "Take the dynamic partition keys of `RichSqlHiveInsert` into account: treat them as target columns appended after the explicit column list, so they are mapped to the trailing source expressions and not null-padded. Also check that the source expression count matches the target column count before calling `reorder`, and raise a clear validation error if not. Add a Hive-dialect test for this form."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Partial insert fails when an omitted nullable column is MAP, RAW or a structured type",
+            "file": "flink-table/flink-table-planner-blink/src/main/scala/org/apache/flink/table/planner/calcite/PreValidateReWriter.scala",
+            "line": 175,
+            "failure": "For a sink `(a INT, m MAP<STRING, INT>)`, `INSERT INTO t (a) SELECT x FROM s` pads `m` with a NULL through `maybeCast`. That calls Calcite 1.26's `SqlTypeUtil.convertTypeToSpec` (line 337), which supports only basic, ARRAY/MULTISET and ROW types and throws `UnsupportedOperationException` for MAP. The legal partial insert is rejected with \"SQL validation failed. Unsupported type when convertTypeToSpec: MAP\" instead of writing NULL. Omitted RAW and structured-type columns, and ROW or ARRAY columns that contain a MAP, fail the same way. The Calcite behavior is from knowledge of version 1.26 and was not reproduced by running it.",
+            "fix": "In `maybeCast`, do not rely on `SqlTypeUtil.convertTypeToSpec` for types it does not support. For example, build the `SqlDataTypeSpec` from a small `SqlTypeNameSpec` whose `deriveType` returns the already known `desiredType`, which covers MAP, RAW, structured and nested types. Add a partial-insert test that omits a MAP column."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 3325,
+        "cache_read_input_tokens": 46366,
+        "cache_creation_input_tokens": 13735,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 3325,
+            "cacheReadInputTokens": 46366,
+            "cacheCreationInputTokens": 13735,
+            "webSearchRequests": 0,
+            "costUSD": 0.1856692,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 261,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 13735,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.1856692,
+        "estimated_cost_usd": null,
+        "duration_s": 23.893
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T18:29:59.229371+00:00"
+}

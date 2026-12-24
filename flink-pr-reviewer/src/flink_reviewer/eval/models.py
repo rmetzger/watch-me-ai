@@ -68,6 +68,8 @@ class VariantConfig(_Strict):
     specialists: list[str] = Field(default_factory=list)
     judge_model: str | None = None
     judge_effort: str | None = None
+    # Directory with triage.md, verify.md and report.md, which replace the single judge.
+    verify_path: str | None = None
 
     def resolved_skill_path(self, root: Path) -> Path:
         return (root / self.skill_path).resolve()
@@ -77,17 +79,20 @@ class VariantConfig(_Strict):
         h = hashlib.sha256()
         # Fields added after the first runs are hashed only when set, so that the
         # hashes recorded in eval/runs/ stay valid.
-        added = {"pipeline", "specialists", "judge_model", "judge_effort"}
+        added = {"pipeline", "specialists", "judge_model", "judge_effort", "verify_path"}
         unset = added - self.model_fields_set
         h.update(self.model_dump_json(exclude=unset).encode("utf-8"))
         h.update(b"\0")
         skill = self.resolved_skill_path(root)
-        if skill.is_dir():
-            for path in sorted(skill.rglob("*.md")):
-                h.update(str(path.relative_to(skill)).encode("utf-8") + b"\0")
-                h.update(path.read_bytes() + b"\0")
-        else:
+        dirs = [skill] if skill.is_dir() else []
+        if not dirs:
             h.update(skill.read_bytes())
+        if self.verify_path is not None:
+            dirs.append((root / self.verify_path).resolve())
+        for directory in dirs:
+            for path in sorted(directory.rglob("*.md")):
+                h.update(str(path.relative_to(directory)).encode("utf-8") + b"\0")
+                h.update(path.read_bytes() + b"\0")
         return h.hexdigest()[:12]
 
 

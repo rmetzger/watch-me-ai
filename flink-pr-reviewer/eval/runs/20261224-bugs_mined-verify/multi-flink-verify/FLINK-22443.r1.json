@@ -1,0 +1,849 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-22443",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "8becccb8dc4d00eb2c5f2e13827ad02c93331343",
+  "variant_name": "multi-flink-verify",
+  "variant_hash": "0b27c7b987ca",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [MAJOR] streamStatuses is never initialised to ACTIVE, so the first idle input causes a NullPointerException\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java:87`\n\n- **Failure:** The constructor allocates `new StreamStatus[operatorsCount]` but never fills it. `StatusWatermarkValve` treats channels as initially ACTIVE and only emits a status on a change, so the entry of any input that never went idle stays null. When one input emits `StreamStatus.IDLE` (e.g. an event-time source calls `markAsTemporarilyIdle`) while the task is ACTIVE and another input has not yet emitted a status, `emitStreamStatus` sets only its own index and calls `allStreamStatusesAreIdle()`. That calls `isActive()` on the null entry and throws a NullPointerException. The task fails, and fails again after restart when the source goes idle.\n- **Fix:** Add `Arrays.fill(streamStatuses, StreamStatus.ACTIVE)` right after allocating the array, matching `StreamTwoInputProcessor`, which initialises both statuses to ACTIVE. Add a test where one input goes idle before the others emit any status.\n\n## 2. [MAJOR] Input mask overflows for 32 or more inputs, causing a hang or silent data loss\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java:53`\n\n- **Failure:** `checkSupportedInputCount` (also used by `StreamGraphGenerator`) accepts up to `Long.SIZE` = 64 inputs, but `(1 << inputCount) - 1` is int arithmetic, so the shift distance wraps at 32. The result initialises `availableInputsMask` and `notFinishedInputsMask`. With 32 or 64 inputs the mask is 0: all inputs count as finished, `processInput` returns NOTHING_AVAILABLE and `getAvailableFuture()` returns AVAILABLE, so the task spins forever without reading data. With 33 inputs the mask is 1: only input 0 is read, and the task ends when input 0 ends, silently losing the data of the other 32 inputs.\n- **Fix:** Compute the mask as a long and special-case 64, because a plain `(1L << 64) - 1` is still 0: `inputCount == Long.SIZE ? -1L : (1L << inputCount) - 1`. Add tests for 32, 33, 63 and 64 inputs.\n\n## 3. [MAJOR] Each suspension leaks a callback on the availability future of every silent input\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java:211`\n\n- **Failure:** One input stays silent (e.g. a rarely updated side stream) while another repeatedly drains and refills, so the task suspends many times. On each suspension `isAnyInputAvailable()` creates a new `CompletableFuture` and attaches another `thenRun` callback to the availability future of every unfinished input. The silent gate keeps returning the same incomplete future, and `thenRun` callbacks are only released when that future completes; completing `anyInputAvailable` through another input does not detach them. Heap use therefore grows with every suspension until the silent input receives data, which can end in an OutOfMemoryError in a long-running job.\n- **Fix:** Attach at most one callback per input future: remember the last future each input was registered on, and skip `thenRun` if `getAvailableFuture()` returns the same instance. Have the callback complete a shared volatile `anyInputAvailable` field, which is replaced before the inputs are re-checked for availability. `CompletableFuture.anyOf` over the unfinished inputs is simpler and cleans up on Java 9+, but may still retain nodes on Java 8.\n\n## 4. [MINOR] Per-input watermark gauges are named with a 0-based index, off by one from the documented metrics\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/MultipleInputStreamTask.java:66`\n\n- **Failure:** `init()` calls `MetricNames.currentInputWatermarkName(i)` with the 0-based loop index, so every multiple-input operator registers `currentInput0Watermark` to `currentInput(N-1)Watermark`. `docs/monitoring/metrics.md` and two-input operators define `currentInput1Watermark` as the first input and `currentInput2Watermark` as the second. Here `currentInput1Watermark` silently reports the second input's watermark, and `currentInputNWatermark` does not exist, so dashboards and alerts show the wrong input.\n- **Fix:** Use the 1-based index: `MetricNames.currentInputWatermarkName(i + 1)`. Add a test that checks the registered gauge names against the inputs.",
+  "review_usage": {
+    "input_tokens": 54,
+    "output_tokens": 51652,
+    "cache_read_input_tokens": 1400557,
+    "cache_creation_input_tokens": 358163,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 36920,
+        "cacheReadInputTokens": 1052483,
+        "cacheCreationInputTokens": 250728,
+        "webSearchRequests": 0,
+        "costUSD": 1.4774283,
+        "thinkingTokens": 17952,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 250728
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 20,
+        "outputTokens": 14732,
+        "cacheReadInputTokens": 348074,
+        "cacheCreationInputTokens": 107435,
+        "webSearchRequests": 0,
+        "costUSD": 1.2238148,
+        "thinkingTokens": 3835,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 107435
+      }
+    },
+    "reported_cost_usd": 2.7012430999999997,
+    "estimated_cost_usd": null,
+    "duration_s": 196.261
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`checkSupportedInputCount` accepts up to `Long.SIZE` = 64 inputs, but `(1 << inputCount) - 1` is int arithmetic, so the shift distance wraps at 32.",
+    "reasoning": "Finding 2 identifies the exact root cause in MultipleInputSelectionHandler: int shift arithmetic used for a long mask while up to 64 inputs are accepted. It names the affected masks (availableInputsMask and notFinishedInputsMask), describes the consequences (inputs treated as finished, data not read, premature task end), and notes that a long shift still overflows at 64. This matches the ground truth fully.\n\nThe other three findings are concrete defect claims with specific failure scenarios: uninitialised stream statuses causing a NullPointerException, callback accumulation on silent inputs, and off-by-one watermark metric names. Their correctness cannot be verified from the text alone, but none is stylistic or pedantic, so none is counted as noise.",
+    "total_findings": 4,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 496,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2906,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 496,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2906,
+          "webSearchRequests": 0,
+          "costUSD": 0.016866100000000002,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2906,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.016866100000000002,
+      "estimated_cost_usd": null,
+      "duration_s": 3.588
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "30c0cf44fea9",
+  "scoring_hash": "a724d6acac4f",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "MetricNames constants and currentInputWatermarkName",
+            "checked": "Compared with the two-input sibling's names (1-based); the caller passes 0-based indices."
+          },
+          {
+            "location": "StreamGraphGenerator.transformMultipleInputTransform",
+            "checked": "The input count limit is 64; checked it against the mask arithmetic in the handler. Edge type numbers are i+1."
+          },
+          {
+            "location": "MultipleInputSelectionHandler constructor and checkSupportedInputCount",
+            "checked": "Mask arithmetic for counts up to 64."
+          },
+          {
+            "location": "MultipleInputSelectionHandler.updateStatus, calculateOverallStatus, nextSelection, selection and availability helpers",
+            "checked": "Compared with StreamTwoInputProcessor status logic and InputSelection.fairSelectNextIndex; finished inputs are masked out."
+          },
+          {
+            "location": "StreamMultipleInputProcessor fields and constructor",
+            "checked": "Compared initialisation with the sibling (streamStatuses, lastReadInputIndex, valve wiring)."
+          },
+          {
+            "location": "getAvailableFuture and isAnyInputAvailable",
+            "checked": "Callback registration and finished-input handling against the sibling's anyOf."
+          },
+          {
+            "location": "processInput, selectFirstReadingInputIndex, checkFinished",
+            "checked": "endHeadOperatorInput gets 1-based ids; StreamOperatorWrapper dispatches to BoundedMultiInput."
+          },
+          {
+            "location": "close",
+            "checked": "Closes every network input; called from StreamTask.cleanup."
+          },
+          {
+            "location": "selectNextReadingInputIndex and fullCheckAndSetAvailable",
+            "checked": "Availability re-check against CheckpointedInputGate and StreamTaskNetworkInput.getAvailableFuture."
+          },
+          {
+            "location": "getInputId, allStreamStatusesAreIdle, InputProcessor",
+            "checked": "Id mapping is correct; array element nullability checked."
+          },
+          {
+            "location": "StreamTaskNetworkOutput.emitRecord, emitWatermark, emitStreamStatus, emitLatencyMarker",
+            "checked": "Compared with the two-input output; traced who emits watermarks and statuses."
+          },
+          {
+            "location": "MultipleInputStreamTask.init",
+            "checked": "Metric registration and gate grouping against AbstractTwoInputStreamTask."
+          },
+          {
+            "location": "MultipleInputStreamTask.createInputProcessor",
+            "checked": "Union gates, checkpointed gate creation with N gates and channel offsets, numRecordsIn counter."
+          },
+          {
+            "location": "StreamTask.getInputOutputJointFuture",
+            "checked": "Visibility change only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "streamStatuses is never initialised, so an idle input causes an NPE",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 98,
+            "trigger": "Any input's StatusWatermarkValve emits StreamStatus.IDLE (for example, a source calls markAsTemporarilyIdle) while the task is ACTIVE and at least one other input has never sent a status.",
+            "wrong_behavior": "allStreamStatusesAreIdle() calls isActive() on a null array element, so the task fails with a NullPointerException and keeps failing on restart while the source goes idle.",
+            "evidence": "Line 98 allocates `new StreamStatus[operatorsCount]` and nothing fills it. emitStreamStatus sets only its own index (line 293), and the loop at 231-238 dereferences every entry. The sibling initialises both to ACTIVE (StreamTwoInputProcessor.java:72-73).",
+            "confidence": 0.98
+          },
+          {
+            "title": "int shift in allSelectedMask breaks 32 to 64 inputs",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 59,
+            "trigger": "A MultipleInputTransformation with 32 to 64 inputs, which checkSupportedInputCount accepts.",
+            "wrong_behavior": "With 32 or 64 inputs the mask is 0: every input counts as finished, processInput returns NOTHING_AVAILABLE, getAvailableFuture returns AVAILABLE, and the task spins forever. With 33 inputs the mask is 1: only input 1 is read, and the task returns END_OF_INPUT when it ends, silently losing the other inputs' data.",
+            "evidence": "`this.allSelectedMask = (1 << inputCount) - 1;` is int arithmetic with the shift taken mod 32. InputSelection.build uses `1L <<`. MAX_SUPPORTED_INPUT_COUNT is Long.SIZE.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Per-input watermark metrics are numbered from 0 instead of 1",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/MultipleInputStreamTask.java",
+            "line": 66,
+            "trigger": "Any multiple-input task registering its metrics.",
+            "wrong_behavior": "The metrics are named currentInput0Watermark to currentInput(N-1)Watermark. currentInput1Watermark therefore refers to the second input, while for two-input operators and in the docs it means the first. Dashboards read the wrong input.",
+            "evidence": "`MetricNames.currentInputWatermarkName(i)` with i starting at 0. AbstractTwoInputStreamTask.java:91-92 uses IO_CURRENT_INPUT_1_WATERMARK for the first input, and docs/monitoring/metrics.md:1479 documents this.",
+            "confidence": 0.92
+          },
+          {
+            "title": "getAvailableFuture accumulates callbacks on idle inputs' futures",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 218,
+            "trigger": "One input stays idle for a long time while another alternates between empty and non-empty, so the task repeatedly suspends.",
+            "wrong_behavior": "Each suspension adds a new thenRun dependent to the idle input's still-incomplete availability future. These are never removed, so heap use grows without bound until that input gets data.",
+            "evidence": "Lines 216-219 call `networkInput.getAvailableFuture().thenRun(...)` on every unfinished input on every call from StreamTask.getInputOutputJointFuture. The sibling uses CompletableFuture.anyOf (StreamTwoInputProcessor.java:310), which on Java 8 has a similar weakness, but thenRun dependents are not cleaned on any Java version.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Watermarks and latency markers fail the task, including the final MAX_WATERMARK of bounded sources",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 286,
+            "trigger": "A multiple-input job using event or ingestion time (a bounded source emits MAX_WATERMARK on close), or one with latency tracking enabled.",
+            "wrong_behavior": "emitWatermark or emitLatencyMarker throws UnsupportedOperationException and the job fails. Nothing rejects these configurations at graph build time. The commit message says watermarks and latency markers are not fully supported, so this is a declared limitation.",
+            "evidence": "emitWatermark (lines 284-287) and emitLatencyMarker (305-308) throw. StreamSource.java:128-132 calls advanceToEndOfEventTime on close. StatusWatermarkValve forwards watermarks to output.emitWatermark.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Data buffered during alignment is stranded after another gate completes the checkpoint",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 194,
+            "reason": "CheckpointedInputGate.getAvailableFuture returns AVAILABLE whenever its bufferStorage is non-empty. fullCheckAndSetAvailable and isAnyInputAvailable both consult it after the processor runs out of available inputs."
+          },
+          {
+            "title": "endInput receives the wrong input id",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 162,
+            "reason": "getInputId returns index+1, matching StreamGraphGenerator's edge type number i+1, and StreamOperatorWrapper.endOperatorInput forwards it to BoundedMultiInput.endInput."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 12977,
+        "cache_read_input_tokens": 452575,
+        "cache_creation_input_tokens": 81182,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 12977,
+            "cacheReadInputTokens": 452575,
+            "cacheCreationInputTokens": 81182,
+            "webSearchRequests": 0,
+            "costUSD": 0.49978349999999994,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6097,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 81182,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.49978349999999994,
+        "estimated_cost_usd": null,
+        "duration_s": 81.666
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "MetricNames: IO_CURRENT_INPUT_WATERMARK_PATERN / currentInputWatermarkName",
+            "checked": "Pure static formatter with no shared state. The task passes 0-based indexes to it."
+          },
+          {
+            "location": "StreamGraphGenerator.transformMultipleInputTransform",
+            "checked": "Runs client side; only adds the 64-input limit, which the runtime mask does not actually honour."
+          },
+          {
+            "location": "MultipleInputSelectionHandler constructor / checkSupportedInputCount",
+            "checked": "Mask initialisation is computed with int shift (bug)."
+          },
+          {
+            "location": "MultipleInputSelectionHandler.updateStatus / calculateOverallStatus",
+            "checked": "Walked the MORE, NOTHING and END transitions and the all-finished path. A finished input's availability bit is masked out by notFinishedInputsMask."
+          },
+          {
+            "location": "MultipleInputSelectionHandler nextSelection / selectNext / availability and finished accessors / bit helpers",
+            "checked": "Task thread only. The long bit helpers are consistent with each other. The ALL selection uses a -1 mask."
+          },
+          {
+            "location": "StreamMultipleInputProcessor constructor",
+            "checked": "streamStatuses elements are left null (bug). Valve and input wiring are per gate."
+          },
+          {
+            "location": "StreamMultipleInputProcessor.getAvailableFuture / isAnyInputAvailable",
+            "checked": "Callbacks from netty only complete a future, and resume is mailbox-safe. Checked wake-up after barrier alignment rollover. Repeated registration on idle futures accumulates."
+          },
+          {
+            "location": "processInput / selectFirstReadingInputIndex / selectNextReadingInputIndex / fullCheckAndSetAvailable",
+            "checked": "First selection happens after open. NONE_AVAILABLE is handled. No missed wake-up found because futures are re-queried on each suspension."
+          },
+          {
+            "location": "checkFinished",
+            "checked": "endInput is called on the task thread when an input returns END_OF_INPUT."
+          },
+          {
+            "location": "close",
+            "checked": "Every input is closed, releasing deserializers and buffer storage; IOExceptions are aggregated."
+          },
+          {
+            "location": "InputProcessor inner class",
+            "checked": "Thin delegate over StreamTaskNetworkInput."
+          },
+          {
+            "location": "StreamTaskNetworkOutput.emitRecord",
+            "checked": "No key context is set (TODO); numRecordsIn and the next selection are updated."
+          },
+          {
+            "location": "StreamTaskNetworkOutput.emitWatermark / emitStreamStatus / emitLatencyMarker",
+            "checked": "Two of them throw; emitStreamStatus dereferences null statuses."
+          },
+          {
+            "location": "MultipleInputStreamTask.init / createInputProcessor",
+            "checked": "Gate grouping by type number, gauges, barrier handler over the total channel count, and cleanup through StreamTask.cleanup."
+          },
+          {
+            "location": "StreamTask.getInputOutputJointFuture",
+            "checked": "Visibility change only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "streamStatuses is never initialised, so the first input to go idle throws NPE",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 87,
+            "trigger": "Any multiple-input task with 2 or more inputs where one input emits StreamStatus.IDLE (e.g. an idle source subtask or an idle Kafka partition) before every other input has emitted a status.",
+            "wrong_behavior": "allStreamStatusesAreIdle() calls isActive() on a null element and throws NullPointerException. The task fails, and after restart it fails again as soon as the input goes idle.",
+            "evidence": "Line 87 does `new StreamStatus[operatorsCount]` with no fill. emitStreamStatus (lines 290-302) sets only streamStatuses[inputIndex] and then calls allStreamStatusesAreIdle (line 222), which iterates all elements. The sibling StreamTwoInputProcessor:72-73 initialises both statuses to ACTIVE.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Selection mask uses int shift: with 32 or more inputs, inputs are silently ignored or the task never finishes",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 53,
+            "trigger": "A MultipleInputTransformation with 32 to 64 inputs, which checkSupportedInputCount accepts.",
+            "wrong_behavior": "With 32 inputs allSelectedMask is 0, so notFinished is 0: nothing is ever selected, processInput returns NOTHING_AVAILABLE and getAvailableFuture returns AVAILABLE because all inputs look finished, giving an endless busy loop. With 33 inputs the mask is 1, so only input 0 is read and the task ends when it ends, losing the other inputs' data. 64 inputs gives mask 0.",
+            "evidence": "`this.allSelectedMask = (1 << inputCount) - 1;` shifts an int, and the count is taken mod 32. A plain 1L shift would still be wrong for 64. StreamMultipleInputProcessor.isAnyInputAvailable:189 returns AVAILABLE when areAllInputsFinished().",
+            "confidence": 0.97
+          },
+          {
+            "title": "Each suspension adds another callback to an idle input's availability future",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 195,
+            "trigger": "A long-running job where one input stays silent (e.g. a rarely updated side stream) while another repeatedly drains and refills, so the task suspends very often.",
+            "wrong_behavior": "Every call to getAvailableFuture attaches a new thenRun dependent, holding its own anyInputAvailable future, to the silent gate's pending future. These are not removed until that gate receives data, so heap grows with the number of suspensions.",
+            "evidence": "Lines 192-197 create a new future and call networkInput.getAvailableFuture().thenRun(...) for every unfinished input on each call. StreamTask.processInput:322-324 calls this on every NOTHING_AVAILABLE. The CheckpointedInputGate future of a silent gate stays the same pending instance. StreamTwoInputProcessor's anyOf has a similar pattern (on JDK 8 it also leaves dependents behind).",
+            "confidence": 0.6
+          },
+          {
+            "title": "Any watermark reaching a multiple-input task fails it",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 279,
+            "trigger": "Event-time or ingestion-time job, or any upstream timestamp/watermark assigner, feeding a multiple-input operator.",
+            "wrong_behavior": "StatusWatermarkValve calls emitWatermark, which throws UnsupportedOperationException, so the job fails and restart-loops. The watermark gauges registered in the task are never updated.",
+            "evidence": "Lines 278-281 throw unconditionally. StreamTwoInputProcessor:357-364 updates the gauge and forwards. The commit message says watermarks are not fully supported, so this is a known limitation.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Latency tracking makes the multiple-input task fail",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 306,
+            "trigger": "metrics.latency.interval or ExecutionConfig latency tracking enabled; sources emit LatencyMarkers into the multiple-input task.",
+            "wrong_behavior": "emitLatencyMarker throws UnsupportedOperationException and the task fails, repeatedly after restart.",
+            "evidence": "Lines 305-308 throw. StreamTaskNetworkInput.processElement:154-155 forwards markers to the output. The commit message lists this as not yet supported.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Missed wake-up for data buffered during alignment on one input after another input completes the barrier",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 188,
+            "reason": "getAvailableFuture is re-queried on each suspension. CheckpointedInputGate.getAvailableFuture (lines 111-116) returns AVAILABLE once its buffer storage is non-empty, and the rollover happens on the task thread before that query."
+          },
+          {
+            "title": "A finished input keeps its availability bit and gets selected again",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 107,
+            "reason": "selectNextInputIndex and isAnyInputAvailable both AND the available mask with notFinishedInputsMask, so finished inputs are never re-read and endInput is not called twice."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 12767,
+        "cache_read_input_tokens": 288330,
+        "cache_creation_input_tokens": 84873,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 12767,
+            "cacheReadInputTokens": 288330,
+            "cacheCreationInputTokens": 84873,
+            "webSearchRequests": 0,
+            "costUSD": 0.496015,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6159,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 84873,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.496015,
+        "estimated_cost_usd": null,
+        "duration_s": 78.992
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "MetricNames: @Deprecated constants, IO_CURRENT_INPUT_WATERMARK_PATERN, currentInputWatermarkName",
+            "checked": "Format string and caller index base compared with the existing 1-based currentInput1/2Watermark names; the only caller passes a 0-based index."
+          },
+          {
+            "location": "StreamGraphGenerator.transformMultipleInputTransform: input count check",
+            "checked": "Bound is <= 64; empty inputs are rejected earlier; typeNumber is i+1. The downstream handler's mask cannot represent the accepted range."
+          },
+          {
+            "location": "MultipleInputSelectionHandler: fields, constructor, checkSupportedInputCount",
+            "checked": "Computed allSelectedMask for n=1, 3, 31, 32, 33 and 64; int shift is wrong from 32 up."
+          },
+          {
+            "location": "MultipleInputSelectionHandler.updateStatus / calculateOverallStatus",
+            "checked": "Traced MORE, NOTHING and END for 3 inputs, including finished and unavailable combinations; the checkState holds because only available bits are selected."
+          },
+          {
+            "location": "MultipleInputSelectionHandler nextSelection, selectNextInputIndex, shouldSetAvailableForAnotherInput, set/unset/isAny/areAll/isInput*/bit helpers",
+            "checked": "Read InputSelection.fairSelectNextIndex; long shifts are correct; isInputSelected 1-based conversion is correct."
+          },
+          {
+            "location": "StreamMultipleInputProcessor constructor",
+            "checked": "Array sizes, per-input valve, serializer and index wiring; streamStatuses is left null-filled."
+          },
+          {
+            "location": "getAvailableFuture / isAnyInputAvailable / getInputId",
+            "checked": "AVAILABLE shortcut and the per-input thenRun registration, compared with the two-input anyOf."
+          },
+          {
+            "location": "processInput / selectFirstReadingInputIndex / selectNextReadingInputIndex / fullCheckAndSetAvailable / checkFinished",
+            "checked": "Traced first call, NONE_AVAILABLE, end of one input and end of all; endHeadOperatorInput gets a 1-based id."
+          },
+          {
+            "location": "close and InputProcessor inner class",
+            "checked": "All inputs are closed and IOExceptions aggregated; StreamTaskNetworkInput.close releases deserializers."
+          },
+          {
+            "location": "allStreamStatusesAreIdle / emitStreamStatus",
+            "checked": "Traced the first IDLE status arriving on one input; hits a null element."
+          },
+          {
+            "location": "StreamTaskNetworkOutput emitRecord / emitWatermark / emitLatencyMarker",
+            "checked": "Compared with StreamTwoInputProcessor; read which sources emit watermarks and latency markers."
+          },
+          {
+            "location": "MultipleInputStreamTask.init",
+            "checked": "Gate grouping by typeNumber-1, serializer array, gauge registration and naming."
+          },
+          {
+            "location": "MultipleInputStreamTask.createInputProcessor",
+            "checked": "InputSelectable guard, union per input, createCheckpointedInputGatePair and LinkedBufferStorage with more than 2 gates, numRecordsIn."
+          },
+          {
+            "location": "StreamTask.getInputOutputJointFuture",
+            "checked": "Visibility change only."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "First IDLE stream status throws NPE because streamStatuses is never initialized",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 220,
+            "trigger": "Any input becomes idle (e.g. a source calls markAsTemporarilyIdle or an idle timeout fires under event/ingestion time) before every lower-indexed input has reported a status. Example: input 0 sends IDLE first: streamStatuses = [IDLE, null, null].",
+            "wrong_behavior": "allStreamStatusesAreIdle() calls null.isActive() on an input that has not sent a status, throwing NullPointerException and failing the task. It repeats after restart.",
+            "evidence": "StreamMultipleInputProcessor.java:97 allocates new StreamStatus[n] with no fill; :219-225 iterates and calls streamStatus.isActive(); :291-295 reaches it on IDLE while the maintainer is ACTIVE. The sibling StreamTwoInputProcessor initializes firstStatus and secondStatus to StreamStatus.ACTIVE.",
+            "confidence": 0.98
+          },
+          {
+            "title": "int shift in allSelectedMask breaks operators with 32 or more inputs",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 55,
+            "trigger": "A MultipleInputTransformation with 32..64 inputs, which checkSupportedInputCount accepts (MAX = Long.SIZE).",
+            "wrong_behavior": "(1 << 32) - 1 == 0, so notFinishedInputsMask is 0: areAllInputsFinished() is true from the start, processInput selects NONE and returns NOTHING_AVAILABLE while getAvailableFuture returns AVAILABLE, so the task busy-spins and never reads data. With 33 inputs the mask is 1, so only input 0 is ever read; the job hangs or finishes input 0 and reports END_OF_INPUT, silently dropping the other inputs. n=64 also gives 0, and even a 1L shift needs a special case for 64.",
+            "evidence": "MultipleInputSelectionHandler.java:55 `(1 << inputCount) - 1` is int arithmetic assigned to long; :57-58 copy it into both masks; :139-141 areAllInputsFinished is mask == 0; :41 sets the limit to 64. n=31 happens to work (0x7fffffff).",
+            "confidence": 0.98
+          },
+          {
+            "title": "Watermarks on any input throw UnsupportedOperationException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 274,
+            "trigger": "A multiple-input job using EventTime or IngestionTime. Even bounded sources emit Watermark.MAX_WATERMARK at close; timestamp assigners emit periodic watermarks.",
+            "wrong_behavior": "The task fails on the first forwarded watermark and restarts repeatedly; the registered input watermark gauges are never updated. The commit message says watermarks are not fully supported.",
+            "evidence": "StreamMultipleInputProcessor.java:273-275 throws unconditionally; StreamTaskNetworkInput.processElement routes watermarks through StatusWatermarkValve to output.emitWatermark; StreamSource.advanceToEndOfEventTime emits MAX_WATERMARK. StreamTwoInputProcessor forwards to processWatermark1/2.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Latency markers crash the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 307,
+            "trigger": "Latency tracking enabled (metrics.latency.interval > 0 or ExecutionConfig.setLatencyTrackingInterval) on a job with a multiple-input operator.",
+            "wrong_behavior": "The first LatencyMarker from any source throws UnsupportedOperationException and fails the job, although the setting is a cluster-wide observability option. Declared unsupported in the commit message.",
+            "evidence": "StreamMultipleInputProcessor.java:306-308 throws; StreamSource.run starts LatencyMarksEmitter when the interval > 0; StreamTaskNetworkInput.processElement calls output.emitLatencyMarker.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Per-input watermark metric names are 0-based (off by one)",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/MultipleInputStreamTask.java",
+            "line": 68,
+            "trigger": "Any MultipleInputStreamTask with N inputs.",
+            "wrong_behavior": "Metrics are registered as currentInput0Watermark..currentInput(N-1)Watermark. The existing convention (currentInput1Watermark = first input) is 1-based, so currentInput1Watermark reports the second input and currentInputNWatermark does not exist.",
+            "evidence": "MultipleInputStreamTask.java:65-68 passes the loop index i from 0 to MetricNames.currentInputWatermarkName; MetricNames.java defines IO_CURRENT_INPUT_1_WATERMARK = \"currentInput1Watermark\" and AbstractTwoInputStreamTask registers it for input 1.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Keyed multiple-input operators get no key context set",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 265,
+            "trigger": "A MultipleInputStreamOperator that uses keyed state or timers while processing records.",
+            "wrong_behavior": "setKeyContextElement is never called, so keyed state access runs with no key or a stale key. Declared unsupported (TODO and commit message). MultipleInputTransformation exposes no key selector, which limits reachability.",
+            "evidence": "StreamMultipleInputProcessor.java:264-269 has the call commented out; StreamTwoInputProcessor.processRecord1/2 call setKeyContextElement1/2.",
+            "confidence": 0.35
+          },
+          {
+            "title": "Each suspension adds another callback to every unfinished input's future",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 210,
+            "trigger": "One input stays idle for a long time while another repeatedly drains and receives data, so getAvailableFuture is called on every suspension.",
+            "wrong_behavior": "A new thenRun dependent, capturing a new CompletableFuture, is attached to the idle gate's uncompleted future each time, so heap use grows until that input delivers data. The two-input sibling uses anyOf, which may behave similarly on some JDKs; the growth here was not measured.",
+            "evidence": "StreamMultipleInputProcessor.java:207-212 calls networkInput.getAvailableFuture().thenRun per unfinished input; the gate returns the same future until it has data, and nothing deregisters the dependents.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "checkState in updateStatus(MORE_AVAILABLE) could fail",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 72,
+            "reason": "The index comes from selectNextInputIndex, which picks only from availableInputsMask & notFinishedInputsMask (lines 107-110), and nothing unsets the bit between selection and updateStatus."
+          },
+          {
+            "title": "LinkedBufferStorage / barrier alignment may not support more than two gates",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/MultipleInputStreamTask.java",
+            "line": 104,
+            "reason": "createCheckpointedInputGatePair loops over inputGates.length, sums channels and accumulates offsets; LinkedBufferStorage takes a varargs array of linked storages and rolls all of them over."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 11176,
+        "cache_read_input_tokens": 311578,
+        "cache_creation_input_tokens": 84673,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 11176,
+            "cacheReadInputTokens": 311578,
+            "cacheCreationInputTokens": 84673,
+            "webSearchRequests": 0,
+            "costUSD": 0.4816298,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5696,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 84673,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4816298,
+        "estimated_cost_usd": null,
+        "duration_s": 73.402
+      }
+    },
+    {
+      "name": "triage",
+      "model": "claude-opus-5-6",
+      "output": {
+        "cases": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "claim": "Trigger: in a multiple-input task, one input's StatusWatermarkValve emits StreamStatus.IDLE (for example an event-time source calls markAsTemporarilyIdle) while the task is ACTIVE and another input has not yet emitted any status. Faulty code: the StreamMultipleInputProcessor constructor allocates `new StreamStatus[operatorsCount]` and never fills it with StreamStatus.ACTIVE. emitStreamStatus sets only its own index and then calls allStreamStatusesAreIdle(), which calls isActive() on every element. Wrong behavior: NullPointerException on the null entry, so the task fails, and it fails again after restart when the source goes idle.",
+            "reason": "Proven by the code read. The array is never filled. StatusWatermarkValve starts every channel as ACTIVE and only emits a status on a change, so inputs that never went idle stay null. StreamSourceContexts.markAsTemporarilyIdle toggles IDLE. The sibling StreamTwoInputProcessor initialises both statuses to ACTIVE.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "claim": "Trigger: a MultipleInputTransformation with 32 to 64 inputs, which checkSupportedInputCount accepts because MAX_SUPPORTED_INPUT_COUNT is Long.SIZE. Faulty code: the MultipleInputSelectionHandler constructor computes `allSelectedMask = (1 << inputCount) - 1` in int arithmetic, so the shift count is taken mod 32. The result initialises availableInputsMask and notFinishedInputsMask. Wrong behavior: with 32 or 64 inputs the mask is 0, all inputs count as finished, processInput returns NOTHING_AVAILABLE and getAvailableFuture returns AVAILABLE, so the task spins forever without reading data. With 33 inputs the mask is 1, so the task ends when input 0 ends and silently loses the data of the other inputs. A plain `1L <<` fix would still give 0 for 64 inputs, which needs a special case.",
+            "reason": "Proven by the arithmetic together with areAllInputsFinished, selectNextInputIndex and isAnyInputAvailable. StreamGraphGenerator uses the same check and accepts up to 64 inputs.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C5"
+            ],
+            "claim": "Trigger: any MultipleInputStreamTask registering its metrics. Faulty code: init() calls `MetricNames.currentInputWatermarkName(i)` with the 0-based loop index. Wrong behavior: the gauges are named currentInput0Watermark to currentInput(N-1)Watermark, so currentInput1Watermark refers to the second input and currentInputNWatermark does not exist. The documented convention, also used by two-input operators, is that currentInput1Watermark is the first input. The index should be i + 1.",
+            "reason": "The code passes i starting at 0. docs/monitoring/metrics.md defines currentInput1Watermark as the first input and currentInput2Watermark as the second. The wrong metric is exposed for every such operator without any error.",
+            "route": "report",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C3",
+              "statements-C7"
+            ],
+            "claim": "Trigger: a long-running multiple-input task where one input stays silent while another repeatedly drains and refills, so the task suspends very often. Faulty code: StreamMultipleInputProcessor.isAnyInputAvailable() creates a new CompletableFuture on every call and attaches it with `networkInput.getAvailableFuture().thenRun(...)` to the future of every unfinished input. Wrong behavior: the callbacks on the silent input's incomplete future are never removed, so heap use grows with every suspension until that input receives data, possibly to an OutOfMemoryError.",
+            "reason": "getAvailableFuture is called on every suspension in StreamTask.processInput, and the thenRun callbacks are visible in the code. Still unread is whether the input gates return the same pending future instance across calls. Also open is whether StreamTwoInputProcessor's CompletableFuture.anyOf has the same growth on the supported Java versions.",
+            "route": "verify",
+            "question": "While an input gate (single or union) stays without data, does getAvailableFuture() return the same incomplete future on every call, so that thenRun callbacks accumulate without bound, and does the existing CompletableFuture.anyOf in StreamTwoInputProcessor accumulate them in the same way on the Java versions this Flink version supports?"
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C4",
+              "runtime-C5",
+              "statements-C3",
+              "statements-C4",
+              "statements-C6"
+            ],
+            "claim": "Watermarks and latency markers reaching a multiple-input task throw UnsupportedOperationException in emitWatermark and emitLatencyMarker, and the key context is not set before processElement in emitRecord.",
+            "reason": "Deliberate and documented. The commit message says input selection, watermarks, latency markers and keyed contexts are not fully supported yet. The first two fail immediately with an exception, and the keyed call carries a TODO. Before this commit, MultipleInputStreamTask.init() threw for every job, so nothing regresses.",
+            "route": "drop",
+            "question": ""
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "contracts-D2",
+              "runtime-D1",
+              "runtime-D2",
+              "statements-D1",
+              "statements-D2"
+            ],
+            "claim": "Dismissed candidates: missed wake-up for data buffered during alignment, wrong endInput id, re-selection of a finished input, a failing checkState in updateStatus, and barrier alignment not supporting more than two gates.",
+            "reason": "The dismissals hold in the code read. CheckpointedInputGate.getAvailableFuture returns AVAILABLE when its buffer storage is non-empty, and it is queried again on each suspension. getInputId returns index + 1, matching the edge type number i + 1. Selection and availability both AND with notFinishedInputsMask, and the selected index always has its available bit set. createCheckpointedInputGatePair handles any number of gates, with summed channel counts, channel offsets and linked storages.",
+            "route": "drop",
+            "question": ""
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 6343,
+        "cache_read_input_tokens": 144079,
+        "cache_creation_input_tokens": 61654,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 6343,
+            "cacheReadInputTokens": 144079,
+            "cacheCreationInputTokens": 61654,
+            "webSearchRequests": 0,
+            "costUSD": 0.6489318,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2092,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 61654,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6489318,
+        "estimated_cost_usd": null,
+        "duration_s": 49.224
+      }
+    },
+    {
+      "name": "verify-1",
+      "model": "claude-opus-5-6",
+      "output": {
+        "proof": "1. A new callback is attached on every suspension. StreamTask.processInput (StreamTask.java:314-324) calls getInputOutputJointFuture whenever status is NOTHING_AVAILABLE, and that calls inputProcessor.getAvailableFuture() (lines 335-338). StreamMultipleInputProcessor.getAvailableFuture (111-113) goes to isAnyInputAvailable (204-215). That method allocates `new CompletableFuture<>()` and runs `networkInput.getAvailableFuture().thenRun(() -> anyInputAvailable.complete(null))` for every unfinished input. It neither caches the future nor checks whether a callback is already attached.\n\n2. A silent gate returns the same incomplete future each time. StreamTaskNetworkInput.getAvailableFuture (193-197) delegates to CheckpointedInputGate.getAvailableFuture (111-115), which delegates to InputGate.getAvailableFuture (106-107), which returns the AvailabilityHelper.availableFuture field. AvailabilityHelper.resetUnavailable (AvailabilityProvider.java:80-84) replaces that field only if it is already complete, so polling the empty gate keeps the same instance. SingleInputGate and UnionInputGate complete it only when data is queued (SingleInputGate.java:646-653, UnionInputGate.java:271-278) or in markAvailable at end of input. No other line replaces or completes it.\n\n3. The callbacks are never removed. A thenRun dependent stays on the source future's stack until that source completes. Completing the captured anyInputAvailable from another input does not detach it, on any Java version. Each suspension therefore retains a UniRun, its dependent future, the lambda and the captured anyInputAvailable for every silent input.\n\n4. The two-input sibling is not the same on all supported versions. StreamTwoInputProcessor.java:310 uses CompletableFuture.anyOf. From JDK knowledge, not measured here: anyOf on Java 8 can also leave relay nodes on the incomplete source, while Java 9+ removes them once one source completes. The build has a java11 profile (pom.xml:881-883), so on Java 11 the leak is specific to the new thenRun code. On Java 8 the sibling has a similar weakness, but this loop is newly written in this commit and its growth has no bound.",
+        "verdict": "confirmed",
+        "worth_reporting": true,
+        "severity": "MAJOR",
+        "title": "Each suspension leaks a callback on the availability future of every silent input",
+        "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+        "line": 211,
+        "failure": "One input stays silent (e.g. a rarely updated side stream) while another repeatedly drains and refills, so the task suspends many times. On each suspension `isAnyInputAvailable()` creates a new future and attaches another `thenRun` callback to every unfinished input's availability future. The silent gate keeps returning the same incomplete future, and `thenRun` callbacks are only released when that future completes. Heap use therefore grows with every suspension until the silent input receives data, which can end in an OutOfMemoryError in a long-running job.",
+        "fix": "Attach at most one callback per input future. Remember the last future each input was registered on, and skip `thenRun` if `getAvailableFuture()` returns the same instance. Have the callback complete a shared volatile `anyInputAvailable` field, which is replaced before the inputs are re-checked for availability. `CompletableFuture.anyOf` over the unfinished inputs is simpler and cleans up on Java 9+, but may still retain nodes on Java 8.",
+        "also_found": [
+          {
+            "severity": "MAJOR",
+            "title": "Input mask overflows for 32 or more inputs, causing a hang or lost data",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 53,
+            "failure": "`checkSupportedInputCount` accepts up to 64 inputs, but `(1 << inputCount) - 1` is an int shift, so the shift distance wraps at 32. With 32 or 64 inputs the mask is 0: `selectNextInputIndex` always returns NONE_AVAILABLE and `getAvailableFuture()` returns AVAILABLE because `areAllInputsFinished()` is true, so the task spins forever without reading anything. With 33 inputs the mask is 1: only the first input is ever read, and the task reports END_OF_INPUT when it finishes, silently dropping the data of the other 32 inputs.",
+            "fix": "Compute the mask as a long and handle 64 separately: `inputCount == Long.SIZE ? -1L : (1L << inputCount) - 1`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 5896,
+        "cache_read_input_tokens": 129663,
+        "cache_creation_input_tokens": 35250,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 5896,
+            "cacheReadInputTokens": 129663,
+            "cacheCreationInputTokens": 35250,
+            "webSearchRequests": 0,
+            "costUSD": 0.42588459999999995,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1704,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 35250,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.42588459999999995,
+        "estimated_cost_usd": null,
+        "duration_s": 46.102
+      }
+    },
+    {
+      "name": "report",
+      "model": "claude-opus-5-6",
+      "output": {
+        "findings": [
+          {
+            "severity": "MAJOR",
+            "title": "streamStatuses is never initialised to ACTIVE, so the first idle input causes a NullPointerException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 87,
+            "failure": "The constructor allocates `new StreamStatus[operatorsCount]` but never fills it. `StatusWatermarkValve` treats channels as initially ACTIVE and only emits a status on a change, so the entry of any input that never went idle stays null. When one input emits `StreamStatus.IDLE` (e.g. an event-time source calls `markAsTemporarilyIdle`) while the task is ACTIVE and another input has not yet emitted a status, `emitStreamStatus` sets only its own index and calls `allStreamStatusesAreIdle()`. That calls `isActive()` on the null entry and throws a NullPointerException. The task fails, and fails again after restart when the source goes idle.",
+            "fix": "Add `Arrays.fill(streamStatuses, StreamStatus.ACTIVE)` right after allocating the array, matching `StreamTwoInputProcessor`, which initialises both statuses to ACTIVE. Add a test where one input goes idle before the others emit any status."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Input mask overflows for 32 or more inputs, causing a hang or silent data loss",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/MultipleInputSelectionHandler.java",
+            "line": 53,
+            "failure": "`checkSupportedInputCount` (also used by `StreamGraphGenerator`) accepts up to `Long.SIZE` = 64 inputs, but `(1 << inputCount) - 1` is int arithmetic, so the shift distance wraps at 32. The result initialises `availableInputsMask` and `notFinishedInputsMask`. With 32 or 64 inputs the mask is 0: all inputs count as finished, `processInput` returns NOTHING_AVAILABLE and `getAvailableFuture()` returns AVAILABLE, so the task spins forever without reading data. With 33 inputs the mask is 1: only input 0 is read, and the task ends when input 0 ends, silently losing the data of the other 32 inputs.",
+            "fix": "Compute the mask as a long and special-case 64, because a plain `(1L << 64) - 1` is still 0: `inputCount == Long.SIZE ? -1L : (1L << inputCount) - 1`. Add tests for 32, 33, 63 and 64 inputs."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Each suspension leaks a callback on the availability future of every silent input",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/io/StreamMultipleInputProcessor.java",
+            "line": 211,
+            "failure": "One input stays silent (e.g. a rarely updated side stream) while another repeatedly drains and refills, so the task suspends many times. On each suspension `isAnyInputAvailable()` creates a new `CompletableFuture` and attaches another `thenRun` callback to the availability future of every unfinished input. The silent gate keeps returning the same incomplete future, and `thenRun` callbacks are only released when that future completes; completing `anyInputAvailable` through another input does not detach them. Heap use therefore grows with every suspension until the silent input receives data, which can end in an OutOfMemoryError in a long-running job.",
+            "fix": "Attach at most one callback per input future: remember the last future each input was registered on, and skip `thenRun` if `getAvailableFuture()` returns the same instance. Have the callback complete a shared volatile `anyInputAvailable` field, which is replaced before the inputs are re-checked for availability. `CompletableFuture.anyOf` over the unfinished inputs is simpler and cleans up on Java 9+, but may still retain nodes on Java 8."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Per-input watermark gauges are named with a 0-based index, off by one from the documented metrics",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/runtime/tasks/MultipleInputStreamTask.java",
+            "line": 66,
+            "failure": "`init()` calls `MetricNames.currentInputWatermarkName(i)` with the 0-based loop index, so every multiple-input operator registers `currentInput0Watermark` to `currentInput(N-1)Watermark`. `docs/monitoring/metrics.md` and two-input operators define `currentInput1Watermark` as the first input and `currentInput2Watermark` as the second. Here `currentInput1Watermark` silently reports the second input's watermark, and `currentInputNWatermark` does not exist, so dashboards and alerts show the wrong input.",
+            "fix": "Use the 1-based index: `MetricNames.currentInputWatermarkName(i + 1)`. Add a test that checks the registered gauge names against the inputs."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 2493,
+        "cache_read_input_tokens": 74332,
+        "cache_creation_input_tokens": 10531,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 2493,
+            "cacheReadInputTokens": 74332,
+            "cacheCreationInputTokens": 10531,
+            "webSearchRequests": 0,
+            "costUSD": 0.14899839999999998,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 39,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 10531,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.14899839999999998,
+        "estimated_cost_usd": null,
+        "duration_s": 19.269
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "streamStatuses is never initialised to ACTIVE, so the first idle input causes a NullPointerException",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamMultipleInputProcessor's constructor only allocates `new StreamStatus[operatorsCount]`. The only write is `streamStatuses[inputIndex] = streamStatus` in emitStreamStatus. StatusWatermarkValve starts its channels and lastOutputStreamStatus as ACTIVE and calls emitStreamStatus only on a change (inputStreamStatus), so inputs that never went idle stay null. When one input goes IDLE while the task is ACTIVE, allStreamStatusesAreIdle() calls isActive() on a null entry. StreamTaskNetworkInput.java:157 forwards stream statuses with no guard, and an idle status can arrive without any watermark. The commit message does not list stream status as unsupported. StreamTwoInputProcessor.java:72-73 initialises both statuses to ACTIVE."
+      },
+      {
+        "title": "Input mask overflows for 32 or more inputs, causing a hang or silent data loss",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The MultipleInputSelectionHandler constructor computes `(1 << inputCount) - 1` in int arithmetic, while checkSupportedInputCount (also called from StreamGraphGenerator) accepts up to Long.SIZE = 64 inputs. With 32 or 64 inputs the mask is 0, so notFinishedInputsMask is 0. selectNextInputIndex then returns NONE_AVAILABLE, processInput returns NOTHING_AVAILABLE, and isAnyInputAvailable() returns AVAILABLE because areAllInputsFinished() is true, so the task spins. With 33 inputs the mask is 1, so only input 0 is read and the task ends when it ends. InputSelection.java:199 uses `1L <<` for the same calculation. The fix is trivial and the range is explicitly advertised as supported."
+      },
+      {
+        "title": "Each suspension leaks a callback on the availability future of every silent input",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "StreamMultipleInputProcessor.isAnyInputAvailable() creates a new CompletableFuture and calls thenRun on every unfinished input's future each time it is called with nothing available. StreamTask.processInput calls it through getInputOutputJointFuture on each NOTHING_AVAILABLE suspension. For a silent input, StreamTaskNetworkInput.java:193-197 and CheckpointedInputGate.java:111-113 return the gate's future. AvailabilityHelper.resetUnavailable (AvailabilityProvider.java:80-82) replaces that future only if it was available, so the same incomplete instance accumulates callbacks until the input gets data. Nothing detaches them when another input completes anyInputAvailable. A quiet side input next to a busy one is a realistic long-running case."
+      },
+      {
+        "title": "Per-input watermark gauges are named with a 0-based index, off by one from the documented metrics",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "MultipleInputStreamTask.java:66 calls MetricNames.currentInputWatermarkName(i) with i starting at 0, and MetricNames.java:71 formats the index unchanged, giving currentInput0Watermark for the first input. AbstractTwoInputStreamTask.java:91-92 registers currentInput1Watermark and currentInput2Watermark for the first and second inputs, and docs/monitoring/metrics.md:1479-1487 documents those names. So currentInput1Watermark refers to the second input here. Watermark processing is not implemented yet, so the values are not useful today, but the user-visible names are a one-character fix best made before they are relied on."
+      }
+    ],
+    "usage": {
+      "input_tokens": 6,
+      "output_tokens": 3004,
+      "cache_read_input_tokens": 129062,
+      "cache_creation_input_tokens": 56160,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 6,
+          "outputTokens": 3004,
+          "cacheReadInputTokens": 129062,
+          "cacheCreationInputTokens": 56160,
+          "webSearchRequests": 0,
+          "costUSD": 0.5351963999999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 502,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 56160,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.5351963999999999,
+      "estimated_cost_usd": null,
+      "duration_s": 24.814
+    }
+  },
+  "timestamp": "2026-12-24T18:37:19.219303+00:00"
+}
