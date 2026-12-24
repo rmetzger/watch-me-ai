@@ -231,11 +231,12 @@ class WebApp:
 
     def _bug(self, bug: str) -> Response:
         quality = self._quality.get()
-        results = quality.headline.results if quality.headline else ()
-        result = next((r for r in results if r.sample_id == bug), None)
+        result = quality.result(bug)
         if result is None:
             return self._not_found(f"{bug} isn't in the eval set.")
-        return self._page(200, quality_pages.bug_page(result, (quality.truth or {}).get(bug)))
+        return self._page(
+            200, quality_pages.bug_page(result, quality.truth.get(bug), quality.labels.get(bug))
+        )
 
     def _status(self) -> Response:
         now = self._clock()

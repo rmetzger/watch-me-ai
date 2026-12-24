@@ -6,7 +6,7 @@ from flink_reviewer.config import Config
 from flink_reviewer.eval.models import GroundTruth, SampleRunResult
 from flink_reviewer.review.schema import Review
 from flink_reviewer.service.pages import escape, markdown, page, tile
-from flink_reviewer.service.quality import CUSTOM_SKILL, Quality, Score
+from flink_reviewer.service.quality import CUSTOM_SKILL, LabelCheck, Quality, Score
 
 JIRA = "https://issues.apache.org/jira/browse/"
 _VERDICT = {
@@ -20,7 +20,7 @@ def quality_page(quality: Quality, config: Config) -> str:
     repo_url = config.post.project_url
     parts = ["<h1>Review quality</h1>"]
     if quality.headline:
-        parts.append(_headline(quality.headline, config))
+        parts.append(_headline(quality, quality.headline, config))
     else:
         parts.append("<p>There are no complete eval results yet.</p>")
     if quality.comparison:
@@ -33,14 +33,13 @@ def quality_page(quality: Quality, config: Config) -> str:
             f"<pre class='wrap'>{escape(quality.skill_text.strip())}</pre>"
         )
     if quality.headline:
-        parts.append(_bugs(quality.headline, repo_url))
+        parts.append(_bugs(quality, quality.headline, repo_url))
     return page("Review quality", "\n".join(parts))
 
 
-def _headline(score: Score, config: Config) -> str:
+def _headline(quality: Quality, score: Score, config: Config) -> str:
     total = score.size()
     caught, partial, missed = (score.count(v) for v in _VERDICT)
-    holdout = score.size("holdout")
     model, day = escape(score.model), score.finished.date().isoformat()
     if score.matches(config):
         usage = "New reviews on this site use the same skill and model."
@@ -55,15 +54,9 @@ def _headline(score: Score, config: Config) -> str:
             "newer than the scores."
         )
     cost = f" and costs ${score.cost:.2f} at API prices" if score.cost is not None else ""
-    held_out = (
-        f"<li>{holdout} of the {total} bugs are set aside and not used when the skill is changed. "
-        f"On those it caught {score.count('caught', 'holdout')}.</li>"
-        if holdout
-        else ""
-    )
-    return f"""<p>To measure the reviewer, we give it {total} real commits to Apache Flink that
-introduced a bug someone later found and fixed. It isn't told that there is a bug. Then we check
-whether its review points out that bug.</p>
+    return f"""<p>To measure the reviewer, we give it {total} real commits to Apache Flink. We
+found them by tracing later bug fixes back to the commit that seems to have introduced the bug. The
+reviewer isn't told that there is a bug. Then we check whether its review points it out.</p>
 <div class="tiles">
 {tile(f"{caught} of {total}", "bugs caught", "approve")}
 {tile(str(partial), "partly: right area, wrong cause", "comment")}
@@ -73,19 +66,57 @@ whether its review points out that bug.</p>
 {_bar(caught, partial, missed)}
 <p>Measured on {day} with <a href="#skill">our Flink review skill</a> on {model}.
 A review takes {score.seconds:.0f} seconds on average{cost}. {usage}</p>
+{_subsets(quality, score)}
 <h2>What the numbers don't show</h2>
 <ul>
-{held_out}
 <li>Another model call ({escape(score.judge_model)}) decides whether a review caught the bug and
 how many findings are noise, meaning nitpicks or unproven claims. It can be wrong. You can read
 its reasons for <a href="#bugs">each bug</a>.</li>
-<li>Every commit in the test has a known bug. We haven't yet measured how often the reviewer
-raises false alarms on good pull requests.</li>
+<li>Every commit in the test was picked because of a bug. We haven't yet measured how often
+the reviewer raises false alarms on good pull requests.</li>
 <li>The fixes are public, so the models may have seen some of them in training.</li>
 <li>Each bug was reviewed once. A second run would give slightly different numbers.</li>
 <li>In the test the model reviews a commit and can use git. On this site it gets the pull
 request's diff and can only read files.</li>
 </ul>"""
+
+
+def _subsets(quality: Quality, score: Score) -> str:
+    """The same reviewer on the bugs with a confirmed label and on the holdout bugs."""
+    rows, text = [(f"All {score.size()} commits", score)], []
+    confirmed = quality.confirmed()
+    if confirmed:
+        rejected = [c for c in quality.labels.values() if not c.label_ok]
+        wrong = sum(c.functional_bug and not c.introduced_by_commit for c in rejected)
+        rows.append((f"The {confirmed.size()} that passed a check", confirmed))
+        checked = f"{len(quality.labels)} of the {score.size()}"
+        text.append(
+            f"<p>Not every commit in the test is right. An AI model checked {checked} and "
+            f"rejected {len(rejected)}. In {wrong} of those, it says that a different "
+            "commit introduced the bug, so the reviewer had little chance to find it. "
+            "The rest are doubtful. This check can be wrong too.</p>"
+        )
+    if quality.holdout:
+        size = quality.holdout.size()
+        rows.append((f"{size} other bugs", quality.holdout))
+        text.append(
+            f"<p>The {size} other bugs come from a newer collection in which every commit passed "
+            "such a check. They weren't used to improve the skill.</p>"
+        )
+    if not text:
+        return ""
+    body = "".join(
+        f"<tr><td>{label}</td><td>{s.count('caught')} ({100 * s.count('caught') / s.size():.0f}%)"
+        f"</td><td>{s.count('partial')}</td><td>{s.count('missed')}</td><td>{s.noise:.1f}</td></tr>"
+        for label, s in rows
+    )
+    return f"""<h2>Which bugs count</h2>
+{"".join(text)}
+<div class="table-wrap"><table>
+<thead><tr><th>Bugs</th><th>Caught</th><th>Partly</th><th>Missed</th>
+<th>Noise per review</th></tr></thead>
+<tbody>{body}</tbody>
+</table></div>"""
 
 
 def _bar(caught: int, partial: int, missed: int) -> str:
@@ -123,42 +154,70 @@ general-purpose ones, on three models. With so few bugs, a difference of one or 
 </table></div>"""
 
 
-def _bugs(score: Score, repo_url: str) -> str:
+def _bugs(quality: Quality, score: Score, repo_url: str) -> str:
+    parts = [
+        '<h2 id="bugs">Every bug in the test</h2>',
+        "<p>Each page has the bug, the review and the reason for the result.</p>",
+        _bug_table(score, quality.labels, repo_url),
+    ]
+    if quality.holdout:
+        parts.append(f"<h2>The {quality.holdout.size()} other bugs</h2>")
+        parts.append(_bug_table(quality.holdout, {}, repo_url))
+    return "\n".join(parts)
+
+
+def _bug_table(score: Score, labels: dict[str, LabelCheck], repo_url: str) -> str:
+    def confirmed(bug: str) -> str:
+        if not labels:
+            return ""
+        check = labels.get(bug)
+        text = "not checked" if check is None else "yes" if check.label_ok else "no"
+        return f"<td>{text}</td>"
+
     rows = "".join(
         f"<tr><td><a href='/quality/{escape(r.sample_id)}'>{escape(r.sample_id)}</a></td>"
-        f"<td>{escape(r.subsystem)}</td><td>{'yes' if r.split == 'holdout' else ''}</td>"
-        f"<td>{_badge(r)}</td></tr>"
+        f"<td>{escape(r.subsystem)}</td>{confirmed(r.sample_id)}<td>{_badge(r)}</td></tr>"
         for r in score.results
     )
     data = (
-        f" The <a href='{escape(repo_url)}/eval/runs/{escape(score.run)}'>raw results</a> are "
-        "on GitHub."
+        f"<p class='muted'><a href='{escape(repo_url)}/eval/runs/{escape(score.run)}'>"
+        "Raw results on GitHub</a></p>"
         if repo_url
         else ""
     )
-    return f"""<h2 id="bugs">Every bug in the test</h2>
-<p>Each page has the bug, the review and the reason for the result.{data}</p>
-<div class="table-wrap"><table>
-<thead><tr><th>Bug</th><th>Area</th><th>Set aside</th><th>Result</th></tr></thead>
+    checked = "<th>Passed check</th>" if labels else ""
+    return f"""<div class="table-wrap"><table>
+<thead><tr><th>Bug</th><th>Area</th>{checked}<th>Result</th></tr></thead>
 <tbody>{rows}</tbody>
-</table></div>"""
+</table></div>
+{data}"""
 
 
-def bug_page(result: SampleRunResult, truth: GroundTruth | None) -> str:
+def bug_page(
+    result: SampleRunResult, truth: GroundTruth | None, label: LabelCheck | None = None
+) -> str:
     judge = result.judge
     description = f"<h2>The bug</h2>\n{markdown(truth.problem_description)}" if truth else ""
     ticket = truth.bug_jira if truth else result.sample_id
     reasoning = markdown(judge.reasoning) if judge else ""
+    doubt = (
+        "<h2>Doubts about this test case</h2>\n"
+        "<p>An AI model that checked the test cases rejected it. Its reasons:</p>\n"
+        + markdown(label.reasoning)
+        if label and not label.label_ok
+        else ""
+    )
     return page(
         f"Eval: {result.sample_id}",
         f"""<h1>Eval: {escape(result.sample_id)}</h1>
 <p>{_badge(result)} <span class="meta">· {escape(result.subsystem)} ·
 <a href="{JIRA}{escape(ticket)}">Flink ticket</a> · <a href="/quality#bugs">all bugs</a></span></p>
 {description}
+{doubt}
 <h2>Why it counts as {_VERDICT[judge.verdict][0].lower() if judge else "unjudged"}</h2>
 {reasoning}
 <h2>The review</h2>
-<p class="muted">Written by {escape(result.model)} for the commit that introduced the bug. Its
+<p class="muted">Written by {escape(result.model)} for the commit we traced the bug to. Its
 other findings may be wrong.</p>
 <div class="card"><div class="body">{markdown(result.review_text)}</div></div>""",
     )

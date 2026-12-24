@@ -11,11 +11,12 @@ import logging
 import statistics
 import threading
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Collection
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from flink_reviewer.config import Config
 from flink_reviewer.eval.models import (
@@ -34,9 +35,19 @@ CUSTOM_SKILL = "eval/skills/custom-flink-review.md"
 CUSTOM_SKILL_NAME = "custom-flink-review"  # as in the variants and eval results
 
 
+class LabelCheck(BaseModel):
+    """A model's opinion on whether an eval commit really introduced its bug."""
+
+    label_ok: bool
+    functional_bug: bool
+    introduced_by_commit: bool
+    reasoning: str
+
+
 @dataclass(frozen=True)
 class Score:
-    """One variant's results over a complete eval set, one result per bug.
+    """One variant's results over a complete eval set or its complete holdout
+    split, one result per bug.
 
     Skill name and model are the ones recorded in the results; the variant file
     may have changed since.
@@ -48,6 +59,8 @@ class Score:
     eval_set: str
     run: str  # directory name under eval/runs/
     results: tuple[SampleRunResult, ...]
+    variant_hash: str
+    holdout_only: bool = False
     # Only known while the variant and skill files are still what the run used:
     skill_hash: str = ""
     effort: str = ""
@@ -56,13 +69,14 @@ class Score:
     def current(self) -> bool:
         return bool(self.skill_hash)
 
-    def count(self, verdict: str, split: str | None = None) -> int:
-        return sum(
-            r.judge.verdict == verdict and split in (None, r.split) for r in self.results if r.judge
-        )
+    def count(self, verdict: str) -> int:
+        return sum(r.judge.verdict == verdict for r in self.results if r.judge)
 
-    def size(self, split: str | None = None) -> int:
-        return sum(split in (None, r.split) for r in self.results)
+    def size(self) -> int:
+        return len(self.results)
+
+    def only(self, bugs: Collection[str]) -> Score:
+        return replace(self, results=tuple(r for r in self.results if r.sample_id in bugs))
 
     @property
     def noise(self) -> float:
@@ -116,8 +130,22 @@ def _effort(value: str | None) -> str:
 class Quality:
     skill_text: str = ""
     headline: Score | None = None
+    # The headline's setup on bugs of another set that were kept out of tuning.
+    holdout: Score | None = None
     comparison: tuple[Score, ...] = ()
-    truth: dict[str, GroundTruth] | None = None
+    truth: dict[str, GroundTruth] = field(default_factory=dict)
+    labels: dict[str, LabelCheck] = field(default_factory=dict)  # for the headline's bugs
+
+    def confirmed(self) -> Score | None:
+        """The headline without the bugs whose commit the label check rejected or skipped."""
+        if not (self.headline and self.labels):
+            return None
+        score = self.headline.only({bug for bug, check in self.labels.items() if check.label_ok})
+        return score if score.results else None
+
+    def result(self, bug: str) -> SampleRunResult | None:
+        scores = [s for s in (self.headline, self.holdout) if s]
+        return next((r for s in scores for r in s.results if r.sample_id == bug), None)
 
 
 class QualityStore:
@@ -143,26 +171,59 @@ def load_quality(root: Path) -> Quality:
 
     # The biggest eval set wins, then the skill as it is now, then the newest run.
     custom = [s for scores in by_run.values() for s in scores if s.skill == CUSTOM_SKILL_NAME]
-    headline = max(custom, key=lambda s: (s.size(), s.current, s.finished), default=None)
+    full = [s for s in custom if not s.holdout_only]
+    headline = max(full, key=lambda s: (s.size(), s.current, s.finished), default=None)
+    holdout = max(
+        (
+            s
+            for s in custom
+            if headline
+            and s.holdout_only
+            and s.eval_set != headline.eval_set
+            and s.variant_hash == headline.variant_hash
+        ),
+        key=lambda s: (s.size(), s.finished),
+        default=None,
+    )
     truth = {}
-    for result in headline.results if headline else ():
+    for result in [r for s in (headline, holdout) if s for r in s.results]:
         try:
             truth[result.sample_id] = load_ground_truth(result.sample_id, root=root)
         except (OSError, ValueError) as e:
             log.warning("no ground truth for %s: %s", result.sample_id, e)
 
     # The run that compares the most skills, the newest if there are several.
+    full_runs = [[s for s in scores if not s.holdout_only] for scores in by_run.values()]
     comparison: list[Score] = max(
-        (scores for scores in by_run.values() if len({s.skill for s in scores}) > 1),
+        (scores for scores in full_runs if len({s.skill for s in scores}) > 1),
         key=lambda scores: (len({s.skill for s in scores}), max(s.finished for s in scores)),
         default=[],
     )
     comparison = sorted(comparison, key=lambda s: (-s.count("caught"), s.noise))
-    return Quality(skill.read_text(encoding="utf-8"), headline, tuple(comparison), truth)
+    return Quality(
+        skill_text=skill.read_text(encoding="utf-8"),
+        headline=headline,
+        holdout=holdout,
+        comparison=tuple(comparison),
+        truth=truth,
+        labels=_load_labels(root, headline.eval_set) if headline else {},
+    )
+
+
+def _load_labels(root: Path, eval_set: str) -> dict[str, LabelCheck]:
+    path = root / "eval" / "truth" / f"label_check_{eval_set}.json"
+    if not path.is_file():
+        return {}
+    try:
+        return TypeAdapter(dict[str, LabelCheck]).validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValidationError) as e:
+        log.warning("skipping unreadable label check %s: %s", path, e)
+        return {}
 
 
 def _complete_scores(root: Path, run_dir: Path) -> list[Score]:
-    """Scores of the variants that have a judged result for every bug in the set."""
+    """Scores of the variants that have a judged result for every bug in the set
+    or in its holdout split."""
     groups: dict[tuple[str, str, str], dict[str, SampleRunResult]] = defaultdict(dict)
     for path in sorted(run_dir.glob("*/*.json")):
         try:
@@ -180,23 +241,34 @@ def _complete_scores(root: Path, run_dir: Path) -> list[Score]:
     scores = []
     for (name, variant_hash, eval_set), results in groups.items():
         try:
-            wanted = {s.id for s in load_eval_set(eval_set, root=root).samples}
+            samples = load_eval_set(eval_set, root=root).samples
         except (OSError, ValueError) as e:
             log.warning("skipping eval results of %s in %s: %s", name, run_dir.name, e)
             continue
-        if not wanted or wanted != results.keys():
+        everything = {s.id for s in samples}
+        holdout = {s.id for s in samples if s.split == "holdout"}
+        if not results or results.keys() not in (everything, holdout):
             continue
         ordered = tuple(results[key] for key in sorted(results, reverse=True))
         first = ordered[0]
-        score = Score(name, first.skill, first.model, eval_set, run_dir.name, ordered)
-        scores.append(_with_current_setup(score, variant_hash, root))
+        score = Score(
+            name=name,
+            skill=first.skill,
+            model=first.model,
+            eval_set=eval_set,
+            run=run_dir.name,
+            results=ordered,
+            variant_hash=variant_hash,
+            holdout_only=results.keys() != everything,
+        )
+        scores.append(_with_current_setup(score, root))
     return scores
 
 
-def _with_current_setup(score: Score, variant_hash: str, root: Path) -> Score:
+def _with_current_setup(score: Score, root: Path) -> Score:
     try:
         variant = load_variant(score.name, root=root)
-        if variant.content_hash(root) != variant_hash:
+        if variant.content_hash(root) != score.variant_hash:
             return score
         used = skill_hash(variant.resolved_skill_path(root))
     except (OSError, ValueError):  # the variant is gone; its results still count
