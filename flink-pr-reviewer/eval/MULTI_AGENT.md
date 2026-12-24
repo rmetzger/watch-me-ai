@@ -11,7 +11,8 @@ Variant `multi-flink-opus-judge`, skill `skills/custom-flink-review-multi/`, cod
 2. One judge (Opus 5.6) checks concerns and dismissals against the code, merges duplicates,
    drops what no committer would act on, and writes the review.
 
-Not implemented from Sashiko: the planner and one verification agent per bug.
+Not implemented from Sashiko: the planner. One verification agent per bug was tried and not
+adopted, see below.
 
 ## Results on bugs not used for tuning
 
@@ -72,6 +73,23 @@ Measured on 40 tuning bugs from `bugs_mined` dev. The old skill catches 36 of th
   attempts, v2 in 5 of 27, single-agent Opus in 2 of 9, v3 with Opus in every stage in 5 of
   9 at $4.22 per review. That last setup (`x-multi-opus`) is the next one to try if recall
   is worth the price.
+
+## One verification agent per finding (tried, not adopted)
+
+Opus triage, one Opus verifier per open case and a report stage in place of the single
+judge, on the same specialist reports for all 78 `bugs_mined` dev bugs, one run each:
+
+| | Opus judge | Verifiers |
+| --- | ---: | ---: |
+| Caught | 70 of 78 | 68 of 78 |
+| Findings accepted (48 bugs) | 164 of 183 (90%) | 168 of 180 (93%) |
+| Cost per review | $1.92 | $2.58 |
+
+Neither quality difference is significant. The specialists had named 72 of the 78 bugs and
+the judge kept 70, so better verification has little to recover. More recall has to come
+from the specialists. Code, prompts and results are in the closed PR #24, branch
+`verify-per-finding`. That includes the Opus judge's results on 38 further dev bugs, the
+baseline for a run with Opus in every stage.
 
 ## Comparison with human reviewers
 
