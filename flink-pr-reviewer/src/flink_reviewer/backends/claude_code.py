@@ -15,17 +15,31 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable
 from typing import Any
 
-from flink_reviewer.backends.base import AgentResult, AgentTask, BackendError
+from flink_reviewer.backends.base import AgentResult, AgentTask, BackendError, UsageLimitError
 
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 
 _ENV_KEEP = ("HOME", "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "SHELL", "XDG_CONFIG_HOME")
 _ENV_KEEP_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_")
+
+_LIMIT_STATUSES = (429, 529)
+# Limit messages the CLI prints itself, for runs without an api_error_status.
+# Anchored to the start of a line: a review may mention rate limits, and stack
+# frames contain numbers like cli.js:529:17.
+_LIMIT_MESSAGE = re.compile(
+    r"^(?:Error: )?(?:"
+    r"API Error: (?:Repeated |Request rejected \()?(?:429|529)\b"
+    r"|Claude (?:AI )?usage limit reached"
+    r"|You've hit your [^\n]{0,60}\blimit\b"
+    r")",
+    re.MULTILINE,
+)
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -79,10 +93,12 @@ def parse_result(stdout: str, stderr: str, returncode: int, duration_s: float) -
         data: dict[str, Any] = json.loads(stdout)
     except json.JSONDecodeError as e:
         detail = (stderr or stdout).strip()[-2000:]
-        raise BackendError(f"claude exited {returncode} without JSON output: {detail}") from e
+        error = UsageLimitError if _LIMIT_MESSAGE.search(detail) else BackendError
+        raise error(f"claude exited {returncode} without JSON output: {detail}") from e
 
     if data.get("is_error") or data.get("subtype") != "success":
-        raise BackendError(
+        error = UsageLimitError if _hit_limit(data) else BackendError
+        raise error(
             f"claude run failed ({data.get('subtype')}, "
             f"{data.get('terminal_reason')}): {str(data.get('result'))[:2000]}"
         )
@@ -99,6 +115,18 @@ def parse_result(stdout: str, stderr: str, returncode: int, duration_s: float) -
         cost_usd_estimate=data.get("total_cost_usd"),
         usage={"total": data.get("usage", {}), "by_model": model_usage},
     )
+
+
+def _hit_limit(data: dict[str, Any]) -> bool:
+    """Whether a failed run was stopped by a provider limit."""
+    status = data.get("api_error_status")
+    if status is not None:
+        return status in _LIMIT_STATUSES
+    # The CLI reports API errors as subtype "success" with is_error set and its
+    # own message as the result. With other subtypes the result is model output.
+    if data.get("subtype") != "success":
+        return False
+    return _LIMIT_MESSAGE.match(str(data.get("result"))) is not None
 
 
 def _minimal_env() -> dict[str, str]:

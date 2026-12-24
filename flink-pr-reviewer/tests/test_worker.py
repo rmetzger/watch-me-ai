@@ -3,10 +3,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from flink_reviewer.backends import AgentResult, AgentTask, BackendError
+from flink_reviewer.backends import AgentResult, AgentTask, BackendError, UsageLimitError
 from flink_reviewer.budget import BudgetStatus
 from flink_reviewer.config import Config
-from flink_reviewer.fetch.http import HttpError
+from flink_reviewer.fetch.http import HttpError, RateLimitedError
 from flink_reviewer.fetch.mirror import Mirror
 from flink_reviewer.service.queue import Job, Queue
 from flink_reviewer.service.worker import (
@@ -28,9 +28,15 @@ def queue(tmp_path) -> Queue:
     return Queue(tmp_path / "queue.sqlite3", clock=lambda: NOW)
 
 
-def make_worker(queue: Queue, process, budget=OK) -> Worker:
+def make_worker(queue: Queue, process, budget=OK, clock=lambda: NOW) -> Worker:
     return Worker(
-        queue, process, lambda: budget, max_attempts=3, poll_interval_s=0, clock=lambda: NOW
+        queue,
+        process,
+        lambda: budget,
+        max_attempts=3,
+        poll_interval_s=0,
+        retry_after=timedelta(minutes=30),
+        clock=clock,
     )
 
 
@@ -75,6 +81,71 @@ def test_step_pauses_when_budget_is_spent(queue: Queue) -> None:
     assert not make_worker(queue, lambda j: pytest.fail("must not run"), SPENT).step()
     assert queue.get(job.id).status == "queued"
     assert queue.get_meta(STATE_KEY) == "paused, daily limit of 10 reviews reached"
+
+
+def test_retry_requeues_at_the_front_and_pauses(queue: Queue) -> None:
+    now = [NOW]
+    calls: list[int] = []
+
+    def process(job: Job) -> Outcome:
+        calls.append(job.id)
+        if len(calls) == 1:
+            return Outcome("retry", "Waiting: model usage limit reached.", detail="429")
+        return Outcome("done", "Comments, 1 comment")
+
+    first, _ = queue.submit("apache/flink", 1, "x")
+    queue.submit("apache/flink", 2, "x")
+    worker = make_worker(queue, process, clock=lambda: now[0])
+
+    assert worker.step()
+    waiting = queue.get(first.id)
+    assert waiting.status == "queued" and waiting.attempts == 0
+    assert waiting.message == "Waiting: model usage limit reached."
+    assert queue.get_meta(STATE_KEY) == "paused until 12:30 UTC (model usage limit reached)"
+
+    now[0] += timedelta(minutes=29)
+    assert not worker.step() and calls == [first.id]
+
+    now[0] += timedelta(minutes=2)
+    assert worker.step() and calls == [first.id, first.id]  # same job, first in line
+    assert queue.get(first.id).status == "done"
+
+
+def test_pause_survives_a_restart(queue: Queue) -> None:
+    now = [NOW]
+    job, _ = queue.submit("apache/flink", 1, "x")
+    limited = Outcome("retry", "Waiting: model usage limit reached.")
+    make_worker(queue, lambda j: limited, clock=lambda: now[0]).step()
+    queue.set_meta(STATE_KEY, "stopped")
+
+    restarted = make_worker(queue, lambda j: Outcome("done", "ok"), clock=lambda: now[0])
+    now[0] += timedelta(minutes=29)
+    assert not restarted.step() and queue.get(job.id).status == "queued"
+    assert queue.get_meta(STATE_KEY) == "paused until 12:30 UTC (model usage limit reached)"
+
+    now[0] += timedelta(minutes=1)
+    assert restarted.step() and queue.get(job.id).status == "done"
+
+
+@pytest.mark.parametrize(("retry_in_min", "paused_min"), [(60, 60), (5, 30)])
+def test_pause_lasts_at_least_until_retry_at(
+    queue: Queue, retry_in_min: int, paused_min: int
+) -> None:
+    now = [NOW]
+    calls: list[int] = []
+
+    def process(job: Job) -> Outcome:
+        calls.append(job.id)
+        return Outcome("retry", "Waiting: x.", retry_at=NOW + timedelta(minutes=retry_in_min))
+
+    queue.submit("apache/flink", 1, "x")
+    worker = make_worker(queue, process, clock=lambda: now[0])
+    worker.step()
+
+    now[0] = NOW + timedelta(minutes=paused_min, seconds=-1)
+    assert not worker.step() and len(calls) == 1
+    now[0] = NOW + timedelta(minutes=paused_min)
+    assert worker.step() and len(calls) == 2
 
 
 def test_run_recovers_beats_and_stops(queue: Queue) -> None:
@@ -205,3 +276,28 @@ def test_run_job_failures(config: Config, upstream, queue: Queue) -> None:
     )
     assert broken.status == "failed" and broken.message == "The review run failed."
     assert broken.detail == "secret detail" and broken.head_sha == head
+
+
+def test_run_job_retries_on_usage_limits(config: Config, upstream, queue: Queue) -> None:
+    repo, base, head = upstream
+    mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
+    backend = FakeBackend(UsageLimitError("API Error: 429"))
+
+    outcome = run_job(config, job_for(queue, 5), FakeGitHub(base, head), mirror, backend)
+
+    assert outcome.status == "retry" and outcome.head_sha == head
+
+
+def test_run_job_passes_on_github_retry_time(config: Config, upstream, queue: Queue) -> None:
+    repo, base, head = upstream
+    mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
+    github = FakeGitHub(base, head)
+    retry_at = NOW + timedelta(hours=1)
+
+    def limited(path: str):
+        raise RateLimitedError("limited", retry_at)
+
+    github.get = limited
+    outcome = run_job(config, job_for(queue, 5), github, mirror, FakeBackend())
+
+    assert (outcome.status, outcome.retry_at) == ("retry", retry_at)

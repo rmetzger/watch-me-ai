@@ -5,12 +5,16 @@ commits, measuring **recall**, **noise**, **wall time**, and **cost per review**
 
 ## Contents
 
-- `sets/bugs_10.toml` — 10 verified bug-introducing commits and their parent SHAs.
-  Contains **no ground truth**.
-- `truth/<FLINK-ID>.json` — bug descriptions, fix commits, and bug JIRAs. Loaded
-  **only** by the judge, never by the reviewer.
+- `sets/bugs_10.toml` — 10 verified bug-introducing commits and their parent SHAs
+  (smoke set). Contains **no ground truth**.
+- `sets/bugs_100.toml` — 100 verified bug-introducing commits (`bugs_10` plus 90
+  additional 1:1 git-blamed production bug/fix pairs: 22 holdout from 2024-07 to
+  2026-09, 78 dev). Contains **no ground truth**.
+- `truth/<FLINK-ID>.json` — bug descriptions, fix commits, and bug JIRAs (100
+  files). Loaded **only** by the judge, never by the reviewer.
 - `skills/` — vendored review skill prompts:
-  - `claude-code-review.md` (official `claude-plugins-official` `code-review` command)
+  - `claude-code-review.md` (Apache-2.0, adapted from the `code-review` command in
+    `anthropics/claude-plugins-official@c905cd8f`; see `claude-code-review.NOTICE.md`)
   - `mattpocock-code-review/SKILL.md` (MIT-licensed `mattpocock/skills@688f28b1`)
   - `custom-flink-review.md` (general Apache Flink v0 baseline — iterate here)
 - `variants/*.toml` — 9 variants (`3 skills × {claude-opus-5-6, claude-sonnet-5-6, gemini-helium-high}`).

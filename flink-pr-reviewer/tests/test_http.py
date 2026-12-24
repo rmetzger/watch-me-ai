@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -10,6 +11,7 @@ from flink_reviewer.fetch.http import (
     HttpClient,
     HttpError,
     RateLimitedError,
+    _retry_at,
 )
 
 URL = "https://api.github.com/repos/apache/flink/pulls/1"
@@ -97,6 +99,35 @@ def test_rate_limit_is_reported(tmp_path: Path) -> None:
     server = FakeServer([httpx.Response(403, json={}, headers={"x-ratelimit-remaining": "0"})])
     with pytest.raises(RateLimitedError):
         make_client(tmp_path, server).get_json(URL)
+
+
+def test_rate_limit_error_carries_the_retry_time(tmp_path: Path) -> None:
+    server = FakeServer([httpx.Response(403, json={}, headers={"retry-after": "3600"})])
+    before = datetime.now(UTC)
+    with pytest.raises(RateLimitedError) as e:
+        make_client(tmp_path, server).get_json(URL)
+    assert timedelta(hours=1) <= e.value.retry_at - before < timedelta(hours=1, minutes=1)
+
+
+@pytest.mark.parametrize(
+    ("headers", "minutes"),
+    [
+        ({"retry-after": "3600"}, 60),
+        ({"retry-after": "Tue, 24 Nov 2026 12:45:00 GMT"}, 45),
+        ({"x-ratelimit-remaining": "0", "x-ratelimit-reset": "{reset}"}, 50),
+        ({"retry-after": "60", "x-ratelimit-remaining": "0", "x-ratelimit-reset": "{reset}"}, 50),
+        ({"retry-after": "60", "x-ratelimit-remaining": "7", "x-ratelimit-reset": "{reset}"}, 1),
+        ({"retry-after": "soon", "x-ratelimit-remaining": "0", "x-ratelimit-reset": "?"}, None),
+        ({}, None),
+    ],
+)
+def test_retry_at(headers: dict[str, str], minutes: int | None) -> None:
+    now = datetime(2026, 11, 24, 12, tzinfo=UTC)
+    reset = str(int((now + timedelta(minutes=50)).timestamp()))
+    headers = {k: v.replace("{reset}", reset) for k, v in headers.items()}
+
+    expected = None if minutes is None else now + timedelta(minutes=minutes)
+    assert _retry_at(httpx.Response(429, headers=headers), now) == expected
 
 
 def test_errors_carry_the_server_message(tmp_path: Path) -> None:

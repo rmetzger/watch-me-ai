@@ -1,6 +1,12 @@
 """Model backends. Everything model-specific stays behind ``Backend``."""
 
-from flink_reviewer.backends.base import AgentResult, AgentTask, Backend, BackendError
+from flink_reviewer.backends.base import (
+    AgentResult,
+    AgentTask,
+    Backend,
+    BackendError,
+    UsageLimitError,
+)
 from flink_reviewer.config import Config
 
 
@@ -12,4 +18,4 @@ def make_backend(config: Config) -> Backend:
     raise ValueError(f"unknown backend {config.backend.type!r}")
 
 
-__all__ = ["AgentResult", "AgentTask", "Backend", "BackendError", "make_backend"]
+__all__ = ["AgentResult", "AgentTask", "Backend", "BackendError", "UsageLimitError", "make_backend"]

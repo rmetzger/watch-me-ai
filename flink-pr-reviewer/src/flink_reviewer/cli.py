@@ -199,7 +199,7 @@ def post(
     ] = False,
     config: ConfigOption = None,
 ) -> None:
-    """Show a stored review as a GitHub review, and post it with --yes (D21)."""
+    """Show a stored review as a GitHub review, and post it with --yes (D22)."""
     import json
 
     from flink_reviewer.fetch.mirror import GitError

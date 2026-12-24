@@ -1,8 +1,8 @@
 # Flink PR Reviewer — Plan
 
-Status: **Phase 3: review website live at `reviews.rmetzger.de` (submit
-form waiting for Cloudflare Access); phases 1 and 2 in progress** · Last
-updated: 2026-11-24
+Status: **Phase 3: review website live at `reviews.rmetzger.de`, worker
+reviewing batches of PRs (submit form waiting for Cloudflare Access); phases
+1 and 2 in progress** · Last updated: 2026-11-24
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -30,7 +30,7 @@ where this project should stand out.
 Like [Sashiko](https://github.com/sashiko-dev/sashiko), reviews live on our own
 website (`reviews.rmetzger.de`): people submit a Flink PR through a form, and
 read the comments and verdict there.
-The one exception (D21, 2026-12-24): Robert can post a single stored review
+The one exception (D22, 2026-12-24): Robert can post a single stored review
 by hand with `flink-reviewer post`, as a `COMMENT` review from his account.
 
 ### Principles
@@ -51,7 +51,7 @@ by hand with `flink-reviewer post`, as a `COMMENT` review from his account.
 ### Non-goals (for now)
 
 - Automatic posting to GitHub, on `apache/flink` or elsewhere (UI-based
-  only, D15; one-off manual posts are D21).
+  only, D15; one-off manual posts are D22).
 - Auto-fixing PRs or pushing code.
 - Reviewing repos other than `apache/flink` (keep the design open for
   `flink-connector-*`, `flink-kubernetes-operator` and so on).
@@ -187,7 +187,7 @@ posted (D15):
 {
   "pr": 27000, "head_sha": "66ab32e9…", "base_sha": "…",
   "verdict": "REQUEST_CHANGES",             // APPROVE | COMMENT | REQUEST_CHANGES
-  "risk": "medium", "risk_reason": "…",     // low | medium | high (D21); rates the change, not the findings
+  "risk": "medium", "risk_reason": "…",     // low | medium | high (D22); rates the change, not the findings
   "summary": "markdown…",
   "comments": [
     { "path": "flink-runtime/src/main/java/…/Foo.java",
@@ -333,6 +333,12 @@ come only from environment variables.
   dependency bumps, docs-only changes (optionally a cheaper "docs" path).
 - Daily and monthly caps on the number of reviews (`[budget]`). The worker
   pauses when they're used up; waiting PRs start when the limit resets.
+  **Raised (2026-11-24, D21):** 100 per day, 3000 per month, diffs up to
+  30,000 changed lines.
+- A model usage limit or a GitHub rate limit doesn't fail the review. The
+  job goes back to the front of the queue and the worker pauses for 30
+  minutes, or until the reset time GitHub sent if that is later. The pause is
+  stored in the queue database and survives a worker restart.
 - **Decided (2026-11-24, Q7):** quality work may raise the usage per review
   (verifier, specialist passes, repeated runs).
 - Every run appends to `runs/ledger.jsonl`: tokens in/out, cache hits, model,
@@ -589,8 +595,9 @@ step is a variant measured against the smoke set.
       Magpie, Cursor pstack and Bugbot, Sashiko, Mason's review-prompts,
       Anthropic's code-review plugin, industry papers
 - [x] Eval harness v1 for historical escaped bugs (`src/flink_reviewer/eval/`,
-      `eval/sets/bugs_10.toml`, isolated `eval/truth/*.json`, 3 review skills,
-      9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
+      `eval/sets/bugs_10.toml` smoke set, `eval/sets/bugs_100.toml` 100-bug set
+      with 22 holdout + 78 dev mined 1:1 via git blame, isolated `eval/truth/*.json`,
+      3 review skills, 9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
       `gemini-helium-high`, pinned `claude-sonnet-5-6` judge, hash-based
       caching, `runs/ledger.jsonl`, `flink-reviewer eval`). Baseline run on
       `bugs_10` (`eval/runs/20261223-bugs_10/report.md`, `repeat=1`, 90/90
@@ -604,7 +611,20 @@ step is a variant measured against the smoke set.
       - `custom-flink-gemini-helium-high`: 50.0% recall (5C/3P/2M, 2/4 holdout), 1.3 noise/rev, 1.23M tok, 146.3s
       - `claude-review-sonnet-5-6`: 40.0% recall (4C/1P/5M, 1/4 holdout), 0.4 noise/rev, `$0.296`/rev, 54.5s
       - `mattpocock-gemini-helium-high`: 40.0% recall (4C/3P/3M, 1/4 holdout), 13.2 noise/rev, 516k tok, 205.9s
-- [x] One-off reviews with an eval skill (2026-12-24, D21):
+- [x] 100-bug run on `bugs_100` with `custom-flink-sonnet-5-6` using isolated
+      shallow checkouts (`eval/runs/20261224-bugs_100-sonnet/report.md`,
+      `repeat=1`, 100/100 valid, review cost `$34.66` + judge `$1.67` = `$36.34`,
+      39m36s wall time at `--concurrency 4`):
+      - Overall: 66.0% recall (66C/13P/21M), 4.10 findings/rev, 0.82 noise/rev,
+        375k tok/rev, `$0.347`/rev mean (`$0.328` median, `$0.526` p90), 64.7s mean
+      - Holdout (22 bugs, 2024-07 to 2026-09): 72.7% recall (16C/2P/4M)
+      - Dev (78 bugs): 64.1% recall (50C/11P/17M)
+      - `bugs_10` subset under isolated checkouts: 80.0% recall (8C/2P/0M),
+        matching the earlier run
+- [ ] Finish 100-bug run with `custom-flink-opus-5-6` (`eval/runs/20261224-bugs_100-opus/`,
+      18/100 cached at 72.2% recall / 0.4 noise / `$0.878`/rev; resume command and
+      `dev`-split failure analysis for skill iteration in `eval/HANDOFF.md`)
+- [x] One-off reviews with an eval skill (2026-12-24, D22):
       `review --skill eval/skills/custom-flink-review.md --model claude-opus-5-6`
       inserts the skill into `prompts/default/skill.md` and keeps the
       structured output; every review now has a risk rating; `post` previews
@@ -677,11 +697,14 @@ step is a variant measured against the smoke set.
         6.4, "Without systemd"). The systemd units are installed in
         `~/.config/systemd/user`.
       - The submit form refuses until Access is configured.
-- [ ] Robert (SETUP.md section 6):
-      - `sudo loginctl enable-linger claude` as `ops`, then switch to the
-        systemd services;
-      - Access application for `/submit`, with its AUD tag and the team
-        domain in `~/reviewer/flink-pr-reviewer/config/local.toml`.
+- [x] Lingering enabled (Robert); web and worker run as systemd user
+      services since 2026-11-24.
+- [x] First batches through the queue (2026-11-24): the 10, then the 100 most
+      recently updated open PRs, queued with `flink-reviewer submit`.
+      - The first batch found two bugs: backports were diffed against
+        `master`, and non-UTF-8 bytes crashed the worker (fixed in #13).
+- [ ] Robert: Access application for `/submit` (GitHub login), with its AUD
+      tag and the team domain in `~/reviewer/flink-pr-reviewer/config/local.toml`
 - [ ] Decide on read access: public, or behind Cloudflare Access until the
       community has seen it
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
@@ -706,7 +729,7 @@ step is a variant measured against the smoke set.
 - [ ] Open the submit form to Flink committers, and to PR authors for their
       own PRs
 - ~~Bot account~~: dropped, the system is UI-based only (D15). A manual
-  `post` command for one-off reviews exists since D21.
+  `post` command for one-off reviews exists since D22.
 
 ### Phase 6 — Model independence
 - [ ] Second backend, chosen by whatever access is actually available then;

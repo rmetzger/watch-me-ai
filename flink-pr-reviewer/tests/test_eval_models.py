@@ -10,21 +10,32 @@ from flink_reviewer.eval.models import (
 )
 
 
-def test_bugs_10_eval_set_and_truth_are_consistent() -> None:
+def test_eval_sets_and_truth_are_consistent() -> None:
     root = project_root()
-    assert "bugs_10" in list_eval_sets(root=root)
+    sets = list_eval_sets(root=root)
+    assert "bugs_10" in sets
+    assert "bugs_100" in sets
 
-    eval_set = load_eval_set("bugs_10", root=root)
-    assert len(eval_set.samples) == 10
-    seen_ids: set[str] = set()
-    for sample in eval_set.samples:
-        assert sample.id not in seen_ids
-        seen_ids.add(sample.id)
-        truth = load_ground_truth(sample.id, root=root)
-        assert truth.id == sample.id
-        assert truth.introducing_sha == sample.introducing_sha
-        assert truth.subsystem == sample.subsystem
-        assert truth.problem_description.strip()
+    expected_counts = {"bugs_10": 10, "bugs_100": 100}
+    loaded_ids: dict[str, set[str]] = {}
+    for set_name, count in expected_counts.items():
+        eval_set = load_eval_set(set_name, root=root)
+        assert len(eval_set.samples) == count
+        seen_ids: set[str] = set()
+        seen_shas: set[str] = set()
+        for sample in eval_set.samples:
+            assert sample.id not in seen_ids
+            assert sample.introducing_sha not in seen_shas
+            seen_ids.add(sample.id)
+            seen_shas.add(sample.introducing_sha)
+            truth = load_ground_truth(sample.id, root=root)
+            assert truth.id == sample.id
+            assert truth.introducing_sha == sample.introducing_sha
+            assert truth.subsystem == sample.subsystem
+            assert truth.problem_description.strip()
+        loaded_ids[set_name] = seen_ids
+
+    assert loaded_ids["bugs_10"].issubset(loaded_ids["bugs_100"])
 
 
 def test_all_variants_and_skills_exist_and_hash() -> None:

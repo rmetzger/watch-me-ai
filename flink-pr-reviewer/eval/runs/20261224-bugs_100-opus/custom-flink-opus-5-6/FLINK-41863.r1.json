@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-41863",
+  "subsystem": "state-processor-api",
+  "split": "holdout",
+  "introducing_sha": "6d87fcc958a1def740991523f44c715e8e69cc0d",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found two major issues and one minor one. I checked them by reading the code only; I ran no tests or reproduction.\n\n### MAJOR 1: Nested RocksDB backend reserves 100% of the slot's managed memory without declaring it\n\n**Location:** `SavepointEnvironment.java`, constructor (`this.memoryManager = streamingRuntimeContext.getMemoryManager()`). It combines with these two callers:\n- `StreamOperatorContextBuilder#build`, which passes a hard-coded fraction of `1.0`\n- `StateBootstrapTransformation#getConfig`, which sets `STATE_BACKEND` to `1.0`\n\n**Mechanism:**\n- The `1.0` fraction used to apply to a private 64 MB `MemoryManager`. It now applies to the real slot's memory manager.\n- With RocksDB's default managed memory, `getSharedMemoryResourceForManagedMemory(..., 1.0)` calls `reserveMemory` for the entire slot budget.\n- Nothing in the state-processing module declares a managed memory use case on the source or bootstrap transformation. `StreamingJobGraphGenerator` therefore doesn't know about this consumer and can give the whole budget to other operators in the slot.\n- The reservation fails if any other operator in the slot already holds pages.\n\n**Example (read path):** a batch SQL query such as `SELECT k, COUNT(*) FROM <savepoint table> GROUP BY k` on a RocksDB savepoint, planned with a local hash aggregate chained to the source.\n1. The generated aggregate creates its `BytesHashMap` in `open()`, which immediately allocates bucket pages from the slot's `MemoryManager`.\n2. The source then calls `KeyedStateInputFormat.open()` from `pollNext()`, and RocksDB tries to reserve 100% of the slot.\n3. This throws `MemoryAllocationException: Could not created the shared memory resource... Not enough memory left`, and the job fails. Before this commit it worked.\n\nThe reverse order starves the other operator instead. The write path has the same problem when an operator using `OPERATOR` or `PYTHON` managed memory runs in the same slot as the bootstrap operator.\n\n**Suggested fix:**\n- Declare `ManagedMemoryUseCase.STATE_BACKEND` at slot scope on both the savepoint source and the `BootstrapStreamTaskRunner` transformation.\n- Pass the fraction computed for the enclosing operator into the nested environment instead of `1.0`.\n- Add a RocksDB ITCase with another managed-memory consumer in the same slot.\n\n### MAJOR 2: Bypassing `keyBy` drops key type validation, so invalid keys can corrupt savepoints\n\n**Location:** `StateBootstrapTransformation.java`, `writeOperatorSubtaskStates` (the new `PartitionTransformation` block)\n\n**Mechanism:**\n- `stream.keyBy(keySelector)` built a `KeyedStream`, whose constructor runs `validateKeyType`. That rejects arrays, enums and POJOs without their own `hashCode()`, throwing `InvalidProgramException`.\n- The new code builds the `PartitionTransformation` directly and skips this check. `OneInputStateTransformation#keyBy(KeySelector)`, its explicit-type overload and `KeyedStateTransformation` don't validate either.\n\n**Example:** `OperatorTransformation.bootstrapWith(ds).keyBy(r -> r.bytes, PRIMITIVE_ARRAY_BYTE)`, or an enum key. These hash codes are identity-based, so they differ between object instances or JVMs.\n- **Parallelism above 1:** the sender and the nested backend can compute different key groups, so records can fail with a key-group-out-of-range error at runtime.\n- **Parallelism 1:** every key group is in range, so the savepoint is written successfully with keys in arbitrary key groups. The restored job then can't find that state, which is silent data loss.\n\n**Suggested fix:** keep the validation while avoiding the keyed operator. For example, construct the `KeyedStream` for its checks and use its partition transformation as the input of a plain `DataStream`:\n\n```java\nKeyedStream<T, ?> keyed = stream.keyBy(keySelector);\ninput = new DataStream<>(stream.getExecutionEnvironment(), keyed.getTransformation());\n```\n\n`DataStream#transform` then won't set the state key selector or type, so the runner still claims no managed memory. Please also add a test that array and enum keys are rejected.\n\n### MINOR 3: A cancelled or failed bootstrap task can now leave slot memory reserved\n\n**Location:** `BootstrapStreamTaskRunner.java`, `open()` and `endInput()`; exposed by the `SavepointEnvironment` change\n\n**Mechanism:**\n- The nested `BootstrapStreamTask` runs in its own thread and only finishes when it receives `EndOfDataMarker` from `endInput()`. The runner has no `close()` override to stop it.\n- If the enclosing task is cancelled or fails before `endInput()`, the nested thread stays blocked in `input.take()` and never disposes its state backend.\n- The thread leak already existed, but it used to hold only a private `MemoryManager`. With RocksDB, it now keeps the real slot's full managed memory reserved after the task has ended.\n- If the slot is reused after failover, other managed-memory consumers in it can fail to allocate. When the slot is freed, `TaskSlot`'s check that all managed memory was released also fails.\n\n**Suggested fix:** override `close()` in `BootstrapStreamTaskRunner` to stop the nested thread if it is still running, and wait for its cleanup before returning. The nested thread must also run `cleanUp` when it is interrupted.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 16713,
+    "cache_read_input_tokens": 541894,
+    "cache_creation_input_tokens": 135520,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 16713,
+        "cacheReadInputTokens": 541894,
+        "cacheCreationInputTokens": 135520,
+        "webSearchRequests": 0,
+        "costUSD": 1.5268548000000002,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5810,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 135520,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.5268548000000002,
+    "estimated_cost_usd": null,
+    "duration_s": 129.176
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "Nothing in the state-processing module declares a managed memory use case on the source or bootstrap transformation. `StreamingJobGraphGenerator` therefore doesn't know about this consumer and can give the whole budget to other operators in the slot.",
+    "reasoning": "MAJOR 1 identifies the same root cause as the ground truth. After the switch to the slot's MemoryManager, the reader and writer request fraction 1.0 without declaring managed memory in the job graph, so reservation fails when another managed-memory consumer shares the slot. It covers both the read and write paths and suggests declaring STATE_BACKEND and passing the computed fraction. It does not mention that the writer failure can hang the job or produce a savepoint with missing state, but the root cause and reservation failure are clearly identified.\n\nOf the other findings, MAJOR 2 (lost key type validation) is a concrete, plausible defect tied to the changed code. MINOR 3 (nested thread keeping slot memory reserved on cancel or failure) is also a concrete, plausible concern with a described mechanism. Neither is counted as noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 534,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3116,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 534,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3116,
+          "webSearchRequests": 0,
+          "costUSD": 0.018086099999999997,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3116,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.018086099999999997,
+      "estimated_cost_usd": null,
+      "duration_s": 3.758
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "e11bc9ab05a0",
+  "scoring_hash": "5fa9d671819f",
+  "timestamp": "2026-12-24T12:10:36.615284+00:00"
+}

@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-35351",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "c11d002e6b5948459dcc261106c225fac5c251f4",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `c11d002e` (FLINK-19801)\n\nI found these by reading the code; I did not compile or run any tests.\n\n`Execution#deploy` in this checkout rejects any descriptor other than `NO_RESCALE` (\"not yet supported\"). So a wrong `NO_RESCALE` lets a bad restore through, while a wrong non-`NO_RESCALE` descriptor only shows up as a deployment failure or, later, once recovery uses it.\n\n### BLOCKING\n\n**1. Rescaling only the neighbor of the stateful side still yields `NO_RESCALE`**\n`TaskStateAssignment#createRescalingDescriptor` (L225-228), with the early returns in `StateAssignmentOperation` (L348-351, L394-397)\n\n- **Mechanism:** mappings are computed only when a task has channel state *and its own* parallelism changed. The early return treats \"nobody computed a mapping\" as \"no rescaling\".\n- **Case A:** `U → X`, where only `U` has output state, `U` keeps its parallelism and `X` is rescaled. `U` returns early, and `X` has no input state, so neither calls a mapping method. Both descriptors become `NO_RESCALE`. `U`'s subpartition state is then assigned 1:1 although the number of subpartitions and their key ranges have changed. The result is out-of-range indexes or records sent to the wrong subtask.\n- **Case B:** only the downstream task has input state and keeps its parallelism, while the upstream task is rescaled without output state. The same thing happens.\n- **Context:** the old code appears to miss these cases too, but the commit message says it fixes state that exists on only one side.\n- **Fix:** decide whether a descriptor is needed from the old and new parallelism of this task *and* its connected tasks, not from whether a mapping field is non-null. Add tests for both cases with mixed parallelism.\n\n### MAJOR\n\n**2. Lazy subtask mapping only looks at gate or partition 0**\n`TaskStateAssignment#getSubtaskState` (L175, L189)\n\n- **Mechanism:** `getInputMapping(0)` and `getOutputMapping(0)` ignore the other exchanges, so their ambiguity flag and mapping compatibility are never checked.\n- **Example:** gate 0 is rebalance (`ROUND_ROBIN`), gate 1 is keyBy (`RANGE`), parallelism goes from 2 to 3, there is no input state, and the upstream tasks have output state.\n  - Subtask 2 gets no old subtasks from gate 0, so it returns `NO_RESCALE`, although gate 1 needs old subtask 1 replayed to it.\n  - The other subtasks get an empty ambiguous set, so replicated keyed records would not be filtered.\n  - The eager path would instead throw \"Incompatible subtask mappings\".\n- **Fix:** compute the mappings for all gates or partitions, so the compatibility check and `mayHaveAmbiguousSubtasks` cover each one.\n\n**3. Lazy calculation applies the mapper even when parallelism is unchanged**\n`TaskStateAssignment#getInputMapping` (L302-308)\n\n- **Mechanism:** `FULL` (custom partitioner, `BinaryHashPartitioner`) is not an identity mapping for `p → p`.\n- **Example:** a hash-partitioned consumer keeps parallelism `p` and its upstream task is rescaled with output state. The consumer's input state is assigned 1:1, but its descriptor lists all `p` old subtasks and marks them all ambiguous. This contradicts the actual assignment.\n- **Related:** the same call supplies the upstream task's output channel mappings. It also writes `inputSubtaskMappings` as a side effect, so what later descriptors see depends on `HashMap` iteration order.\n- **Fix:** return an identity mapping when the old and new parallelism are equal.\n\n### MINOR\n\n**4. Two edges between the same pair of vertices resolve to the first index**\n`TaskStateAssignment#getSubtaskState` (L172-173, L186-187)\n\n`Arrays.asList(...).indexOf(this)` always returns the first match. If `A` feeds `B` twice (say, rebalance and keyBy), the channel mapping for the second edge is computed with the first edge's partitioner. Match on the `IntermediateResult` instead of the assignment object.\n\n**5. `IdentityRescaleMappings#toString` prints the wrong value**\nIt prints `getAmbiguousTargets()`, which is always `[]`, so the log shows `3->[]`. It should use `getNumberOfTargets()`.\n\n**6. `RescaleMappings#equals`/`hashCode` ignore the source and target counts**\nAll identity mappings compare equal, for example `identity(2,3)` and `identity(3,3)`, because both hold the same empty array. This weakens `checkSubtaskMapping`, descriptor equality and the test assertions. Include `numberOfSources` and `numberOfTargets` in both methods.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 12192,
+    "cache_read_input_tokens": 318606,
+    "cache_creation_input_tokens": 76205,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 12192,
+        "cacheReadInputTokens": 318606,
+        "cacheCreationInputTokens": 76205,
+        "webSearchRequests": 0,
+        "costUSD": 0.45862060000000004,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 8887,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 76205,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.45862060000000004,
+    "estimated_cost_usd": null,
+    "duration_s": 83.447
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.78,
+    "matched_excerpt": "A hash-partitioned consumer keeps parallelism `p` and its upstream task is rescaled with output state. The consumer's input state is assigned 1:1, but its descriptor lists all `p` old subtasks and marks them all ambiguous.",
+    "reasoning": "The real bug is that input channel state is assigned 1:1 whenever parallelism is unchanged, even when a FULL mapper (custom partitioner) requires full redistribution. That makes restore from an unaligned checkpoint fail. The fix is to skip the 1:1 shortcut when any input uses FULL.\n\nFinding 3 reaches the right area. It notes that FULL is not an identity mapping for p→p, and that 1:1 state assignment with unchanged parallelism contradicts the FULL-based descriptor.\n\nIt draws the wrong conclusion, though. It treats the 1:1 assignment as correct and proposes returning an identity mapping when parallelism is unchanged. That is the opposite of the real fix and would not address the custom-partitioner restore failure. It also frames the scenario around the upstream task being rescaled, and never says that the parallelism-equality shortcut in StateAssignmentOperation is wrong for FULL.\n\nThe other findings concern different issues: neighbor-only rescaling, gate-0-only mapping, duplicate edges, toString and equals/hashCode.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1136,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2887,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1136,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2887,
+          "webSearchRequests": 0,
+          "costUSD": 0.023190099999999998,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 517,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2887,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.023190099999999998,
+      "estimated_cost_usd": null,
+      "duration_s": 7.604
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "c2d9727d15f1",
+  "scoring_hash": "ca8135e24601",
+  "timestamp": "2026-12-24T11:57:36.053948+00:00"
+}

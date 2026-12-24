@@ -200,7 +200,7 @@ class WebApp:
             self._config.paths.runs_dir / "ledger.jsonl", self._config.budget, now
         )
         status = worker_status(self._queue, now)
-        return self._page(200, pages.queue_page(self._queue.recent(50), budget, status, now))
+        return self._page(200, pages.queue_page(self._queue.overview(), budget, status, now))
 
     def _submit_form(self, req: Request, query: dict[str, list[str]]) -> Response:
         try:

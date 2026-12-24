@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-34518",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "28585ac587f413135c333b1bdda816d1905d9084",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `28585ac5`: [FLINK-21256] Add Executing state for declarative scheduler\n\nI found five issues. There is no `DeclarativeScheduler` implementation in the `declarative` package yet, so none of them can happen in production today. I traced these by reading the source; nothing was compiled or run.\n\n### MAJOR\n\n**1. Cancel-with-savepoint can report success while the job keeps running**\n`StateWithExecutionGraph.triggerSavepoint`, in the `handleAsync` block\n\n- **Failure:** `triggerSavepoint(dir, true)` is called in `Executing`. Before the completion callback runs, a task fails or `notifyNewResourcesAvailable()` scales up, and the state moves to `Restarting`. The savepoint can still have completed. `cancelJob && context.isState(this)` is then false, so the callback skips `cancel()` and returns `path` normally.\n- **Result:** The client is told the cancel-with-savepoint succeeded, but the job restarts and keeps processing. `SchedulerBase.triggerSavepoint` calls `cancel()` unconditionally on success.\n- **Fix:** Either cancel whatever state is now current, or complete the future exceptionally, stating that the savepoint was written at `path` but the job was not cancelled.\n\n**2. `suspend()` throws if the graph has finished but the state hasn't moved yet**\n`StateWithExecutionGraph.suspend` and the constructor's termination callback\n\n- **Failure:** The last task finishes, so `ExecutionGraph.vertexFinished()` sets `FINISHED` synchronously. `goToFinished` only runs later, because it is queued with `thenAcceptAsync` on the main thread. A `suspend` (for example on leadership loss) can be processed in between. `ExecutionGraph.suspend` returns early for a terminal state, and `checkState(state == SUSPENDED)` then throws `IllegalStateException`.\n- **Related:** `cancel()` in the same window passes a finished graph to `goToCanceling`. A `Canceling` state built on this base class would fail the constructor's `RUNNING` precondition.\n- **Fix:** In `suspend`, only require a terminal state (`getState().isTerminalState()`), and archive whatever that state is. Handle the already-terminal case in `cancel()` too.\n\n### MINOR\n\n**3. The constructor's `RUNNING` precondition conflicts with sharing the base class**\n`StateWithExecutionGraph` constructor\n\n`onLeave` expects handover between several `StateWithExecutionGraph` subclasses. Once `Restarting` or `Failing` has started cancelling or failing the graph, it is no longer `RUNNING`. For example, a user cancel during `Restarting` could not construct `Canceling` if it extends this class. Those states aren't in this commit, so consider moving the check into `Executing`.\n\n**4. The deploy loop keeps going after `Executing` has been left**\n`Executing.deploy` / `deploySafely`\n\n- **Failure:** A deployment failure goes through `markFailed`, the internal failures listener and `updateTaskExecutionState` synchronously. That can call `goToRestarting` or `goToFailing` while `onEnter()` is still looping over the vertices.\n- **Effect:** If the new state cancels the graph on entry, the loop then calls `deploy()` on `CANCELED` vertices. With a released slot this ends in a `JobException` that `processFail` ignores. If the slot still reports alive, `Execution.deploy` throws `IllegalStateException`, which `deploySafely` doesn't catch.\n- **Fix:** Deploy only vertices still in `CREATED` or `SCHEDULED`, or stop the loop once `context.isState(this)` is false.\n\n**5. Ignored `FAILED` reports can still restart or fail the job**\n`Executing.updateTaskExecutionState`\n\n- **Failure:** `ExecutionGraph.updateState` returns `true` for a `FAILED` report even when `processFail` ignores it (execution already `FINISHED` or `CANCELED`), or turns it into `CANCELED` (execution was `CANCELING`). `Executing` then calls `handleAnyFailure` anyway.\n- **Effect:** A late or stale report can cause an unnecessary restart or job failure.\n- **Fix:** As in `SchedulerBase.isNotifiable`, handle the failure only if the execution's state actually became `FAILED`. Look up the execution before calling `updateState`, since it may be deregistered during the update.\n\nThe commit also adds no tests. Cases for the savepoint and state-change race, the finished-then-suspend window and a synchronous deployment failure would cover issues 1, 2 and 4.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 11139,
+    "cache_read_input_tokens": 364077,
+    "cache_creation_input_tokens": 69655,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 11139,
+        "cacheReadInputTokens": 364077,
+        "cacheCreationInputTokens": 69655,
+        "webSearchRequests": 0,
+        "costUSD": 0.4264456999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5845,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 69655,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4264456999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 69.479
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.62,
+    "matched_excerpt": "`suspend()` throws if the graph has finished but the state hasn't moved yet ... `ExecutionGraph.suspend` returns early for a terminal state, and `checkState(state == SUSPENDED)` then throws `IllegalStateException`.",
+    "reasoning": "The ground-truth bug is incorrect behaviour of AdaptiveScheduler suspend during the Restarting phase, fixed in Restarting.java and StateWithExecutionGraph.java. Finding 2 flags the right code path, StateWithExecutionGraph.suspend, and a related hazard: suspending a graph that is already terminal before the state transition runs.\n\nIt describes this only for a job that finished normally in Executing. It does not identify suspension during Restarting, where the graph is being cancelled, or how that case goes wrong. Its suggested fix (accept any terminal state and archive it) is also not the upstream fix, which forces the SUSPENDED status. The Restarting mentions elsewhere concern the savepoint race and the constructor precondition, not suspend. This makes it a related symptom in the right area rather than a catch.\n\nOf the five findings, the constructor precondition one (#3) is speculative design feedback about states not yet in the commit, so it counts as likely noise. The other four describe concrete failure paths. The closing remark about missing tests was not counted as a finding.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1570,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2702,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1570,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2702,
+          "webSearchRequests": 0,
+          "costUSD": 0.026790099999999997,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 954,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2702,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.026790099999999997,
+      "estimated_cost_usd": null,
+      "duration_s": 11.433
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "164b772e230d",
+  "scoring_hash": "34c800a5a58a",
+  "timestamp": "2026-12-24T11:57:47.748136+00:00"
+}

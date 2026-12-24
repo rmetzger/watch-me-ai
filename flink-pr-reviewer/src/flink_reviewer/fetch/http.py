@@ -14,7 +14,8 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -37,7 +38,14 @@ class HttpError(RuntimeError):
 
 
 class RateLimitedError(RuntimeError):
-    """The upstream service says we are rate limited. Back off; don't retry now."""
+    """The upstream service says we are rate limited. Back off; don't retry now.
+
+    ``retry_at`` is the earliest time upstream allows a retry, if it said so.
+    """
+
+    def __init__(self, message: str, retry_at: datetime | None = None) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
 
 
 @dataclass(frozen=True)
@@ -107,7 +115,9 @@ class HttpClient:
             return self._to_response(cached, from_cache=True)
 
         if response.status_code in (403, 429) and _is_rate_limited(response):
-            raise RateLimitedError(f"{host} rate limit hit for {full_url}")
+            raise RateLimitedError(
+                f"{host} rate limit hit for {full_url}", _retry_at(response, datetime.now(UTC))
+            )
         if response.is_error:
             raise HttpError(
                 f"{response.status_code} for {full_url}: {_error_message(response)}",
@@ -128,11 +138,13 @@ class HttpClient:
         self, url: str, body: Any, *, headers: dict[str, str] | None = None
     ) -> CachedResponse:
         """POST a JSON body. Never cached; spacing and the daily budget apply as
-        for GETs. Only `flink-reviewer post` writes upstream (D21)."""
+        for GETs. Only `flink-reviewer post` writes upstream (D22)."""
         host = urlsplit(url).hostname or ""
         response = self._send(host, url, dict(headers or {}), method="POST", body=body)
         if response.status_code in (403, 429) and _is_rate_limited(response):
-            raise RateLimitedError(f"{host} rate limit hit for {url}")
+            raise RateLimitedError(
+                f"{host} rate limit hit for {url}", _retry_at(response, datetime.now(UTC))
+            )
         if response.is_error:
             raise HttpError(
                 f"{response.status_code} for POST {url}: {_error_message(response)}",
@@ -240,3 +252,25 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     if response.status_code == 429:
         return True
     return response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
+
+
+def _retry_at(response: httpx.Response, now: datetime) -> datetime | None:
+    """The later of ``Retry-After`` (seconds or a date) and GitHub's reset time."""
+    times = []
+    retry_after = response.headers.get("retry-after", "")
+    try:
+        if retry_after.isdecimal():
+            times.append(now + timedelta(seconds=int(retry_after)))
+        elif retry_after:
+            date = parsedate_to_datetime(retry_after)
+            times.append(date if date.tzinfo else date.replace(tzinfo=UTC))
+    except (ValueError, OverflowError):
+        pass
+    # The reset time is on every GitHub answer; it only applies at zero remaining.
+    if response.headers.get("x-ratelimit-remaining") == "0":
+        try:
+            reset = int(response.headers.get("x-ratelimit-reset", ""))
+            times.append(datetime.fromtimestamp(reset, UTC))
+        except (ValueError, OverflowError, OSError):
+            pass
+    return max(times, default=None)

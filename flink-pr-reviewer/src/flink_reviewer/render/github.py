@@ -1,4 +1,4 @@
-"""A stored review as a GitHub "create review" request (`flink-reviewer post`, D21).
+"""A stored review as a GitHub "create review" request (`flink-reviewer post`, D22).
 
 The review always goes out with event COMMENT. It is posted from a person's
 account, where APPROVE or REQUEST_CHANGES would read as that person's vote, so

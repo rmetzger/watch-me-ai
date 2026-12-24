@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-38770",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "64cbcd2d4b360f03f7964edece6f3211d184fb06",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found three issues, all from reading and tracing the code. I didn't run any tests or a build.\n\n### BLOCKING: `pipeline.jobvertex-parallelism-overrides` is silently ignored for jobs submitted as a `StreamGraph`\n\n**Location:** `Dispatcher.java:588` (`internalSubmitJob`), `PipelineExecutorUtils.java` (`getStreamGraph`), and the three `*SchedulerFactory.createInstance` methods\n\n**Failure mechanism:**\n- `Dispatcher.internalSubmitJob` only calls `applyParallelismOverrides` when `executionPlan instanceof JobGraph`.\n- This commit makes `EmbeddedExecutor`, `AbstractSessionClusterExecutor`, `LocalExecutor` and the MiniCluster test executor submit a `StreamGraph`, so the Dispatcher skips the overrides.\n- The `JobGraph` is now created later, in `DefaultSchedulerFactory`, `AdaptiveSchedulerFactory` and `AdaptiveBatchSchedulerFactory`. None of them applies the overrides, and `applyParallelismOverrides` has no other caller.\n- The old client path also copied the option into the job configuration (`FlinkPipelineTranslationUtil.java:48-53`). `getStreamGraph` drops that step.\n\n**Result:** Take an application-mode or session job with `pipeline.jobvertex-parallelism-overrides: <vertexId>:8`. It used to run that vertex at parallelism 8. It now runs at the original parallelism, with no warning or error. This breaks any tooling that rescales jobs through this option. `PerJobMiniClusterFactory.java:128-135` still sizes slots from the overrides, so local execution is also inconsistent.\n\n**Suggested fix:**\n- Apply the overrides right after `StreamGraph` → `JobGraph` conversion, ideally in one shared helper that replaces the `instanceof` block duplicated in the three factories. Cluster and job configuration should be merged with the same precedence as today.\n- Copy `PARALLELISM_OVERRIDES` into the stream graph's job configuration in `getStreamGraph`.\n- Add a Dispatcher or scheduler test that submits a `StreamGraph`. The existing override test in `DispatcherTest` should be mirrored for that path.\n\n### MAJOR: Checkpoint settings are now created before `preValidate` corrects the unaligned-checkpoint flag\n\n**Location:** `StreamGraph.java:974` (`getCheckpointingSettings`), `JobMasterServiceLeadershipRunnerFactory.java:129`, `StreamGraphGenerator.java:403`\n\n**Failure mechanism:**\n- `StreamingJobGraphGenerator.preValidate` disables unaligned checkpoints, with a warning, when the effective mode isn't `EXACTLY_ONCE`. That includes every job with checkpointing disabled.\n- Previously `configureCheckpointing` built the settings after this correction.\n- Now `createJobManagerRunner` calls `getCheckpointingSettings()` before the scheduler factory generates the `JobGraph`. The result is built from the uncorrected config and cached.\n- In batch mode with the batch state backend, the settings are built even earlier, during `StreamGraph` generation.\n\n**Result:**\n- **Valid jobs are rejected.** With unaligned checkpoints enabled, `max-concurrent-checkpoints` > 1, and either `AT_LEAST_ONCE` or checkpointing disabled, `CheckpointCoordinatorConfiguration.java:129` throws `maxConcurrentCheckpoints can't be > 1 if UnalignedCheckpoints enabled`. Streaming jobs fail at submission. Batch jobs that inherit these options from the cluster config fail in `getStreamGraph()`. Both previously ran with only a warning.\n- **Coordinator and tasks disagree.** With `max-concurrent-checkpoints` = 1 the job starts, but the cached coordinator settings say unaligned is on while the task `StreamConfig` says it is off. The checkpoint config REST endpoint then reports the wrong value.\n\n**Suggested fix:** Normalize the flag inside `createJobCheckpointingSettingsInternal()`, for example `cfg.isUnalignedCheckpointsEnabled() && getCheckpointingMode() == EXACTLY_ONCE`. Alternatively, run that part of `preValidate` before the settings are first created.\n\n### MINOR: Class loader lease leaks when `StreamGraph` deserialization fails\n\n**Location:** `JobMasterServiceLeadershipRunnerFactory.java:101-105`\n\n**Failure mechanism:**\n- The lease is registered and the user class loader resolved, then `deserializeUserDefinedInstances` runs user deserialization code.\n- That code can fail in ordinary ways, such as a missing or incompatible class, or a `readObject` that throws.\n- The lease is only handed to `JobMasterServiceLeadershipRunner` at the end of the method, so nothing releases it if an exception escapes earlier.\n- In `BlobLibraryCacheManager`, the reference count then never reaches zero. The cache entry and its open `URLClassLoader` stay until the cache manager shuts down.\n\n**Result:** On a long-running session cluster, each such failed submission, which normally has a new job ID, leaks a class loader and its metaspace. `getOrResolveClassLoader` already had a similar unguarded window, but this commit adds user code execution to it, which makes the leak much easier to hit.\n\n**Suggested fix:** Wrap everything from lease registration to the runner's construction in a `try/catch` that calls `classLoaderLease.release()` before rethrowing.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 19261,
+    "cache_read_input_tokens": 513655,
+    "cache_creation_input_tokens": 139102,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 19261,
+        "cacheReadInputTokens": 513655,
+        "cacheCreationInputTokens": 139102,
+        "webSearchRequests": 0,
+        "costUSD": 1.6008149999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9647,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 139102,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.6008149999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 148.743
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`Dispatcher.internalSubmitJob` only calls `applyParallelismOverrides` when `executionPlan instanceof JobGraph`.",
+    "reasoning": "The review's first finding, marked BLOCKING, states that `pipeline.jobvertex-parallelism-overrides` is silently ignored for StreamGraph submissions because the Dispatcher applies overrides only to JobGraph instances. This is the same root cause and symptom as the ground-truth bug.\n\nThe other two findings are concrete, traced defect claims: checkpoint settings built before the unaligned-checkpoint flag is corrected, and a class loader lease leak on deserialization failure. Both have specific failure mechanisms and are not stylistic or obviously speculative, so neither is counted as noise. Their correctness was not independently verified.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 440,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3073,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 440,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3073,
+          "webSearchRequests": 0,
+          "costUSD": 0.0169741,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3073,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0169741,
+      "estimated_cost_usd": null,
+      "duration_s": 3.192
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "f507d517802a",
+  "scoring_hash": "8b55feebbee8",
+  "timestamp": "2026-12-24T12:12:01.563290+00:00"
+}

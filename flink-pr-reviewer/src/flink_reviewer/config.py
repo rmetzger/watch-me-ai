@@ -69,6 +69,7 @@ class WebConfig(_Strict):
 class WorkerConfig(_Strict):
     poll_interval_s: float
     max_attempts: int
+    retry_after_min: float
 
 
 class PostConfig(_Strict):

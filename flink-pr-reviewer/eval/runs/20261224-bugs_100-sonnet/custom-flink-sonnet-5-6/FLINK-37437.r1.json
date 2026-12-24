@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-37437",
+  "subsystem": "state/forst",
+  "split": "holdout",
+  "introducing_sha": "9878e561af30a90dd5491e9df9c99c8c17734a82",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found serious problems in the new file mapping layer. The first three break ordinary read, list and concurrent paths, so I wouldn't merge this as is. This is from reading the code only; I didn't run any tests.\n\nPaths are under `flink-state-backends/flink-statebackend-forst/src/main/java/org/apache/flink/state/forst/`.\n\n## BLOCKING\n\n**1. `open()` throws NPE for renamed or linked remote files**: `fs/ForStFlinkFileSystem.java`, both `open` overloads\n- **Failure:** `open` resolves the logical path to `realPath.path`, then calls `getFileStatus(realPath.path)`. That looks the physical path up in the mapping table a second time. After `rename(a.sst, b.sst)`, the key `a.sst` is gone while `b.sst` still points to it. `realPath(a.sst)` returns null and `checkNotNull` fails. The same happens after `link(src, dst)` followed by `delete(src)`.\n- **Fix:** call `delegateFS.getFileStatus(realPath.path)` directly, and add a rename-then-open test and a link, delete, open test.\n\n**2. The mapping table is an unsynchronized `HashMap` used from several threads**: `fs/filemapping/FileMappingManager.java`\n- **Failure:** restore runs `create()` on four `ForStStateDataTransfer` threads, so `createFile` calls `put` concurrently. Snapshot uploads call `open()` while ForSt flush and compaction threads create, delete and rename. This can lose entries (later NPEs) or throw `ConcurrentModificationException` in `listByPrefix` and `deleteFile`.\n- **Fix:** a `ConcurrentHashMap` alone isn't enough, because `link`, `rename` and `delete` are multi-step. Guard each operation with one lock, or use an equivalent scheme that also keeps reference counts consistent with the table.\n\n**3. `listStatus` and `getFileStatus` return physical paths instead of logical ones**: `fs/ForStFlinkFileSystem.java`\n- **Failure:** `listStatus` finds logical keys but returns `getFileStatus(key)`, whose `getPath()` is the source file. A local misc file is reported as `<localBase>/name`. The old code explicitly mapped it back to the remote path. A renamed or linked file is reported under its old name, such as `000001.dbtmp` instead of `CURRENT`. `ForStFileStatus.getPath()` passes this to JNI, so ForSt's directory listing would see wrong names (I didn't read the native side).\n- **Fix:** wrap the status so `getPath()` returns the logical key.\n\n## MAJOR\n\n**4. Local directories are no longer deleted**: `ForStResourceContainer.clearDirectories`\n- **Failure:** with a remote dir, `localBasePath` is now handled by `forStFileSystem`. `exists` and `delete` on an unmapped path go to the remote `delegateFS`, which doesn't see the local directory. The local base, including the default `cache/` directory, is left behind on every dispose or failed build.\n- **Fix:** use `forStFileSystem` only for the remote base, and `basePath.getFileSystem()` for the local one.\n\n**5. `getFileStatus` throws NPE for directories and missing files**: `fs/ForStFlinkFileSystem.java`\n- **Failure:** directories are never in the table, so `realPath` returns null and `checkNotNull` fails. This includes a directory that `exists()` has just reported as present. A missing file should raise `FileNotFoundException`. `open` and `getFileBlockLocations` use the same unguarded pattern.\n- **Fix:** fall back to `delegateFS.getFileStatus(path)` when there is no mapping.\n\n**6. Reusing a renamed file's old name overwrites its data**: `FileMappingManager.renameFile` and `createFile`\n- **Failure:** rename only moves the key, so `LOG.old` still points to the physical file `LOG`. Creating `LOG` again passes the `containsKey` check and truncates that file. Both names now share it, and deleting one destroys the other. This applies to local and remote files.\n- **Fix:** give each new file a unique physical name, or check that no live entry uses the target source path.\n\n## MINOR\n\n- **`createFile`:** `checkState(!containsKey)` makes `create(path, OVERWRITE)` on an existing file throw `IllegalStateException`. Release the old entry instead.\n- **`createFile`:** `new Path(localBase, file.getName())` drops subdirectories, so `db/x/CURRENT` and `db/CURRENT` map to the same local file. Keep the path relative to `remoteBase`.\n- **`deleteFile`:** deleting a missing file with `recursive=false` throws \"is a directory\" instead of returning `false`.\n- **`renameFile`:** a source that doesn't exist is treated as a directory rename. It creates `dst` and returns `true`.\n- **Cache eviction:** `delete()` evicts `fileBasedCache` by logical path, but `open` caches by physical path. Renamed files leave stale cache entries. Evict when the last reference to the physical file is released.",
+  "review_usage": {
+    "input_tokens": 16,
+    "output_tokens": 11214,
+    "cache_read_input_tokens": 584052,
+    "cache_creation_input_tokens": 86218,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 16,
+        "outputTokens": 12311,
+        "cacheReadInputTokens": 584052,
+        "cacheCreationInputTokens": 86218,
+        "webSearchRequests": 0,
+        "costUSD": 0.5264192,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5874,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 86218,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5264192,
+    "estimated_cost_usd": null,
+    "duration_s": 261.949
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.57,
+    "matched_excerpt": "**Local directories are no longer deleted**: `ForStResourceContainer.clearDirectories` ... use `forStFileSystem` only for the remote base, and `basePath.getFileSystem()` for the local one.",
+    "reasoning": "The ground-truth bug is that ForSt deletes its primary (remote) directory when it should not. The fix adds an explicit forceClearRemoteDirectories and touches the builder, resource container and FileMappingManager.\n\nFinding 4 reaches the right code path, ForStResourceContainer.clearDirectories and how it routes deletion through the file mapping filesystem. However, it reports the opposite symptom: local directories are left behind. It never says the remote primary directory is wrongly deleted, and its suggested fix keeps remote deletion as it is. No other finding covers primary directory deletion; the FileMappingManager findings concern concurrency, rename/overwrite collisions and return values.\n\nThis is therefore area overlap only, without the actual failure mechanism. It is a borderline call between partial and missed.",
+    "total_findings": 11,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 1077,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2905,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 1077,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2905,
+          "webSearchRequests": 0,
+          "costUSD": 0.0226721,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 564,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2905,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0226721,
+      "estimated_cost_usd": null,
+      "duration_s": 7.687
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "56955b40fbc1",
+  "scoring_hash": "f9699c71ab03",
+  "timestamp": "2026-12-24T11:31:45.752644+00:00"
+}
