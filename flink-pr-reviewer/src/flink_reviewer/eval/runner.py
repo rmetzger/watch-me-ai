@@ -367,6 +367,7 @@ def run_eval(
             subsystem=sample.subsystem,
             split=sample.split,
             introducing_sha=sample.introducing_sha,
+            parent_sha=sample.parent_sha,
             variant_name=variant.name,
             variant_hash=v_hash,
             skill=variant.skill,

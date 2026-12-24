@@ -127,6 +127,9 @@ flink-pr-reviewer/.venv/bin/flink-reviewer eval run \
 ```
 
 4. Only when `dev` recall improves without raising noise/review, evaluate on `--split holdout` (22 bugs, ~$8) and run `--repeat 3` on a subset to verify the gain exceeds run-to-run variance.
+   The PR that changes `custom-flink-review.md` needs a complete `bugs_100` run of the
+   final version; CI compares it with the version on `main` (see "Changing
+   `custom-flink-review.md`" in `eval/README.md`).
 5. Keep two missing eval pieces on the roadmap (`docs/PLAN.md` Phase 2):
    - Add a **clean PR set** (non-buggy merged Flink commits) to measure false-positive rate directly instead of relying only on judge-estimated noise/review.
    - Compare against `prompts/default/system.md` (the production PR-review prompt on `main`) and Flink's upstream `AGENTS.md` (Q10).

@@ -62,6 +62,44 @@ uv run flink-reviewer eval mine <set-name> --repo /path/to/flink --holdout-from 
 uv run flink-reviewer eval report eval/runs/<run-dir>
 ```
 
+## Changing `custom-flink-review.md`
+
+A PR that changes `skills/custom-flink-review.md` in any way, typo fixes
+included, needs a full eval run of the new version. The "Flink skill eval gate"
+workflow compares it with the runs of the version on `main` and fails if the run
+is missing, if something got worse, or if nothing got better. A failure shows red
+on the PR but doesn't block merging.
+
+1. Commit the skill change, then run the eval on that exact version. Results carry
+   a hash of the skill and variant file, so a run from before the last edit
+   doesn't count.
+
+   ```bash
+   uv run flink-reviewer eval run --set bugs_100 --variant custom-flink-sonnet-5-6 \
+     --judge-model claude-sonnet-5-6 --concurrency 4 --repo /path/to/flink
+   ```
+
+2. Commit the run directory in the same PR. If you made several full runs, commit
+   all of them: the gate averages them.
+3. Check locally with `uv run flink-reviewer eval gate` (compares with
+   `origin/main`).
+
+The gate fails if fewer bugs are caught in total on either `dev` or `holdout`, or
+if noise per review rises by more than 0.2. It passes only if at least 3 more bugs
+are caught or noise per review drops by at least 0.2. The thresholds are in
+`gate.toml`. The gate reads that file, the eval set and the ground truth from the
+PR's base, so change those in a separate PR. After a change to the set, the truth
+or the variant, the next skill PR also needs a new run of the old skill.
+
+The gate calls no model and trusts the committed JSON files.
+
+`bugs_100` stays the gate's set although 27 of its labels were rejected
+(`truth/label_check_bugs_100.json`): both sides are scored on the same bugs, and
+unlike `bugs_mined` dev nobody tunes on it. The current skill already catches 63 of
+the 73 bugs that weren't rejected, so about 10 more are within reach.
+
+The gate covers `custom-flink-review.md` only, not `custom-flink-review-multi/`.
+
 ## Notes on cost & fairness
 
 - Cost comes from Claude Code CLI's `total_cost_usd` in `--output-format json`.

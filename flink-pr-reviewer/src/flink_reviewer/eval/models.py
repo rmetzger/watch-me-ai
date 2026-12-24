@@ -147,6 +147,7 @@ class SampleRunResult(_Strict):
     subsystem: str
     split: Literal["dev", "holdout"]
     introducing_sha: str
+    parent_sha: str = ""  # empty in results from before 2026-12-24
     variant_name: str
     variant_hash: str
     skill: str

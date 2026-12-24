@@ -667,3 +667,27 @@ def eval_report(
         typer.echo(f"Wrote {out}")
     else:
         typer.echo(md)
+
+
+@eval_app.command("gate")
+def eval_gate(
+    base: Annotated[
+        str, typer.Option("--base", help="Commit or branch the change is compared with.")
+    ] = "origin/main",
+    summary: Annotated[
+        Path | None, typer.Option("--summary", help="Also append the report to this file.")
+    ] = None,
+) -> None:
+    """Fail if the Flink review skill changed without eval runs that show an improvement."""
+    from flink_reviewer.eval.gate import GateError, GateResult, run_gate
+
+    try:
+        result = run_gate(project_root(), base)
+    except GateError as e:
+        result = GateResult(False, f"**FAIL**: {e}\n")
+    typer.echo(result.report)
+    if summary is not None:
+        with summary.open("a", encoding="utf-8") as f:
+            f.write(result.report)
+    if not result.passed:
+        raise typer.Exit(1)

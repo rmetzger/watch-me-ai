@@ -624,6 +624,10 @@ step is a variant measured against the smoke set.
 - [ ] Finish 100-bug run with `custom-flink-opus-5-6` (`eval/runs/20261224-bugs_100-opus/`,
       18/100 cached at 72.2% recall / 0.4 noise / `$0.878`/rev; resume command and
       `dev`-split failure analysis for skill iteration in `eval/HANDOFF.md`)
+- [x] Eval gate for skill changes (2026-12-24, D23): `flink-reviewer eval gate`
+      and `.github/workflows/flink-skill-eval-gate.yml` fail a PR that changes
+      `custom-flink-review.md` without a full `bugs_100` run that shows an
+      improvement and no regression. Advisory, thresholds in `eval/gate.toml`
 - [x] One-off reviews with an eval skill (2026-12-24, D22):
       `review --skill eval/skills/custom-flink-review.md --model claude-opus-5-6`
       inserts the skill into `prompts/default/skill.md` and keeps the
