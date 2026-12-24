@@ -1,6 +1,8 @@
 """Who may submit PRs for review.
 
-On the VM, Cloudflare Access sits in front of ``/submit``: it signs people in
+``web.submit_auth`` picks the method. ``github`` is in ``github_login.py``.
+
+With ``cloudflare-access``, Cloudflare Access sits in front of ``/submit``: it signs people in
 and adds a signed JWT (``Cf-Access-Jwt-Assertion``) to every request it lets
 through. As Cloudflare recommends, we verify that token here too (signature,
 audience, issuer, expiry), so a missing or misconfigured Access policy fails
@@ -12,6 +14,7 @@ Header names are looked up in lower case.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -23,6 +26,7 @@ import jwt
 
 from flink_reviewer.config import WebConfig
 
+CLIENT_SECRET_ENV = "FLINK_REVIEWER_GITHUB_CLIENT_SECRET"
 ACCESS_HEADER = "cf-access-jwt-assertion"
 _TEAM_DOMAIN = re.compile(r"^[a-z0-9-]+\.cloudflareaccess\.com$")
 _KEY_CACHE_S = 3600
@@ -37,7 +41,7 @@ class AuthError(Exception):
 
 @dataclass(frozen=True)
 class Identity:
-    name: str  # email address, or "local" for open mode
+    name: str  # GitHub login, email address (Cloudflare Access), or "local" (open mode)
 
 
 class SubmitAuth(Protocol):
@@ -151,6 +155,8 @@ def make_auth(web: WebConfig, http_factory: Callable[[], Any]) -> SubmitAuth:
     HTTP client (only called once keys are needed)."""
     if web.submit_auth == "open":
         return OpenAuth()
+    if web.submit_auth == "github":
+        return _github_login(web, http_factory)
     team_domain = web.access_team_domain.strip().lower().removeprefix("https://").rstrip("/")
     if not team_domain or not web.access_audiences:
         return DisabledAuth(
@@ -166,3 +172,22 @@ def make_auth(web: WebConfig, http_factory: Callable[[], Any]) -> SubmitAuth:
         return client[0].get_json(url, max_age_s=None if force else _KEY_CACHE_S).body
 
     return CloudflareAccessAuth(team_domain, web.access_audiences, web.submitters, fetch_jwks)
+
+
+def _github_login(web: WebConfig, http_factory: Callable[[], Any]) -> SubmitAuth:
+    from flink_reviewer.service.github_login import GitHubLogin
+
+    client_id = web.github_client_id.strip()
+    client_secret = os.environ.get(CLIENT_SECRET_ENV, "").strip()
+    users = [u for u in web.github_users if u.strip()]
+    settings = {
+        "web.github_client_id": client_id,
+        "web.github_users": users,
+        CLIENT_SECRET_ENV: client_secret,
+    }
+    missing = [name for name, value in settings.items() if not value]
+    if missing:
+        return DisabledAuth(
+            f"Submitting is disabled: GitHub sign-in is not configured ({', '.join(missing)})."
+        )
+    return GitHubLogin(client_id, client_secret, web.public_url, users, http_factory)

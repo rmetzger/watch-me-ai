@@ -1,8 +1,8 @@
 # Flink PR Reviewer — Plan
 
 Status: **Phase 3: review website live at `reviews.rmetzger.de`, worker
-reviewing batches of PRs (submit form waiting for Cloudflare Access); phases
-1 and 2 in progress** · Last updated: 2026-11-24
+reviewing batches of PRs (submit form waiting for the GitHub OAuth app); phases
+1 and 2 in progress** · Last updated: 2026-12-24
 
 This file is the source of truth for where the project stands. Work happens in a
 Claude cloud session and on a laptop, so update this file whenever a decision is
@@ -127,7 +127,7 @@ repo, so it doesn't matter which machine runs which step.
 ## 4. Architecture
 
 ```
- browser ──▶ Cloudflare (Tunnel; Access on /submit) ──▶ web  (localhost:8080, `flink-reviewer web`)
+ browser ──▶ Cloudflare Tunnel ──▶ web  (GitHub sign-in on /submit; localhost:8080, `flink-reviewer web`)
                                                          │ reviews, queue, submit form
                                                          ▼
                                                    queue (SQLite)
@@ -418,10 +418,9 @@ target. What's built is smaller:
   the development checkout. Data lives in `~/reviewer-data` (reviews,
   snapshots, ledger, queue, Flink mirror).
 - The Cloudflare Tunnel routes `reviews.rmetzger.de` to the web service.
-- Cloudflare Access protects `/submit`. The app verifies the Access token
-  itself and fails closed. Reading is public unless Access also covers the
-  whole host.
-- Not yet: Docker Compose, GitHub OAuth in the app, roles, Litestream.
+- `/submit` needs a GitHub sign-in (OAuth in the app, D24) by an account
+  listed in `github_users`, and fails closed. Reading is public.
+- Not yet: Docker Compose, roles, Litestream.
 - Setup: `deploy/vm/SETUP.md` section 6.
 
 - **VM: Hetzner Cloud, a small x86 server** (2 vCPU, 4 GB RAM, 40 GB disk;
@@ -537,10 +536,11 @@ checkout.
 The website shows untrusted text (PR titles, model output) and is public:
 - Markdown is rendered without raw HTML, everything else is escaped, and the
   pages contain no scripts (CSP).
-- Submitting needs a verified Cloudflare Access token, a CSRF token and a
+- Submitting needs a signed-in, listed GitHub account, a CSRF token and a
   same-origin request. The queue has a size limit and reviews have daily
   caps.
-- The web process holds no GitHub or model credentials.
+- The web process holds no GitHub or model credentials except the OAuth client
+  secret. User tokens have no scopes and are dropped after the sign-in.
 - Error details stay out of the pages (`flink-reviewer queue` shows them).
 
 ---
@@ -707,16 +707,18 @@ step is a variant measured against the smoke set.
       recently updated open PRs, queued with `flink-reviewer submit`.
       - The first batch found two bugs: backports were diffed against
         `master`, and non-UTF-8 bytes crashed the worker (fixed in #13).
-- [ ] Robert: Access application for `/submit` (GitHub login), with its AUD
-      tag and the team domain in `~/reviewer/flink-pr-reviewer/config/local.toml`
+- [x] GitHub sign-in for `/submit` in the app, with a list of allowed accounts
+      (2026-12-24, D24; replaces the Cloudflare Access application)
+- [ ] Robert: GitHub OAuth app, its client ID and secret on the VM, and "Always
+      Use HTTPS" (SETUP.md sections 6.2 and 6.3)
 - [ ] Decide on read access: public, or behind Cloudflare Access until the
       community has seen it
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
       so they stay part of the public record
 
 ### Phase 4 — Automation and access control (VM)
-- [ ] GitHub login (a GitHub login method in Cloudflare Access, or OAuth in the
-      app) and the policy model (section 5.7).
+- [x] GitHub login (OAuth in the app, D24)
+- [ ] The policy model (section 5.7), on top of the GitHub login.
       - Committers queue reviews; authors request follow-ups on their own PRs.
       - Who-asked log on the website.
 - [ ] `select` plus a scheduler: queue new or updated PRs automatically within
