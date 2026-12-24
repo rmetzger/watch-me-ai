@@ -10,6 +10,7 @@ themselves with ``<meta http-equiv="refresh">``.
 
 from __future__ import annotations
 
+import hashlib
 import html
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -88,6 +89,7 @@ h3 { font-size:1em; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
 .bar .approve { fill:var(--approve); } .bar .comment { fill:var(--comment); }
 .bar .changes { fill:var(--changes); }
 .state { font-size:1.1em; }
+p, li { overflow-wrap:anywhere; }
 .table-wrap { overflow-x:auto; }
 table { border-collapse:collapse; width:100%; }
 th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
@@ -115,6 +117,11 @@ form button { margin-top:16px; }
 @media (max-width:640px) { .hide-sm { display:none; } }
 """
 
+# The address changes with the content. Cloudflare tells browsers to keep .css files
+# for four hours, so with a fixed address new pages get the old styles after a deploy.
+CSS_VERSION = hashlib.sha256(CSS.encode()).hexdigest()[:12]
+CSS_URL = f"/style.css?v={CSS_VERSION}"
+
 
 # -- page frame ------------------------------------------------------------
 
@@ -128,7 +135,7 @@ def page(title: str, body: str, *, refresh: bool = False) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 {refresh_tag}<title>{_e(title)}</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="{CSS_URL}">
 </head>
 <body>
 <nav><a class="brand" href="/">Flink PR reviews</a><a href="/status">Status</a>
