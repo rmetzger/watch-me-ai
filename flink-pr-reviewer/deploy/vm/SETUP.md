@@ -122,7 +122,8 @@ the repo (`CLAUDE.md`, `flink-pr-reviewer/docs/PLAN.md`).
 Two processes run as systemd user services of the `claude` user:
 
 - `flink-reviewer web`: the website on `127.0.0.1:8080` (reviews, queue,
-  submit form). It never calls GitHub or a model.
+  submit form). It never calls a model, and calls GitHub only to sign people
+  in.
 - `flink-reviewer worker`: takes queued PRs one at a time, fetches them,
   reviews them with Claude Code, and stores the results.
 
@@ -155,34 +156,62 @@ git clone --quiet --bare ~/watch-me-ai/flink-pr-reviewer/.cache/flink.git ~/revi
 cp ~/reviewer/flink-pr-reviewer/deploy/vm/local.toml.example ~/reviewer/flink-pr-reviewer/config/local.toml
 ```
 
-### 6.2 Cloudflare
+### 6.2 Cloudflare and GitHub sign-in
 
 1. **Tunnel route** (your tunnel → *Add published application*): subdomain
    `reviews`, domain `rmetzger.de`, path empty, **Service URL
    `http://localhost:8080`**. Plain HTTP is right: TLS ends at Cloudflare,
    and the app only listens on localhost.
-2. **Access application for the submit form** (Zero Trust → Access →
+2. **Always Use HTTPS** (the `rmetzger.de` zone → SSL/TLS → Edge
+   Certificates): turn it on. The session cookie is only sent over HTTPS, so
+   on `http://` you would look signed out.
+3. **GitHub OAuth app** ([github.com/settings/applications/new](https://github.com/settings/applications/new)):
+   - Homepage URL `https://reviews.rmetzger.de`
+   - Authorization callback URL `https://reviews.rmetzger.de/auth/github/callback`
+   - After saving, copy the **Client ID** and generate a **client secret**.
+
+Only the submit form needs a sign-in; everything else stays readable. The app
+asks GitHub for no permissions, only for who signed in, and lets the accounts
+in `github_users` submit. If the client ID, the secret or the list is missing,
+the submit form refuses (it fails closed).
+
+**Alternative: Cloudflare Access** (`submit_auth = "cloudflare-access"`). Don't
+combine the two: with an Access application on `/submit`, people would have to
+sign in twice.
+
+1. **Access application for the submit form** (Zero Trust → Access →
    Applications → Add an application → Self-hosted):
    - Public hostname `reviews.rmetzger.de`, **path `submit`**.
-   - Policy: action *Allow*, include *Emails* with your address (or a
-     GitHub login method and a GitHub rule).
+   - Policy: action *Allow*, include *Emails* with your address.
    - After saving, copy the **Application Audience (AUD) Tag** (application →
      Overview / Basic information).
    - Copy your **team domain** (`<team>.cloudflareaccess.com`, shown under
      Settings in the Zero Trust dashboard).
-3. Optional: a second Access application for the whole hostname keeps the
+2. Optional: a second Access application for the whole hostname keeps the
    reviews private too, until the community has seen them. Its policy decides
    who can read; only the `/submit` application's AUD goes into the config.
 
 The app checks the Access token itself (signature, audience, issuer, expiry).
 Without a configured team domain and AUD, or without a valid token, the submit
-form refuses (it fails closed). Everything else on the site stays readable.
+form refuses.
 
 ### 6.3 Configure
 
-Edit `~/reviewer/flink-pr-reviewer/config/local.toml` and fill in
-`access_team_domain` and `access_audiences` (optionally `submitters`). The
-file is git-ignored; don't commit it.
+Edit `~/reviewer/flink-pr-reviewer/config/local.toml`: set
+`submit_auth = "github"`, `github_client_id` and `github_users` under `[web]`
+(for Cloudflare Access: `access_team_domain` and `access_audiences`, optionally
+`submitters`). The file is git-ignored; don't commit it.
+
+Put the client secret into a file only `claude` can read. The command prompts
+for it, so it stays out of the shell history:
+
+```bash
+mkdir -p ~/.config/flink-reviewer && (umask 077; read -rsp "Client secret: " s && printf 'FLINK_REVIEWER_GITHUB_CLIENT_SECRET=%s\n' "$s" > ~/.config/flink-reviewer/web.env)
+```
+
+On a server that already runs the services, pull `main`, then do the copy,
+`daemon-reload` and restart from 6.4 and 6.5: the web unit now reads that file.
+Rotating the secret signs everybody out.
 
 The worker uses the Claude Code login of the `claude` user (section 3) and
 the GitHub token from `gh auth token` (or `GITHUB_TOKEN`). The review agent
@@ -233,7 +262,7 @@ curl -s http://127.0.0.1:8080/healthz
 cd ~/reviewer/flink-pr-reviewer && uv run flink-reviewer queue
 ```
 
-Then open `https://reviews.rmetzger.de/submit`, sign in through Access, and
+Then open `https://reviews.rmetzger.de/submit`, sign in, and
 queue a PR.
 
 **Without systemd (interim).** Until lingering is enabled, the two processes

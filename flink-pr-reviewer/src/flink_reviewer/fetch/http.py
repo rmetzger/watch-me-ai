@@ -91,11 +91,14 @@ class HttpClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         max_age_s: float | None = None,
+        store: bool = True,
     ) -> CachedResponse:
+        """GET through the cache. ``store=False`` neither reads nor writes it, for
+        answers that depend on who is asking (the cache is keyed by URL only)."""
         full_url = f"{url}?{urlencode(sorted(params.items()))}" if params else url
         host = urlsplit(full_url).hostname or ""
         cache_file = self._cache_path(host, full_url)
-        cached = self._read_cache(cache_file)
+        cached = self._read_cache(cache_file) if store else None
 
         if cached and max_age_s is not None and time.time() - cached["fetched_at"] < max_age_s:
             return self._to_response(cached, from_cache=True)
@@ -131,14 +134,15 @@ class HttpClient:
             "body": response.json(),
             "fetched_at": time.time(),
         }
-        self._write_cache(cache_file, entry)
+        if store:
+            self._write_cache(cache_file, entry)
         return self._to_response(entry, from_cache=False)
 
     def post_json(
         self, url: str, body: Any, *, headers: dict[str, str] | None = None
     ) -> CachedResponse:
         """POST a JSON body. Never cached; spacing and the daily budget apply as
-        for GETs. Only `flink-reviewer post` writes upstream (D22)."""
+        for GETs. Used by `flink-reviewer post` (D22) and the GitHub sign-in (D24)."""
         host = urlsplit(url).hostname or ""
         response = self._send(host, url, dict(headers or {}), method="POST", body=body)
         if response.status_code in (403, 429) and _is_rate_limited(response):
