@@ -157,6 +157,8 @@ def collect_evidence(
                 and results[s.id].error is None
                 and results[s.id].judge is not None
                 and results[s.id].introducing_sha == s.introducing_sha
+                # The first bugs_100 baseline doesn't record the parent.
+                and results[s.id].parent_sha in ("", s.parent_sha)
                 and results[s.id].scoring_hash == scoring[s.id]
             }
             source = f"{variant_dir.parent.relative_to(root).as_posix()} r{repeat}"
@@ -232,7 +234,7 @@ def _judge(
 
 
 def _check_same_setup(policy: GatePolicy, base: VariantConfig, head: VariantConfig) -> None:
-    for name in ("skill_path", "backend", "model", "effort"):
+    for name in ("skill_path", "backend", "model", "effort", "max_budget_usd", "timeout_s"):
         before, after = getattr(base, name), getattr(head, name)
         if before != after:
             raise GateError(
@@ -249,7 +251,9 @@ def _missing(what: str, policy: GatePolicy, evidence: Evidence) -> str:
         f"(variant {policy.variant}, hash {evidence.variant_hash}, judge {policy.judge_model}).\n"
     )
     if evidence.ignored:
-        text += f"Incomplete, or scored with another judge or truth: {', '.join(evidence.ignored)}."
+        text += (
+            f"Incomplete, or made with another diff, judge or truth: {', '.join(evidence.ignored)}."
+        )
         text += "\n"
     return text + (
         "With that version of the skill checked out, run this and commit the run directory:\n\n"

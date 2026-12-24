@@ -34,6 +34,7 @@ def _write_run(
     noise: int = 1,
     samples: list[str] = ALL,
     judge: str = JUDGE,
+    parent: str = "p",
     repeat: int = 1,
 ) -> None:
     variant = load_variant("v", root=root)
@@ -47,6 +48,7 @@ def _write_run(
             "subsystem": "runtime",
             "split": "dev" if sid in DEV else "holdout",
             "introducing_sha": f"sha-{sid}",
+            "parent_sha": parent,
             "variant_name": "v",
             "variant_hash": variant.content_hash(root),
             "skill": "flink",
@@ -126,8 +128,8 @@ def test_run_made_before_the_last_edit_does_not_count(root: Path) -> None:
         run_gate(root, "main")
 
 
-@pytest.mark.parametrize("kwargs", [{"samples": ALL[:-1]}, {"judge": "judge-2"}])
-def test_incomplete_or_differently_judged_run_does_not_count(root: Path, kwargs: dict) -> None:
+@pytest.mark.parametrize("kwargs", [{"samples": ALL[:-1]}, {"judge": "judge-2"}, {"parent": "p2"}])
+def test_incomplete_or_differently_made_run_does_not_count(root: Path, kwargs: dict) -> None:
     (root / SKILL).write_text("v1")
     _write_run(root, "new", ALL, **kwargs)
     with pytest.raises(GateError, match=r"eval/runs/new r1 \(\d+/12 usable\)"):
@@ -188,10 +190,11 @@ def test_edited_truth_does_not_count(root: Path) -> None:
         run_gate(root, "main")
 
 
-def test_model_change_in_the_same_pr_fails(root: Path) -> None:
+@pytest.mark.parametrize("line", ['effort = "high"', "max_budget_usd = 9.0", "timeout_s = 9"])
+def test_other_variant_change_in_the_same_pr_fails(root: Path, line: str) -> None:
     (root / SKILL).write_text("v1")
     variant = root / "eval/variants/v.toml"
-    variant.write_text(variant.read_text().replace('"m"', '"m2"'))
+    variant.write_text(variant.read_text() + line + "\n")
     _write_run(root, "new", ALL)
     with pytest.raises(GateError, match="Use two PRs"):
         run_gate(root, "main")
