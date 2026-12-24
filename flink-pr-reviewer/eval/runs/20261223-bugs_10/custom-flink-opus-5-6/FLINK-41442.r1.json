@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-41442",
+  "subsystem": "checkpoint",
+  "split": "holdout",
+  "introducing_sha": "f612013421bccb6e3141ff60a197cb1d28b0490f",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found three issues: one blocking data-loss bug, one minor data race and one minor ordering bug. They come from reading and tracing the code; I did not run any tests or write a reproducer.\n\n## BLOCKING: An urgent checkpoint trigger overtakes queued operator events, so source splits can be lost\n\n**Location:** `flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java:1266-1273` (`triggerCheckpointAsync`), which conflicts with `StreamTask.java:1621` (`dispatchOperatorEvent`)\n\n`triggerCheckpointAsync` now enqueues an `UNALIGNED` trigger as `urgent()`. `dispatchOperatorEvent` still enqueues operator events as normal mails on the same mailbox. An event that arrived before the trigger can therefore run after the snapshot.\n\nThis breaks the exactly-once contract in `OperatorCoordinatorHolder`, which relies on events and checkpoint triggers staying in order. The RPC acknowledgement does not protect against it: `TaskExecutor.sendOperatorEventToTask` acknowledges once the event is **enqueued**, not once it is executed. `completeCheckpointOnceEventsAreDone` therefore lets the checkpoint proceed while the event is still in the mailbox.\n\n**Failure path** (FLIP-27 source, unaligned checkpoints, `alignedCheckpointTimeout == 0`, so `CheckpointOptions.forConfig` returns `UNALIGNED`):\n1. The enumerator assigns split S and sends an `AddSplitEvent`. The TaskManager queues it as a normal mail and acknowledges it.\n2. The coordinator takes checkpoint N. S has already left the enumerator, and `SplitAssignmentTracker.onCheckpoint(N)` files it under checkpoint N.\n3. The trigger for N reaches the source task. `SourceOperatorStreamTask` delegates to `super.triggerCheckpointAsync`, so the trigger is urgent and jumps ahead of the `AddSplitEvent`.\n4. `SourceOperator.snapshotState(N)` runs without S. The split is added only afterwards.\n5. If N completes and the job restores from it, neither the enumerator nor the reader has S. For a subtask-only failover, `getAndRemoveUncheckpointedAssignment` returns only assignments with a checkpoint ID **greater than** N, so S is not handed back either.\n\nThe result is silent data loss. Other operators that receive coordinator events have the same consistency problem. The window is widest when the task thread is busy or backpressured, which is when unaligned checkpoints are typically used.\n\n**Suggested fix:**\n- Keep the RPC-triggered checkpoint in `StreamTask.triggerCheckpointAsync` as a normal mail. The urgent priority-event mail in `CheckpointedInputGate` can stay, as it is what speeds up barrier handling on tasks with network inputs.\n- If source triggers must also be urgent, operator events need to keep their order relative to them, for example by making `dispatchOperatorEvent` urgent too.\n- Add a regression test that queues an operator event, then an unaligned trigger, and asserts that the event is handled before the snapshot.\n\n## MINOR: `putFirst` reads the non-thread-safe `batch` from foreign threads\n\n**Location:** `flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/mailbox/TaskMailboxImpl.java:309` (`putFirst`)\n\n`Mail peek = batch.peek()` runs before the `isMailboxThread()` check and without the lock. `batch` is a plain `ArrayDeque` that the mailbox thread modifies concurrently. Previously, only the mailbox thread touched it in this method.\n\n`ArrayDeque.peek()` reads the backing array and the head index separately. If the mailbox thread grows a wrapped deque between those two reads, the caller can combine the old array with the new, larger head index and get an `ArrayIndexOutOfBoundsException`.\n\nThe window is very small, but the impact is high. In `CheckpointedInputGate.waitForPriorityEvents`, only `RejectedExecutionException` is caught, and the future is wrapped in `assertNoException`. Any other exception goes to `FatalExitExceptionHandler`, which kills the TaskManager process.\n\n**Suggested fix:** Call `batch.peek()` only after `isMailboxThread()` has returned true. The value is not needed on any other thread.\n\n## MINOR: `drain()` returns queued urgent mails in reverse order\n\n**Location:** `TaskMailboxImpl.java:353-360` (`drain`)\n\nUrgent mails are added with `queue.addFirst`, so they sit in `queue` newest-first. `moveUrgentMailsToBatchIfNeeded` restores FIFO order when moving them to `batch`, but `drain()` copies `queue` as is. It also places urgent mails from `queue` after all the normal mails in `batch`.\n\nThis matters because `StreamTask.afterInvoke` **executes** the drained mails through `mailboxProcessor.drain()`, deliberately so that queued checkpoints still run. Before this commit, only internal control mails used `putFirst`; now checkpoint triggers do too.\n\nIf unaligned triggers N and N+1 are both still in `queue` at that point, N+1 runs first. `SubtaskCheckpointCoordinatorImpl.checkpointState` then treats N as an \"Out of order checkpoint barrier\" and returns without snapshotting or declining it. Checkpoint N stays pending until it is subsumed or times out. This requires concurrent checkpoints and a narrow shutdown window.\n\n**Suggested fix:** Have `drain()` apply the same ordering as normal consumption: older urgent mails from `batch`, then urgent mails from `queue` in FIFO order, then normal mails. Add a test that covers `drain()` with several urgent mails.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 8462,
+    "cache_read_input_tokens": 241261,
+    "cache_creation_input_tokens": 90059,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8462,
+        "cacheReadInputTokens": 241261,
+        "cacheCreationInputTokens": 90059,
+        "webSearchRequests": 0,
+        "costUSD": 0.9379962,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3962,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 90059,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.9379962,
+    "estimated_cost_usd": null,
+    "duration_s": 68.726
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "An urgent checkpoint trigger overtakes queued operator events, so source splits can be lost",
+    "reasoning": "The blocking finding identifies the ground-truth root cause. An unaligned checkpoint trigger is enqueued as urgent mail and overtakes operator events, such as AddSplitEvent, that were queued as normal mail. The review traces how this leaves a FLIP-27 split neither checkpointed nor recovered, causing silent data loss. It attributes the problem to the RPC trigger path and keeps the priority-event mail in CheckpointedInputGate as acceptable, but the mechanism and consequence match.\n\nThe third finding, on drain() reversing urgent mail order, also touches the FIFO-among-urgent-mails aspect noted in the description. The review raises three distinct findings. The batch.peek() race and the drain() ordering issue are both concrete and code-grounded. Their windows are narrow, but neither is stylistic or unrelated, so neither is counted as noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 498,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 5269,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 498,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 5269,
+          "webSearchRequests": 0,
+          "costUSD": 0.0282185,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 5269,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0282185,
+      "estimated_cost_usd": null,
+      "duration_s": 3.876
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T15:57:52.180409+00:00"
+}

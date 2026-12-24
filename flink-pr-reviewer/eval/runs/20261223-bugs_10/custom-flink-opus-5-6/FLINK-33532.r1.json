@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-33532",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "d18a4bfe596fc580f8280750fa3bfa22007671d9",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found one MAJOR and two MINOR issues. I read the code but ran no build, tests or benchmarks, because shell access was denied. The performance impact is therefore reasoned from code paths, not measured.\n\n### MAJOR: Non-offloaded groups are now re-serialized and re-compressed for every consumer\n**Location:** `flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java:465` (`ShuffleDescriptorGroup.writeObject`), with `:508-520`\n\n**Mechanism**\n- `getConsumedPartitionShuffleDescriptors` caches one `MaybeOffloaded` group per `ConsumedPartitionGroup`, shared by all of its consumers.\n- Before this commit, that cache held a `CompressedSerializedValue`. Java serialization and deflate ran once, and each remote `submitTask` only copied the bytes.\n- The cache now holds a `NonOffloadedRaw` object, and `writeObject` calls `serializeObjectAndCompress(shuffleDescriptors)` without keeping the result. Every TDD sent to a remote TaskManager repeats the full work.\n\n**Impact**\n- The default offload threshold is 2048 × 2048 (descriptors × consumers). An all-to-all edge with 2047 producers and 2047 consumers stays just below it.\n- That edge goes from 1 serialization of 2047 descriptors to 2047 of them, or about 4.2 million descriptor serializations plus deflate.\n- For this topology, the main thread saves only one serialization per cached group.\n- `RemoteRpcInvocation` serializes its arguments only when the message is written to the transport. The extra work therefore lands on RPC transport threads after the ask has started, so it counts against `rpcTimeout`. It can also delay other RPC traffic during large deployments or failovers.\n\n**Suggested fix:** Keep serialization off the main thread but do it only once per group. For example, lazily memoize the compressed bytes in a `transient volatile byte[]` in `ShuffleDescriptorGroup`, with synchronization so concurrent senders don't duplicate the work. The array is not modified after construction, so this is safe. The cost is holding the compressed bytes alongside the raw objects. If the repeated work is a deliberate trade-off, benchmark an all-to-all edge just below the threshold.\n\n### MINOR: Offloaded groups are compressed twice\n**Location:** `TaskDeploymentDescriptorFactory.java:511` and `:466`\n\n**Mechanism**\n- `CompressedSerializedValue.fromObject(shuffleDescriptorGroup)` serializes and deflates the group.\n- That now invokes the new `ShuffleDescriptorGroup.writeObject`, which has already serialized and deflated the array. The outer pass compresses data that is already compressed.\n- The read path in `InputGateDeploymentDescriptor` likewise inflates and deserializes twice.\n\n**Impact:** This affects the offload path, which handles the largest deployments. That path still runs synchronously in `createDeploymentDescriptor`, called from `Execution.deploy()` before the async hand-off. The commit therefore adds work to the thread it is meant to relieve.\n\n**Suggested fix:** Compress in only one layer. Either offload a plain `SerializedValue` of the group and read it back the same way, or move the compression into a wrapper used only for the non-offloaded RPC path.\n\n### MINOR: `readObject` ignores the caller's class loader\n**Location:** `TaskDeploymentDescriptorFactory.java:470-475`\n\n**Mechanism**\n- For offloaded groups, `InputGateDeploymentDescriptor.java:204` calls `deserializeValue(getClass().getClassLoader())`. Previously, that loader resolved the whole object graph.\n- The nested `readObject` now hardcodes `ClassLoader.getSystemClassLoader()` for the descriptor array.\n- If Flink is loaded by a non-system class loader, such as an embedded `MiniCluster` in an application container, `ShuffleDescriptorAndIndex` may not be visible there. Reading an offloaded group then fails with `ClassNotFoundException`, which is rethrown as \"Could not deserialize shuffle descriptors.\"\n\n**Scope:** This is narrow. Remote RPC arguments already require the system class loader (`RemoteRpcInvocation.java:117`), so the regression is limited to the blob-offload path. It needs either a very large job or a lowered offload threshold.\n\n**Suggested fix:** Use `ShuffleDescriptorGroup.class.getClassLoader()`, which matches the previous behaviour. Removing the nested serialization from the offload path would also fix it.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 7278,
+    "cache_read_input_tokens": 159371,
+    "cache_creation_input_tokens": 55287,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 7278,
+        "cacheReadInputTokens": 159371,
+        "cacheCreationInputTokens": 55287,
+        "webSearchRequests": 0,
+        "costUSD": 0.6197621999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 2210,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 55287,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.6197621999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 57.764
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.78,
+    "matched_excerpt": "`RemoteRpcInvocation` serializes its arguments only when the message is written to the transport. The extra work therefore lands on RPC transport threads after the ask has started, so it counts against `rpcTimeout`.",
+    "reasoning": "The MAJOR finding targets the right code path: serialization and compression of non-offloaded ShuffleDescriptorGroups moved into ShuffleDescriptorGroup.writeObject, so it now runs when the RPC message is serialized. It frames the consequence only as repeated CPU work, rpcTimeout pressure and delayed RPC traffic. It never says that the calculated Akka RPC message size grows, or that jobs could fail by exceeding the frame size limit, which is the actual bug. The double-compression finding concerns the offload path and also does not mention RPC message size. So the area is flagged but the failure mechanism is not identified. Of the three findings, the class loader one is narrow and speculative, by the review's own account.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 786,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 4798,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 786,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 4798,
+          "webSearchRequests": 0,
+          "costUSD": 0.029214500000000004,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 297,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4798,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.029214500000000004,
+      "estimated_cost_usd": null,
+      "duration_s": 6.009
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T17:04:36.094109+00:00"
+}

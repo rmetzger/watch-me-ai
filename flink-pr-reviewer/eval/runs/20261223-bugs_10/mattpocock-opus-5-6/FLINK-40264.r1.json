@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-40264",
+  "subsystem": "format/avro",
+  "split": "dev",
+  "introducing_sha": "533ead6ae946cbc77525d276b6dea965d390181a",
+  "variant_name": "mattpocock-opus-5-6",
+  "variant_hash": "effdc3d77587",
+  "skill": "mattpocock-code-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I reviewed `97caa3c251e..533ead6ae94` (one commit, 17 files) by reading the code. I didn't compile it or run any tests. I also did both axes myself rather than in parallel sub-agents, so they weren't isolated from each other as the skill intends.\n\n## Standards\n\nSources were `.github/CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md` and the smell baseline. The detailed Flink style guide is only linked from the repo, so I didn't check against it.\n\n### Documented-standard breaches\n\n1. **The new tests in `AvroRowDeSerializationSchemaTest` don't run, and they would fail if they did.** The template requires that a change's tests verify it.\n   - The commit replaces `org.junit.jupiter.api.Test` with JUnit 4's `org.junit.Test`, but the class is package-private. Jupiter ignores that annotation, and the vintage engine only picks up public classes. The three `testTimestamp…NewMapping` tests are therefore silently skipped.\n   - `testTimestampSerializeDeserializeLegacyMapping` has no `@Test` at all.\n   - The `Generic` and `Class` variants call `serialize(testData.f3)`, which defaults to legacy mode and throws \"Unsupported local timestamp type.\"\n   - The `Specific` variant would fail its equality check, for the reason given in Spec finding 6.\n   - **Fix:** restore the Jupiter import, add the missing annotation, then fix the failures this exposes.\n\n2. **The new user-facing option is undocumented.** The template asks how a new feature is documented. `docs/content/docs/connectors/table/formats/avro.md` doesn't list `avro.timestamp_mapping.legacy`. Its type table still shows only `TIMESTAMP → timestamp-millis`, with no `TIMESTAMP_LTZ` or `local-timestamp-*`.\n\n### Judgement calls\n\n3. **Existing coverage was dropped.** `testSpecificSerializeDeserializeFromClass` was deleted without a direct replacement. The \"several times\" tests partly cover it.\n\n4. **Possible Duplicated Code:**\n   - In `RowDataToAvroConverters.java:158-182`, the legacy and new `TIMESTAMP` branches are equivalent. `toInstant()` already interprets the value as UTC, so the `if` has no effect.\n   - The `TIME` branches in `AvroSchemaConverter` are copied into both mapping modes.\n   - The `if (legacyTimestampMapping) … else …` test bodies could simply pass the flag.\n\n5. **Possible Speculative Generality:**\n   - In `AvroRowSerializationSchema` and `AvroRowDeserializationSchema`, the flag is threaded through every method but can only be set through package-private `@VisibleForTesting` overloads. Users can't enable the new mapping there.\n   - The `validateLegacyTimestampsSchema(DataType)` test helper is never called.\n\n6. **Misleading text:**\n   - The `convertToSchema` Javadoc says \"legal timestamp mapping\" instead of \"legacy\".\n   - The new `LocalDateTime` error in `AvroRowDeserializationSchema.java:396` says \"DATE logical type\" for a timestamp.\n\n## Spec\n\nI couldn't fetch FLINK-33198 or PR #23511 under the harness rules. I used the intent stated in the commit instead: the subject, \"Properly map Avro timestamp types\", and the option description:\n\n> \"The correct behavior is Flink SQL TIMESTAMP maps Avro LOCAL TIMESTAMP and Flink SQL TIMESTAMP_LTZ maps Avro TIMESTAMP, you can obtain the correct mapping by disable using this legacy mapping.\"\n\n### Implemented but wrong\n\n1. **Microsecond timestamps are wrong by a factor of 1000 (silent data corruption).** With the new mapping, precision 4–6 produces `timestamp-micros` or `local-timestamp-micros` schemas, but the converters still work in milliseconds.\n   - **Write:** `RowDataToAvroConverters.java:176-179` and `:194` put `toEpochMilli()` into a micros field. Other Avro readers see the wrong time, and sub-millisecond digits are lost.\n   - **Read:** `AvroToRowDataConverters.java:216-217` treats every raw `Long` as milliseconds.\n   - Flink-to-Flink round trips hide this because the two errors cancel out.\n   - `testTimestampTypeNewMapping` locks the bug in. Its input is `1970-01-01T00:00:00.123456`, but it asserts `1970-01-01T00:02:03.456`.\n   - **Fix:** convert according to the schema's logical type or precision, and correct that assertion.\n\n2. **The filesystem format can't use the new mapping.** `AvroFileFormatFactory` advertises the option but applies it only to the file header schema.\n   - **Sink:** `create()` at lines 218-219 builds the converter and record schema in legacy mode. `TIMESTAMP_LTZ` and `TIMESTAMP(6)` columns therefore throw even with `legacy=false`.\n   - **Source:** `createDecodingFormat` ignores `formatOptions`, and lines 154 and 167 are always legacy, so those columns can't be read either.\n\n3. **`ARRAY`, `MAP` and `MULTISET` lose the flag in schema conversion.** The recursive calls at `AvroSchemaConverter.java:568` and `:576` use the two-argument overload, which defaults to legacy.\n   - `ARRAY<TIMESTAMP_LTZ(3)>` and `ARRAY<TIMESTAMP(6)>` throw.\n   - `ARRAY<TIMESTAMP(3)>` silently gets `timestamp-millis` instead of `local-timestamp-millis`.\n\n4. **Nested rows lose the flag when deserializing.** `AvroToRowDataConverters.java:149` calls `createRowConverter((RowType) type)` without it. A `ROW` containing `TIMESTAMP_LTZ` throws \"Unsupported type\", although serialization handles it.\n\n5. **`convertToTypeInfo(Class, boolean)` ignores its argument.** `AvroSchemaConverter.java:94` passes a hard-coded `true`, so the `Class` overload always returns the legacy types. The `String` overload is correct, and no test covers the `Class` one.\n\n6. **The new `Row` deserialization path doesn't work.** `AvroRowDeserializationSchema` always builds its type info with the legacy mapping (lines 133 and 150), so local-timestamp fields are typed `LONG`. The conversion at line 308 only runs for `SQL_TIMESTAMP`, so these fields come back unconverted even with `legacyTimestampMapping=false`. The new `LocalDateTime` branch is never reached for them.\n\n### Missing or partial\n\n7. **The Confluent registry formats have no way to opt in.** `RegistryAvroFormatFactory` and the Debezium Avro schemas still call the legacy overloads and don't expose the option. If that was deliberate, the option description or docs should say so.\n\n8. **The option description misstates the old behaviour.** It says Flink \"wrongly mapped both SQL TIMESTAMP and TIMESTAMP_LTZ type to AVRO TIMESTAMP\". In legacy mode, `TIMESTAMP_LTZ` actually throws `UnsupportedOperationException`, as it did in schema derivation before this commit.\n\n### Not asked for\n\n9. **A public API's exception type changed.** `AvroRowDeserializationSchema.deserialize` (line 175) now throws `RuntimeException` instead of `IOException` for malformed records. The interface declares `IOException`, and callers that catch it to skip bad records will now fail. This also affects users on the default legacy mapping, so it should be reverted.\n\n---\n\n**Summary:** Standards has 6 findings (2 documented breaches, 4 judgement calls); the worst is that the new timestamp tests never run and hide real failures. Spec has 9 findings; the worst is the 1000× error on microsecond timestamps, which a test asserts as correct.",
+  "review_usage": {
+    "input_tokens": 6,
+    "output_tokens": 8168,
+    "cache_read_input_tokens": 186094,
+    "cache_creation_input_tokens": 87408,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 8168,
+        "cacheReadInputTokens": 186094,
+        "cacheCreationInputTokens": 87408,
+        "webSearchRequests": 0,
+        "costUSD": 0.8998668,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3011,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 87408,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.8998668,
+    "estimated_cost_usd": null,
+    "duration_s": 63.99
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "Nested rows lose the flag when deserializing. `AvroToRowDataConverters.java:149` calls `createRowConverter((RowType) type)` without it. A `ROW` containing `TIMESTAMP_LTZ` throws \"Unsupported type\", although serialization handles it.",
+    "reasoning": "Spec finding 4 names the same root cause as the ground truth: createConverter's nested ROW case calls the single-argument createRowConverter, which drops legacyTimestampMapping and defaults to legacy. It also gives the consequence, that nested TIMESTAMP_LTZ fails even when the non-legacy mapping is requested.\n\nThe review raises 15 numbered findings (6 Standards, 9 Spec). The ones counted as likely noise are:\n- #3, dropped test coverage that other tests partly cover.\n- #4, duplicated code.\n- #5, speculative generality and an unused helper.\n- #6, Javadoc and error message wording.\n- #8, the wording of the option description.\n\nThe rest are substantive: tests not running, missing documentation, the micros precision error, the filesystem format, ARRAY/MAP propagation, the Class overload, Row deserialization, the Confluent registry opt-in, and the exception type change.",
+    "total_findings": 15,
+    "likely_noise_findings": 5,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 580,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 6028,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 580,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 6028,
+          "webSearchRequests": 0,
+          "costUSD": 0.0320745,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 6028,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0320745,
+      "estimated_cost_usd": null,
+      "duration_s": 3.967
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:31:51.149174+00:00"
+}

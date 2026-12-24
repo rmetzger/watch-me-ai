@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-30878",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "fd4f918bbaa6f3fb1876dc90d9528d190b98a2f7",
+  "variant_name": "mattpocock-opus-5-6",
+  "variant_hash": "effdc3d77587",
+  "skill": "mattpocock-code-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I ran both axes inline instead of through sub-agents, because the diff is one small production hunk plus tests. Shell access was denied, so nothing was compiled or run. The findings come from reading the code, and none have been reproduced.\n\n## Standards\n\n**Sources:** `.github/CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`, the class's own `@GuardedBy` conventions, and the smell baseline. The first two mostly link to the external Flink style guide, which I did not fetch.\n\n**Hard violations:** none. The commit has a JIRA id, a meaningful message and a single concern.\n\n**Judgement calls:**\n- **Possible Duplicated Code** (`DefaultMultipleComponentLeaderElectionServiceTest.java:127` and `:167`): both tests repeat the same setup and the same \"notify → assert null → grant → assert null → notify → assert set\" sequence. The file already repeats the setup and `try/finally close()` everywhere, so this is low priority.\n\n## Spec\n\n**Source:** the commit message only. The FLINK-30474 ticket was not available. The key requirement is: *\"`onLeaderInformationChange` should only be called if the handler … is actually the leader\"*, checked when the task executes.\n\nThe check is now made at execution time, for both notification paths. The way it is implemented causes the problems below.\n\n### 1. Lock-order inversion can deadlock leader election (high)\n`DefaultMultipleComponentLeaderElectionService.java:252-254`\n\nThe handler callback now runs while holding the service's `lock`. This creates two opposite lock orders:\n\n- **Executor thread:** takes the multi-component `lock`, then calls `DefaultLeaderElectionService.onLeaderInformationChange`, which takes that service's own `lock` (`DefaultLeaderElectionService.java:256`).\n- **Confirming thread:** `confirmLeadership` takes the `DefaultLeaderElectionService` lock (`:125`). It then calls `hasLeadership`, which goes through `MultipleComponentLeaderElectionDriverAdapter.hasLeadership()` to the multi-component `lock` (`DefaultMultipleComponentLeaderElectionService.java:179`).\n\nThese are separate threads in production. For example, `ResourceManagerServiceImpl.java:267-274` confirms leadership on `ioExecutor`.\n\nOn Kubernetes the timing is realistic. One component confirming updates the shared ConfigMap, which notifies all registered components while others may still be confirming. If the two threads interleave, both block permanently, and `isLeader()`, `notLeader()` and `close()` then block too.\n\n`DefaultLeaderElectionService.start()` has the same inversion, because it registers the handler while holding its own lock (`:89-96`). Before this commit, the executor did not hold the outer lock during callbacks.\n\n**Fix:** don't call the handler while holding `lock`. Evaluate the condition first, release the lock, then call the handler. A small remaining race is acceptable because `DefaultLeaderElectionService` ignores changes when it has no confirmed leader information.\n\n### 2. `close()` can stall for 10 seconds and drop queued events (medium)\n`DefaultMultipleComponentLeaderElectionService.java:104-112`\n\n`close()` holds `lock` while `gracefulShutdown` waits up to 10 seconds for the executor. A queued information-change task now needs that same lock, so it cannot finish, and the `running` check inside the lock doesn't help. After the timeout, `shutdownNow()` discards whatever is queued behind it, including any `onRevokeLeadership` calls.\n\nThe existing test `allKnownLeaderInformationDoesNotBlock` uses a real executor and closes right after unblocking its handlers, so it can hit this stall intermittently.\n\n**Fix:** move the executor shutdown outside the lock. Fixing finding 1 alone is not enough if the condition is still evaluated under `lock`.\n\n### 3. On Kubernetes, each notification now makes a blocking API call under the lock (medium)\n`DefaultMultipleComponentLeaderElectionService.java:253`\n\n`KubernetesMultipleComponentLeaderElectionDriver.hasLeadership()` is not a cheap flag. It fetches the ConfigMap from the API server (`:123-126`). Consequences:\n\n- Every ConfigMap change triggers one request per registered component, and leadership callbacks are blocked during each request.\n- `getConfigMap` does not catch client exceptions. One thrown here escapes the task on a thread whose default handler is `FatalExitExceptionHandler`, so an API error that reaches this call could terminate the JobManager process.\n\n**Fix:** use state the service already tracks, such as `currentLeaderSessionId != null`. Capturing the session ID when the task is queued and comparing it at execution would also reject events from an earlier leadership term, which the current check lets through.\n\n### 4. The race described in the commit message is not tested (low)\n`DefaultMultipleComponentLeaderElectionServiceTest.java:127` and `:167`\n\nThe spec concerns a leader change that is *\"queued up already but not performed, yet\"*. Both new tests use a direct executor, so nothing is ever queued. They cover notifications before leadership is granted, but not a revocation between queueing and execution.\n\n**Fix:** add a test with a manually triggered executor: grant, notify, revoke, then run the queued tasks and assert that the handler was not called. A concurrent `confirmLeadership` test with a real `DefaultLeaderElectionService` would cover finding 1.\n\n**Scope creep:** none.\n\n---\n\n**Summary:** Standards has 1 finding, a judgement call about duplicated test setup. Spec has 4 findings, the worst being the potential deadlock from calling the handler while holding `lock`.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 7402,
+    "cache_read_input_tokens": 213943,
+    "cache_creation_input_tokens": 52244,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 7402,
+        "cacheReadInputTokens": 213943,
+        "cacheCreationInputTokens": 52244,
+        "webSearchRequests": 0,
+        "costUSD": 0.6088205999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1789,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 52244,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.6088205999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 57.583
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.92,
+    "matched_excerpt": "The handler callback now runs while holding the service's `lock`. This creates two opposite lock orders... If the two threads interleave, both block permanently",
+    "reasoning": "The ground truth is a deadlock introduced by FLINK-30474 in DefaultMultipleComponentLeaderElectionService, which involves leader election state and locks. The review's top finding says that the leader information change callback now runs while holding the service lock. It identifies a lock-order inversion with DefaultLeaderElectionService's lock through confirmLeadership and hasLeadership, leading to deadlock. This is the root cause: the handler is invoked under the lock in the changed code. The ground truth mentions blocking on a CompletableFuture, but the lock-based mechanism matches it.\n\nThere are five distinct items: duplicated test code, lock inversion, the close() stall, the blocking Kubernetes API call under the lock, and the untested race. The likely noise items are the duplicated test setup and the missing race test. The close() stall and the API call findings are plausible real concerns.",
+    "total_findings": 5,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 510,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 5185,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 510,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 5185,
+          "webSearchRequests": 0,
+          "costUSD": 0.0280025,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 5185,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0280025,
+      "estimated_cost_usd": null,
+      "duration_s": 3.819
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:49:17.541686+00:00"
+}

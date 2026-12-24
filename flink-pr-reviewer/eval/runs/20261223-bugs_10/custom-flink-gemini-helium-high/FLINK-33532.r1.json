@@ -1,0 +1,68 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-33532",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "d18a4bfe596fc580f8280750fa3bfa22007671d9",
+  "variant_name": "custom-flink-gemini-helium-high",
+  "variant_hash": "fc1d413bec00",
+  "skill": "custom-flink-review",
+  "model": "gemini-helium-high",
+  "repeat": 1,
+  "review_text": "### Findings\n\n#### 1. `MAJOR` — Double serialization, double compression, and double decompression on the BLOB offloading path\n- **Location:**\n  - [TaskDeploymentDescriptorFactory.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java#L465-L475) (`ShuffleDescriptorGroup.writeObject` / `readObject`)\n  - [TaskDeploymentDescriptorFactory.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java#L505-L524) (`DefaultShuffleDescriptorSerializer.trySerializeAndOffloadShuffleDescriptor`)\n  - [InputGateDeploymentDescriptor.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/InputGateDeploymentDescriptor.java#L201-L204) (`tryLoadAndDeserializeShuffleDescriptorGroup`)\n- **Failure mechanism:**\n  - When `shouldOffload(...)` is `true`, `trySerializeAndOffloadShuffleDescriptor` calls `CompressedSerializedValue.fromObject(shuffleDescriptorGroup)`. That method calls `InstantiationUtil.serializeObjectAndCompress(shuffleDescriptorGroup)` ([CompressedSerializedValue.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-core/src/main/java/org/apache/flink/util/CompressedSerializedValue.java#L35-L37), [InstantiationUtil.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-core/src/main/java/org/apache/flink/util/InstantiationUtil.java#L567-L575)), which opens an outer `DeflaterOutputStream` + `ObjectOutputStream`.\n  - Java serialization then invokes the newly added `ShuffleDescriptorGroup.writeObject`, which calls `InstantiationUtil.serializeObjectAndCompress(shuffleDescriptors)` a **second time** and writes the already-compressed `byte[]` object into the outer `ObjectOutputStream` + `DeflaterOutputStream`.\n  - On the TaskManager side, `InputGateDeploymentDescriptor.tryLoadAndDeserializeShuffleDescriptorGroup` calls `CompressedSerializedValue.fromBytes(...).deserializeValue(getClass().getClassLoader())`, which runs an outer `InflaterInputStream` + `ObjectInputStream` and triggers `ShuffleDescriptorGroup.readObject`, running a **second** `InflaterInputStream` + `ObjectInputStream` (the same double decompression also happens in [TaskDeploymentDescriptorTestUtils.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/test/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorTestUtils.java#L54-L62)).\n  - In addition, `CompressedSerializedValue.fromObject(shuffleDescriptorGroup)` still executes synchronously on the JobMaster RPC main thread during `Execution.deploy()` -> `createDeploymentDescriptor()` ([Execution.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/executiongraph/Execution.java#L575)), so large offloaded groups now pay doubled serialization/compression cost *on* the main thread, allocate extra intermediate `byte[]` buffers, and produce slightly larger BLOBs (deflate framing overhead on already-deflated bytes).\n- **Suggested fix:**\n  - Do not wrap a self-compressing `ShuffleDescriptorGroup` inside `CompressedSerializedValue.fromObject(...)`. Either:\n    1. Keep `ShuffleDescriptorGroup` as a plain POJO (no custom `writeObject`/`readObject`) and put the compress-on-serialize logic only in a dedicated wire wrapper used by `NonOffloadedRaw`, leaving the BLOB path as a single `CompressedSerializedValue` pass; or\n    2. Serialize `ShuffleDescriptorGroup` with uncompressed `SerializedValue` (not `CompressedSerializedValue`) when offloading and loading from BLOB so compression/decompression only runs once inside `writeObject`/`readObject`.\n\n#### 2. `MAJOR` — Non-offloaded `ShuffleDescriptorGroup` (and offload-failure fallback) is now re-serialized and re-compressed once per consumer instead of once per group\n- **Location:**\n  - [TaskDeploymentDescriptorFactory.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java#L465-L468) (`ShuffleDescriptorGroup.writeObject`)\n  - [TaskDeploymentDescriptorFactory.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java#L505-L524) (`trySerializeAndOffloadShuffleDescriptor`)\n  - [BlobWriter.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/blob/BlobWriter.java#L112-L125) (`offloadWithException`)\n  - [CachedShuffleDescriptors.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/CachedShuffleDescriptors.java#L82-L96)\n- **Failure mechanism:**\n  - Previously, `DefaultShuffleDescriptorSerializer` serialized and compressed `ShuffleDescriptorGroup` **once**, cached `NonOffloaded<ShuffleDescriptorGroup>` in `CachedShuffleDescriptors`, and reused that `byte[]` across all consumer RPCs sharing the `ConsumedPartitionGroup`.\n  - After this change, `CachedShuffleDescriptors` stores `NonOffloadedRaw<ShuffleDescriptorGroup>`. For every remote consumer `submitTask(deployment, rpcTimeout)` call ([Execution.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/executiongraph/Execution.java#L594)), `RemoteRpcInvocation.writeObject` ([RemoteRpcInvocation.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-rpc/flink-rpc-core/src/main/java/org/apache/flink/runtime/rpc/messages/RemoteRpcInvocation.java#L107-L112)) serializes `TaskDeploymentDescriptor` -> `NonOffloadedRaw` -> `ShuffleDescriptorGroup.writeObject`, re-running `InstantiationUtil.serializeObjectAndCompress(shuffleDescriptors)` every time.\n  - With the default `OFFLOAD_SHUFFLE_DESCRIPTORS_THRESHOLD` of `2048 * 2048` ([TaskDeploymentDescriptorFactory.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java#L83)), a stage with e.g. 2000 producers × 2000 consumers is not offloaded and now executes 2000 full Java serializations + zlib deflate passes (and temporary `byte[]` allocations) on the Pekko remote dispatcher threads instead of 1.\n  - The same regression also occurs when offloading is attempted and `blobWriter.putPermanent(...)` throws `IOException`: because `BlobWriter.offloadWithException` now returns `Optional<PermanentBlobKey>` instead of `Either<SerializedValue<T>, PermanentBlobKey>`, `trySerializeAndOffloadShuffleDescriptor` discards the `CompressedSerializedValue` it just built and falls back to `NonOffloadedRaw<>(shuffleDescriptorGroup)`, re-serializing and re-compressing for every consumer.\n- **Suggested fix:**\n  - Serialize and compress each `ShuffleDescriptorGroup` once off the main thread (e.g., asynchronously in the IO executor before submitting consumer TDDs, or via a cached `SerializedValue`/`CompressedSerializedValue` computed once on first deployment) instead of inside `writeObject` on every consumer RPC.\n  - On offload failure (`IOException`), fall back to `NonOffloaded` with the already-created serialized value rather than discarding it.\n\n#### 3. `MINOR` — `ShuffleDescriptorGroup.readObject` hardcodes `ClassLoader.getSystemClassLoader()`\n- **Location:** [TaskDeploymentDescriptorFactory.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/deployment/TaskDeploymentDescriptorFactory.java#L470-L475)\n- **Failure mechanism:**\n  - Previously, `InputGateDeploymentDescriptor` passed `getClass().getClassLoader()` to `deserializeValue(...)` for both offloaded and non-offloaded `ShuffleDescriptorGroup`s.\n  - `ShuffleDescriptorGroup.readObject` now hardcodes `ClassLoader.getSystemClassLoader()`, ignoring the caller-supplied `ClassLoader` passed into `CompressedSerializedValue.deserializeValue(getClass().getClassLoader())` (which `InstantiationUtil.deserializeObject` installs as the thread context classloader in [InstantiationUtil.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-core/src/main/java/org/apache/flink/util/InstantiationUtil.java#L534-L542)). If Flink runtime classes or pluggable `ShuffleDescriptor` implementations (loaded via TCCL in [ShuffleServiceLoader.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-d18a4bfe596f/flink-runtime/src/main/java/org/apache/flink/runtime/shuffle/ShuffleServiceLoader.java#L34)) are not on the system classloader (e.g., embedded/custom classloader setups), deserialization fails with `ClassNotFoundException`.\n- **Suggested fix:**\n  - Use `Thread.currentThread().getContextClassLoader()` (when non-null) or `getClass().getClassLoader()` instead of `ClassLoader.getSystemClassLoader()` in `ShuffleDescriptorGroup.readObject`. Note that on the non-offloaded RPC path `RemoteRpcInvocation.readObject` already sets TCCL to `ClassLoader.getSystemClassLoader()`, so using TCCL / `getClass().getClassLoader()` preserves RPC behavior while honoring caller-supplied classloaders on the offloaded path.\n",
+  "review_usage": {
+    "input_tokens": 98298,
+    "output_tokens": 20966,
+    "cache_read_input_tokens": 752564,
+    "cache_creation_input_tokens": 0,
+    "model_usage": {
+      "gemini-helium-high": {
+        "inputTokens": 98298,
+        "outputTokens": 20966,
+        "thinkingTokens": 14636,
+        "cacheReadInputTokens": 752564
+      }
+    },
+    "reported_cost_usd": null,
+    "estimated_cost_usd": null,
+    "duration_s": 100.503716
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.82,
+    "matched_excerpt": "For every remote consumer `submitTask(deployment, rpcTimeout)` call, `RemoteRpcInvocation.writeObject` serializes `TaskDeploymentDescriptor` -> `NonOffloadedRaw` -> `ShuffleDescriptorGroup.writeObject`, re-running `InstantiationUtil.serializeObjectAndCompress(shuffleDescriptors)` every time.",
+    "reasoning": "Finding 2 reaches the right code path and the core change: compression of ShuffleDescriptorGroup now happens inside Pekko/RPC serialization instead of once up front. However, it frames the consequence only as repeated CPU work and temporary allocations. It never says that the calculated or actual Akka RPC message sizes grow, or that messages could exceed the frame size limit and fail jobs, which is the bug behind the revert. Finding 1 mentions slightly larger BLOBs from double compression, but that concerns the offloaded BLOB path, not RPC message size. This makes it a related symptom in the right area without the actual failure mechanism.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 803,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 7895,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 803,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 7895,
+          "webSearchRequests": 0,
+          "costUSD": 0.0417725,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 272,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 7895,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0417725,
+      "estimated_cost_usd": null,
+      "duration_s": 5.391
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-24T10:21:42.212387+00:00"
+}

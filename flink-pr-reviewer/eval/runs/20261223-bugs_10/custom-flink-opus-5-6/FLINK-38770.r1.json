@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-38770",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "64cbcd2d4b360f03f7964edece6f3211d184fb06",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found six issues: two blocking, two major and two minor. They come from reading the code; Bash was denied, so I ran no tests or reproductions.\n\n## BLOCKING\n\n### 1. `pipeline.jobvertex-parallelism-overrides` is silently ignored for StreamGraph submissions\n**Location:** `flink-clients/.../executors/PipelineExecutorUtils.java` (`getStreamGraph`), with `flink-runtime/.../dispatcher/Dispatcher.java:588`\n\n**Mechanism**\n- The only place overrides are applied is `Dispatcher.applyParallelismOverrides`. `internalSubmitJob` calls it only `if (executionPlan instanceof JobGraph)`.\n- This commit switches the embedded (application mode), session, local and MiniCluster executors to submit a `StreamGraph`, so that branch is skipped.\n- None of the three scheduler factories applies the overrides after calling `getJobGraph(userCodeLoader)`.\n- `getStreamGraph` also drops the step in `FlinkPipelineTranslationUtil.getJobGraph` that copied `PARALLELISM_OVERRIDES` from the client configuration into the job configuration.\n\n**Impact:** A job submitted with overrides, for example by an autoscaler, runs at its original parallelism with no error or warning. The existing `DispatcherTest` coverage submits a `JobGraph`, so it does not catch this.\n\n**Fix:** Apply the overrides after the StreamGraph is converted, ideally in one conversion helper shared by all three scheduler factories. Merge cluster and job configuration as the Dispatcher does today, and copy the client option in `getStreamGraph`. Add a test that submits a `StreamGraph`.\n\n### 2. Batch job recovery after JobManager failover no longer works, because dataset IDs change\n**Location:** `flink-runtime/.../adaptivebatch/AdaptiveBatchSchedulerFactory.java:131`, with `StreamingJobGraphGenerator.java:1351`\n\n**Mechanism**\n- HA previously persisted the `JobGraph`, including its `IntermediateDataSetID`s. It now persists the `StreamGraph`, and each new JobMaster regenerates the `JobGraph`.\n- The generator creates each ID with a random `new IntermediateDataSetID()`, so the IDs differ after failover.\n- With `execution.batch.job-recovery.enabled=true`, `DefaultBatchJobRecoveryHandler.finalizeReplay` restores `JobVertexInputInfo`s keyed by the old IDs.\n- `updateTopology` then looks them up by the new IDs. `VertexInputInfoStore.get` fails its `checkNotNull`, replay fails, and `recoverFailed()` restarts the job from scratch.\n- If only source vertices were initialized, replay can succeed. The surviving partitions still don't match the new IDs, so they are treated as missing and their producers rerun.\n\n**Impact:** All finished batch work is lost on JobManager failover, which defeats the feature. `JMFailoverITCase` still submits a pre-built `JobGraph`, so it does not catch this.\n\n**Fix:** Generate dataset IDs deterministically, for example from the producing vertex's hash and the output index. Alternatively, persist the generated IDs. Extend `JMFailoverITCase` to submit a `StreamGraph`.\n\n## MAJOR\n\n### 3. User code is deserialized in the Dispatcher main thread, and a failure during recovery is fatal to the JobManager\n**Location:** `flink-runtime/.../dispatcher/JobMasterServiceLeadershipRunnerFactory.java:101-105`\n\n**Mechanism**\n- `createJobManagerRunner` is called synchronously from `Dispatcher.persistAndRunJob` and `runRecoveredJob`.\n- `deserializeUserDefinedInstances` uses the future executor for operator factories, but blocks on `FutureUtils.combineAll(...).get()`. It then deserializes the stream nodes, partitioners and `ExecutionConfig` inline.\n- A large graph or slow user `readObject` therefore stalls the Dispatcher for every job in a session cluster.\n- If deserialization throws during recovery, `runRecoveredJob` calls `onFatalError`. One bad job can then crash-loop the whole cluster, whereas scheduler-creation errors during JobMaster initialization fail only that job.\n- `classLoaderLease` is already registered at this point and is not released if deserialization throws, so failed submissions leak user classloaders.\n\n**Fix:** Move deserialization into the asynchronous JobMaster creation path (`DefaultJobMasterServiceFactory`), so failures become job initialization failures. `getCheckpointingSettings()` at line 129 must then not depend on deserialized nodes. At minimum, release the lease on failure.\n\n### 4. Checkpoint settings are now computed before `preValidate` corrects them\n**Location:** `JobMasterServiceLeadershipRunnerFactory.java:129`, `StreamGraph.getCheckpointingSettings`, `StreamGraphGenerator.java:403`\n\n**Mechanism**\n- `StreamingJobGraphGenerator.preValidate` turns off unaligned checkpoints when the effective mode is not `EXACTLY_ONCE`. Previously, settings were built after that step.\n- Now the factory calls `getCheckpointingSettings()` first, which builds and caches settings with unaligned checkpoints still enabled. The batch path does the same even earlier, during graph generation.\n- `CheckpointCoordinatorConfiguration` rejects unaligned checkpoints combined with `maxConcurrentCheckpoints > 1`.\n\n**Impact**\n- A job with `AT_LEAST_ONCE`, unaligned checkpoints enabled and max concurrent checkpoints of 2 used to run with a warning. It now fails at submission with `IllegalArgumentException`.\n- The same happens to batch jobs using the batch state backend, and to jobs with checkpointing disabled, if they inherit those two options.\n- With max concurrent checkpoints of 1, the coordinator and REST API report unaligned as enabled while the tasks have it disabled.\n\n**Fix:** In `createJobCheckpointingSettingsInternal`, compute the effective value as `cfg.isUnalignedCheckpointsEnabled() && getCheckpointingMode() == EXACTLY_ONCE`.\n\n## MINOR\n\n### 5. Submitting the same `StreamGraph` twice now fails as a duplicate job\n**Location:** `StreamGraph` constructor (`this.jobId = new JobID()`), `PipelineExecutorUtils.getStreamGraph`\n\n**Mechanism:** `StreamGraphTranslator` passes a `null` job ID, so each execution used to get a fresh one. The ID is now fixed when the graph is created. A second `env.execute(streamGraph)` on the same session cluster is rejected with `DuplicateJobSubmissionException`, whether the first run is still active or has finished. The `ClientTest` change in this commit works around the same effect.\n\n**Fix:** Assign a fresh ID per submission unless `PIPELINE_FIXED_JOB_ID` is set, or explicitly document that a `StreamGraph` can be submitted only once.\n\n### 6. `nodeToHeadOperatorCache` is no longer transient, so raw user operators can leak into the serialized graph\n**Location:** `flink-runtime/.../streaming/api/graph/StreamGraph.java:168`\n\n**Mechanism:** The cache holds `StreamOperatorFactory` instances and is filled during JobGraph generation. If a caller invokes `streamGraph.getJobGraph()` and then submits the same `StreamGraph`, the factories are Java-serialized directly, bypassing `UserDefinedObjectsHolder`. The receiving side reads the outer graph before the user classloader exists, so user classes supplied only in the job JAR cause `ClassNotFoundException`. The graph also carries redundant copies of the operators.\n\n**Fix:** Make the field `transient` and non-final again, and recreate the empty map lazily or during deserialization.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 18916,
+    "cache_read_input_tokens": 726847,
+    "cache_creation_input_tokens": 156766,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 18916,
+        "cacheReadInputTokens": 726847,
+        "cacheCreationInputTokens": 156766,
+        "webSearchRequests": 0,
+        "costUSD": 1.7778734000000003,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 8847,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 156766,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.7778734000000003,
+    "estimated_cost_usd": null,
+    "duration_s": 146.156
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "The only place overrides are applied is `Dispatcher.applyParallelismOverrides`. `internalSubmitJob` calls it only `if (executionPlan instanceof JobGraph)`.",
+    "reasoning": "Finding #1 states the ground-truth bug exactly. `pipeline.jobvertex-parallelism-overrides` is silently ignored for StreamGraph submissions because the Dispatcher applies overrides only to JobGraph instances. It also names the autoscaler impact and proposes a fix.\n\nThere are six findings in total. The other five each give a concrete mechanism: dataset IDs changing on recovery, deserialization in the Dispatcher main thread, checkpoint settings computed before `preValidate`, duplicate job IDs, and a non-transient cache. None is purely stylistic. They are unverified, since the review ran no tests. The two minor ones are the most arguably speculative or edge-case: resubmitting the same StreamGraph, and the cache leak that requires calling `getJobGraph()` before submission. I count one of these as likely noise.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 523,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 6003,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 523,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 6003,
+          "webSearchRequests": 0,
+          "costUSD": 0.0314045,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 6003,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0314045,
+      "estimated_cost_usd": null,
+      "duration_s": 4.063
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:36:35.010978+00:00"
+}

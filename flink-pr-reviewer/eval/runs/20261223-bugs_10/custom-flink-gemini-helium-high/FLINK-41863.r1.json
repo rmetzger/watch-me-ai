@@ -1,0 +1,68 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-41863",
+  "subsystem": "state-processor-api",
+  "split": "holdout",
+  "introducing_sha": "6d87fcc958a1def740991523f44c715e8e69cc0d",
+  "variant_name": "custom-flink-gemini-helium-high",
+  "variant_hash": "fc1d413bec00",
+  "skill": "custom-flink-review",
+  "model": "gemini-helium-high",
+  "repeat": 1,
+  "review_text": "### Findings\n\n1. **`MAJOR` — Real task `MemoryManager` is reused while `STATE_BACKEND` managed memory is undeclared at slot scope and hardcoded to `1.0`**\n   - **Locations:**\n     - [SavepointEnvironment.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/runtime/SavepointEnvironment.java#L149-L160) (`SavepointEnvironment` constructor)\n     - [StateBootstrapTransformation.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java#L183-L195) (`writeOperatorSubtaskStates`) and [line 246](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java#L246) (`getConfig`)\n     - [StreamOperatorContextBuilder.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/input/StreamOperatorContextBuilder.java#L129-L139) (`build`)\n   - **Concrete failure mechanism:**\n     - Replacing `stream.keyBy(this.keySelector)` with `new PartitionTransformation<>(..., new KeyGroupStreamPartitioner<>(...))` leaves `BootstrapStreamTaskRunner`'s `OneInputTransformation` without a `stateKeySelector`, so `OneInputTransformation.updateManagedMemoryStateBackendUseCase(true)` is never called and `ManagedMemoryUseCase.STATE_BACKEND` is absent from its `managedMemorySlotScopeUseCases`.\n     - As a result, `StreamingJobGraphGenerator.setManagedMemoryFractionForSlotSharingGroup` excludes `BootstrapStreamTaskRunner` from `groupSlotScopeUseCases` and assigns 100% of the slot's managed memory to any co-located `OPERATOR` or `PYTHON` consumer.\n     - However, `StateBootstrapTransformation.getConfig` still sets `ManagedMemoryUseCase.STATE_BACKEND = 1.0` on the manually constructed inner `StreamConfig`, which is never visited by `StreamingJobGraphGenerator`. When `BootstrapStreamTask` calls `AbstractStreamOperator.initializeState`, `StreamConfig.getManagedMemoryFractionOperatorUseCaseOfSlot` sees only `{STATE_BACKEND}` in `getAllManagedMemoryUseCases()`, so `ManagedMemoryUtils.convertToFractionOfSlot` returns `1.0`.\n     - The read path has the same mismatch: `StreamOperatorContextBuilder.build` passes a hardcoded `1.0` to `initializer.streamOperatorStateContext(...)`, while the enclosing reader source operator (`InputFormatSourceFunction`) does not declare `STATE_BACKEND`.\n     - Previously, `SavepointEnvironment` created a private 64 MB `MemoryManager`, so reserving `1.0` was isolated. Now that it returns the enclosing task's real `MemoryManager`, `RocksDBSharedResourcesFactory.SLOT_SHARED_MANAGED` (and `ForStSharedResourcesFactory`) calls `getSharedMemoryResourceForManagedMemory(..., 1.0)`, computing `computeMemorySize(1.0)` = 100% of the slot's managed memory and calling `reserveMemory(...)`.\n     - Whenever a `SavepointWriter` or `SavepointReader` job using a managed-memory state backend shares a slot with another managed-memory consumer (e.g., `OPERATOR`/`PYTHON`, or another `STATE_BACKEND` consumer combined with `OPERATOR`/`PYTHON`):\n       - If the co-located consumer reserves managed memory first, `BootstrapStreamTask` / `KeyedStateInputFormat` throws `MemoryAllocationException: Could not created the shared memory resource of size <size>. Not enough memory left to reserve from the slot's managed memory.`\n       - If `BootstrapStreamTask` / `KeyedStateInputFormat` initializes first, it reserves 100% of the slot's managed memory and starves/fails the co-located consumer (or sizes the shared RocksDB cache to 100% of the slot instead of the `STATE_BACKEND` share).\n   - **Suggested fix:**\n     - Keep `BootstrapStreamTaskRunner` unkeyed (so it does not instantiate an unused keyed state backend), but explicitly declare `subtaskStates.getTransformation().declareManagedMemoryUseCaseAtSlotScope(ManagedMemoryUseCase.STATE_BACKEND)` so slot sharing accounts for it.\n     - Instead of hardcoding `1.0` in `StateBootstrapTransformation.getConfig` and `StreamOperatorContextBuilder.build`, pass the slot-level `STATE_BACKEND` fraction computed by `StreamingJobGraphGenerator` on the enclosing operator's `StreamConfig` (e.g., expose it from `BootstrapStreamTaskRunner` / `StreamingRuntimeContext`), and likewise declare `ManagedMemoryUseCase.STATE_BACKEND` at slot scope on the `SavepointReader` source transformation.\n\n2. **`MINOR` — `keySelector` is no longer closure-cleaned after removing `stream.keyBy(this.keySelector)`**\n   - **Location:** [StateBootstrapTransformation.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-libraries/flink-state-processing-api/src/main/java/org/apache/flink/state/api/StateBootstrapTransformation.java#L177-L195) (`writeOperatorSubtaskStates`)\n   - **Concrete failure mechanism:**\n     - Previously, `stream.keyBy(this.keySelector)` invoked `DataStream.keyBy` ([DataStream.java#L274-L277](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-runtime/src/main/java/org/apache/flink/streaming/api/datastream/DataStream.java#L274-L277)), which calls `getExecutionEnvironment().clean(key)` (`ClosureCleaner.clean` + `ClosureCleaner.ensureSerializable`).\n     - Neither `OneInputStateTransformation.keyBy`, `KeyedStateTransformation`, nor `StateBootstrapTransformation` calls `clean(keySelector)` (unlike `operator` at line 175).\n     - Passing a non-static anonymous `KeySelector` or lambda with an unused enclosing `this` reference from a non-serializable class previously succeeded via `stream.keyBy(this.keySelector)`, and now fails during serialization in `new KeyGroupStreamPartitioner<>(this.keySelector, localMaxParallelism)` (and in `config.setStatePartitioner(0, keySelector)` / `config.serializeAllConfigs()`).\n   - **Suggested fix:**\n     - Clean `keySelector` via `stream.getExecutionEnvironment().clean(this.keySelector)` before `getConfig(...)` (or when constructing `KeyedStateTransformation` / `StateBootstrapTransformation`) and pass the cleaned selector to both `config.setStatePartitioner(0, ...)` and `KeyGroupStreamPartitioner`.\n\n### Notes\n- Reusing the enclosing task's `IOManager`, `SharedResources`, and `TaskManagerRuntimeInfo` (and deleting `SavepointTaskManagerRuntimeInfo`) looks sound: `StreamTask.cleanUp` and `EmbeddedRocksDBStateBackend` do not close the shared `IOManager`, and `SharedResources` uses ref-counted `leaseHolder`s.\n- `KeyGroupStreamPartitioner`'s `maxParallelism` is still updated at runtime by `StreamTask` (`ConfigurableStreamPartitioner.configure(numKeyGroups)` using `bufferWriter.getNumTargetKeyGroups()`).\n- Removing `stateKeySelector` from `BootstrapStreamTaskRunner` also disables `BatchExecutionUtils.applyBatchExecutionSettings` in `BATCH` mode, but `KeyedStateBootstrapOperator` does not require sorted inputs.\n- [SavepointEnvironmentTest.java](file:///Users/robert/Projects/flink-workdir/watch-me-ai/flink-pr-reviewer/.cache/worktrees/wt-6d87fcc958a1/flink-libraries/flink-state-processing-api/src/test/java/org/apache/flink/state/api/runtime/SavepointEnvironmentTest.java) cleanly verifies resource reuse and the `StreamingRuntimeContext` precondition.\n",
+  "review_usage": {
+    "input_tokens": 139332,
+    "output_tokens": 36237,
+    "cache_read_input_tokens": 1922549,
+    "cache_creation_input_tokens": 0,
+    "model_usage": {
+      "gemini-helium-high": {
+        "inputTokens": 139332,
+        "outputTokens": 36237,
+        "thinkingTokens": 26406,
+        "cacheReadInputTokens": 1922549
+      }
+    },
+    "reported_cost_usd": null,
+    "estimated_cost_usd": null,
+    "duration_s": 198.599638
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "Real task `MemoryManager` is reused while `STATE_BACKEND` managed memory is undeclared at slot scope and hardcoded to `1.0`",
+    "reasoning": "Finding 1 identifies the same root cause as the ground truth. The real task MemoryManager is now used, both the bootstrap writer and keyed reader request fraction 1.0, and STATE_BACKEND managed memory is never declared in the job graph. It also describes the allocation failure when another managed-memory consumer shares the slot, covering both the read and write paths. It does not mention that the writer's failure stays inside the nested task and can hang the job or write a savepoint missing state, but the core bug is fully identified. The second finding, about the lost closure cleaning of keySelector, is a concrete and plausible behavioural regression, so it is not counted as noise. The notes are non-actionable.",
+    "total_findings": 2,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 630,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 6733,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 630,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 6733,
+          "webSearchRequests": 0,
+          "costUSD": 0.0353945,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 174,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 6733,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0353945,
+      "estimated_cost_usd": null,
+      "duration_s": 4.559
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:18:01.585310+00:00"
+}

@@ -1,0 +1,78 @@
+{
+  "eval_set": "bugs_10",
+  "sample_id": "FLINK-41863",
+  "subsystem": "state-processor-api",
+  "split": "holdout",
+  "introducing_sha": "6d87fcc958a1def740991523f44c715e8e69cc0d",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found two MAJOR issues. Both come from reading the code; I didn't run any tests or reproduce the failures.\n\n### 1. MAJOR: the savepoint reader now claims 100% of the slot's managed memory without declaring it\n\n**Location:** `SavepointEnvironment.java`, constructor (`this.memoryManager = streamingRuntimeContext.getMemoryManager()`), used from `StreamOperatorContextBuilder.build()`\n\n**Mechanism**\n- `StreamOperatorContextBuilder.build()` still passes a hard-coded managed memory fraction of `1.0` to `streamOperatorStateContext(...)`. That was harmless while each environment had its own private 64 MB `MemoryManager`. It now means all of the real slot's managed memory.\n- The commit removes the over-claim on the write path by avoiding `keyBy`. Nothing equivalent was done for the read path.\n- Nothing in the state-processor module declares a `STATE_BACKEND` use case on the read source. `StreamingJobGraphGenerator` therefore doesn't know about the reader, and gives the full slot to any other declared consumer.\n\n**Failing scenario**\n1. Run a batch SQL query over a keyed-state savepoint table with `state.backend.type: rocksdb` and default managed RocksDB memory. Use a two-phase `GROUP BY`, so that a local hash aggregate is chained to the scan.\n2. The hash aggregate is the only declared consumer, so it is sized for the whole slot.\n3. When it opens, `AbstractBytesHashMap` calls `initBucketSegments`, and `LazyMemorySegmentPool` allocates pages from the slot's `MemoryManager`.\n4. `KeyedStateInputFormat.open()` then runs when the source reads its first split. RocksDB calls `getSharedMemoryResourceForManagedMemory(..., 1.0)`, which tries to reserve the full slot.\n5. The reservation fails with \"Not enough memory left to reserve from the slot's managed memory\", surfaced as `Failed to restore state backend`.\n\nThe same conflict applies to other `OPERATOR` or `PYTHON` memory consumers sharing the slot with a RocksDB reader. If the reader reserves first, the other operator's allocation fails instead. Before this commit these jobs didn't compete for memory.\n\n**Suggested fix**\n- Declare `ManagedMemoryUseCase.STATE_BACKEND` at slot scope on the keyed read source transformations.\n- Pass the resulting slot fraction to `StreamOperatorContextBuilder` instead of `1.0`.\n- `StateBootstrapTransformation.getConfig()` also hard-codes `1.0`, now against the real slot. The keyed bootstrap runner should declare its use the same way.\n- Add a test that combines a RocksDB read with a managed-memory operator in the same slot.\n\n### 2. MAJOR: replacing `keyBy` drops key-type validation, so unstable keys are now accepted\n\n**Location:** `StateBootstrapTransformation.java`, `writeOperatorSubtaskStates`\n\n**Mechanism**\n- `stream.keyBy(keySelector)` built a `KeyedStream`, whose constructor calls `validateKeyType`. That rejects arrays, enums, and POJOs that don't override `hashCode()`, throwing `InvalidProgramException`.\n- The new code builds the `PartitionTransformation` directly and skips that check. `OneInputStateTransformation.keyBy` and `KeyedStateTransformation` don't validate the key type either.\n\n**Failing scenario**\n- Take `OperatorTransformation.bootstrapWith(stream).keyBy(r -> r.enumField).transform(...)`, or the same with a `byte[]` key. This used to fail when the job was built.\n- Key groups come from `key.hashCode()` in `KeyGroupRangeAssignment.assignToKeyGroup`, which is identity-based for these types.\n- **Parallelism above 1:** the partitioner and the nested keyed backend can compute different key groups for the same record. `InternalKeyContextImpl.setCurrentKeyGroupIndex` then throws an illegal key group exception at runtime.\n- **Parallelism 1:** every key group is in range, so the savepoint is written successfully with keys in arbitrary key groups. After a restore in another JVM, lookups for those keys can silently miss their state.\n\n**Suggested fix**\n- Run the same validation on `keyType` before creating the partition transformation. For example, extract `KeyedStream.validateKeyType` into a shared internal utility.\n- Alternatively, construct a `KeyedStream` for validation and use only its partition transformation for the runner.\n- Add a test that enum and array keys are still rejected.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 14917,
+    "cache_read_input_tokens": 414247,
+    "cache_creation_input_tokens": 98110,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 14917,
+        "cacheReadInputTokens": 414247,
+        "cacheCreationInputTokens": 98110,
+        "webSearchRequests": 0,
+        "costUSD": 1.1661254,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5707,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 98110,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.1661254,
+    "estimated_cost_usd": null,
+    "duration_s": 119.65
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.93,
+    "matched_excerpt": "`StreamOperatorContextBuilder.build()` still passes a hard-coded managed memory fraction of `1.0` ... Nothing in the state-processor module declares a `STATE_BACKEND` use case on the read source.",
+    "reasoning": "Finding 1 names the root cause. The reader claims fraction 1.0 of the slot's real managed memory without declaring it in the job graph, so another managed-memory consumer in the same slot gets a MemoryReservationException-type failure. It also notes that the bootstrap writer hard-codes 1.0 and should declare its use the same way.\n\nThe coverage of the writer is weaker. The review says the commit removed the writer's over-claim by avoiding keyBy, and it does not mention the nested-task hang or a savepoint missing state. The core mechanism is still clearly identified.\n\nFinding 2, about lost key-type validation after replacing keyBy, is unrelated to this bug. It is concrete and plausibly a real defect, so it is not counted as noise.",
+    "total_findings": 2,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 650,
+      "cache_read_input_tokens": 21585,
+      "cache_creation_input_tokens": 4862,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 650,
+          "cacheReadInputTokens": 21585,
+          "cacheCreationInputTokens": 4862,
+          "webSearchRequests": 0,
+          "costUSD": 0.0281105,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 149,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4862,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0281105,
+      "estimated_cost_usd": null,
+      "duration_s": 5.044
+    }
+  },
+  "error": null,
+  "timestamp": "2026-12-23T16:18:09.333138+00:00"
+}
