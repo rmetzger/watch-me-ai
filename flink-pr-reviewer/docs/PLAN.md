@@ -617,6 +617,9 @@ step is a variant measured against the smoke set.
       - Dev (79 bugs): 62.0% recall (49C/11P/19M)
       - `bugs_10` subset under isolated checkouts: 80.0% recall (8C/2P/0M),
         matching the earlier run
+- [ ] Finish 100-bug run with `custom-flink-opus-5-6` (`eval/runs/20261224-bugs_100-opus/`,
+      18/100 cached at 72.2% recall / 0.4 noise / `$0.878`/rev; resume command and
+      `dev`-split failure analysis for skill iteration in `eval/HANDOFF.md`)
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`

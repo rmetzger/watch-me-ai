@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-40264",
+  "subsystem": "format/avro",
+  "split": "dev",
+  "introducing_sha": "533ead6ae946cbc77525d276b6dea965d390181a",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I reviewed the diff and traced each path in the source. I didn't compile anything or run any tests. The default (legacy) path is mostly unchanged. The new `timestamp_mapping.legacy=false` mode corrupts microsecond values and is only partly wired through.\n\n## BLOCKING\n\n### 1. `TIMESTAMP(4..6)` / `TIMESTAMP_LTZ(4..6)` values are wrong by a factor of 1000\n**Files:** `RowDataToAvroConverters.java:158-198`, `AvroToRowDataConverters.java:130-137` and `convertToTimestamp`, `AvroSchemaConverter.java` (new `*Micros` branches)\n\nWith the new mapping, `convertToSchema` emits `timestamp-micros` or `local-timestamp-micros` for precision 4–6. Neither converter handles micros:\n\n- **Write:** every branch returns `toEpochMilli()`, so a millisecond count is stored in a field declared as micros. Other Avro readers see an instant near 1970, and the sub-millisecond digits are lost.\n- **Read:** `AvroDeserializationSchema` builds a plain `new GenericData(cl)` with no logical-type conversions, so the value arrives as a `Long`. `convertToTimestamp` always passes it to `fromEpochMillis`, so valid external micros data is read 1000× too large.\n\nA Flink-to-Flink round trip hides this because both sides make the same mistake. `testTimestampTypeNewMapping` also locks it in: the input is `1970-01-01T00:00:00.123456`, but the test expects `1970-01-01T00:02:03.456`, which is 123456 read as milliseconds.\n\n**Fix:**\n- On write, choose the unit from the field's Avro logical type (or the Flink precision) and emit epoch micros where needed.\n- On read, pass the precision or unit into the converter and build `TimestampData` from micros, using `floorDiv`/`floorMod` for pre-epoch values. The `Instant` branch should also keep its nanos.\n- Correct the test expectation to `1970-01-01T00:00:00.123456`.\n\n## MAJOR\n\n### 2. The filesystem format only uses the option for the file header\n**File:** `AvroFileFormatFactory.java:69-72, 154, 167, 218-219`\n\n- **Sink:** `createWriter` uses the flag, but `RowDataAvroWriterFactory.create()` calls the legacy `createConverter(rowType)` and `convertToSchema(rowType)`.\n- **Source:** `createDecodingFormat` ignores `formatOptions`, and `AvroGenericRecordBulkFormat` uses the legacy schema and converter.\n\nWith `'avro.timestamp_mapping.legacy'='false'`, a filesystem table with a `TIMESTAMP_LTZ` column still throws `UnsupportedOperationException` on both read and write. A `TIMESTAMP(6)` column still throws `IllegalArgumentException`. The option is accepted but doesn't enable the types it was added for.\n\n**Fix:** store the flag in both the writer factory and the bulk format, and pass it to all four calls.\n\n### 3. The flag is dropped for `ARRAY`, `MAP` and `MULTISET` elements in schema conversion\n**File:** `AvroSchemaConverter.java:568-570, 576`\n\nBoth recursive calls use the two-argument `convertToSchema(type, rowName)`, which resets the flag to `true`. With the new mapping:\n\n- `ARRAY<TIMESTAMP_LTZ(3)>` and `MAP<STRING, TIMESTAMP_LTZ(3)>` throw \"Unsupported to derive Schema\".\n- `ARRAY<TIMESTAMP(6)>` throws the legacy precision error.\n- `ARRAY<TIMESTAMP(3)>` silently gets `timestamp-millis`, while a top-level `TIMESTAMP(3)` gets `local-timestamp-millis`. The schema is inconsistent and semantically wrong.\n\n**Fix:** pass `legacyTimestampMapping` in both calls.\n\n### 4. The flag is dropped for nested `ROW` when deserializing\n**File:** `AvroToRowDataConverters.java:149`\n\n`case ROW` calls `createRowConverter((RowType) type)`, which defaults to legacy. For `ROW<ts TIMESTAMP_LTZ(3)>` with the new mapping, schema creation and serialization work. Creating the deserializer throws `Unsupported type: TIMESTAMP_LTZ(3)`, so Flink can write data it can't read back.\n\n**Fix:** `createRowConverter((RowType) type, legacyTimestampMapping)`.\n\n### 5. `convertToTypeInfo(Class, boolean)` ignores its argument\n**File:** `AvroSchemaConverter.java`, `convertToTypeInfo(Class<T>, boolean)`\n\nThe method ends with `convertToTypeInfo(schema, true)`. Calling it with `false` returns `SQL_TIMESTAMP`/`LONG` instead of `INSTANT`/`LOCAL_DATE_TIME`. The `String` overload handles the flag correctly, so the two disagree for the same schema.\n\n**Fix:** pass `legacyTimestampMapping`. Add a test for the class overload, since the new tests only cover the string one.\n\n## MINOR\n\n### 6. `deserialize` now throws `RuntimeException` instead of `IOException`\n**File:** `AvroRowDeserializationSchema.java`, `deserialize(byte[], boolean)`\n\nThis changes the default path of a `@PublicEvolving` class and has nothing to do with timestamp mapping. The method still declares `throws IOException`, but callers that catch `IOException` to skip corrupt records will now fail on them.\n\n**Fix:** restore `throw new IOException(\"Failed to deserialize Avro record.\", e)`.\n\n### 7. The new timestamp tests in `AvroRowDeSerializationSchemaTest` don't run\n**File:** `AvroRowDeSerializationSchemaTest.java`\n\nThe import changed from `org.junit.jupiter.api.Test` to JUnit 4's `org.junit.Test`. Jupiter ignores that annotation, and the Vintage engine only picks up public classes, while this one is package-private. As a result, the three `@Test` timestamp tests are silently skipped. `testTimestampSerializeDeserializeLegacyMapping` has no annotation at all.\n\nThey would also fail if enabled:\n- The \"Generic\" and \"Class\" `NewMapping` tests call `serialize(testData.f3)` without `false`, which hits the \"Unsupported local timestamp type.\" exception.\n- The legacy test expects that text as the top-level message, but it is wrapped in \"Failed to serialize row.\"\n\n**Fix:** restore the Jupiter import, annotate the legacy test, pass `false` in the new-mapping tests, and assert on the root cause.\n\n### 8. The option description is inaccurate\n**File:** `AvroFormatOptions.java`, `AVRO_TIMESTAMP_LEGACY_MAPPING`\n\nIt says legacy behavior mapped both `TIMESTAMP` and `TIMESTAMP_LTZ` to Avro timestamp. In these converters, legacy mode rejects `TIMESTAMP_LTZ` with `UnsupportedOperationException`, both before and after this commit. The option and the new type mappings are also missing from `docs/content/docs/connectors/table/formats/avro.md`.\n\n**Fix:** state that `TIMESTAMP_LTZ` is only supported when the option is `false`, and document the option and mappings.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 6346,
+    "cache_read_input_tokens": 268394,
+    "cache_creation_input_tokens": 79907,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 6346,
+        "cacheReadInputTokens": 268394,
+        "cacheCreationInputTokens": 79907,
+        "webSearchRequests": 0,
+        "costUSD": 0.8198868,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1499,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 79907,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.8198868,
+    "estimated_cost_usd": null,
+    "duration_s": 49.928
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`case ROW` calls `createRowConverter((RowType) type)`, which defaults to legacy. For `ROW<ts TIMESTAMP_LTZ(3)>` with the new mapping, schema creation and serialization work. Creating the deserializer throws `Unsupported type: TIMESTAMP_LTZ(3)`",
+    "reasoning": "Finding #4 names the exact root cause. The nested ROW case in AvroToRowDataConverters calls the single-argument createRowConverter, which defaults legacyTimestampMapping to true. It also describes the resulting UnsupportedOperationException on nested TIMESTAMP_LTZ and gives the correct fix of passing the flag through.\n\nThere are 8 distinct findings. Findings 1–5 and 7 describe concrete functional or test defects. Finding 6, the exception type change, is a plausible real compatibility regression. Finding 8, on the option description and missing docs, is a minor documentation nit and is the one counted as noise. These other findings were not verified against the source.",
+    "total_findings": 8,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 513,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3723,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 513,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3723,
+          "webSearchRequests": 0,
+          "costUSD": 0.0203041,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3723,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0203041,
+      "estimated_cost_usd": null,
+      "duration_s": 3.726
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "c6fceb27a94a",
+  "scoring_hash": "2dd5379d36c4",
+  "timestamp": "2026-12-24T12:11:19.702297+00:00"
+}
