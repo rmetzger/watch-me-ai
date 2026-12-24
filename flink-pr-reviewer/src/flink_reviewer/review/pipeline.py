@@ -13,7 +13,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -46,16 +46,21 @@ class ReviewSkippedError(RuntimeError):
 
 
 @contextmanager
-def review_lock(cache_dir: Path) -> Iterator[None]:
-    """One review at a time per cache directory: reviews share one worktree, so
-    the worker and a manual `flink-reviewer review` must not overlap."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    with (cache_dir / "review.lock").open("w") as lock:
+def file_lock(path: Path) -> Iterator[None]:
+    """Exclusive lock between processes on this machine while the block runs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def review_lock(cache_dir: Path) -> AbstractContextManager[None]:
+    """One review at a time per cache directory: reviews share one worktree, so
+    the worker and a manual `flink-reviewer review` must not overlap."""
+    return file_lock(cache_dir / "review.lock")
 
 
 def review_path(config: Config, number: int, head_sha: str) -> Path:

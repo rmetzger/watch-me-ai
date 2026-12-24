@@ -7,12 +7,15 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
 from flink_reviewer import __version__
 from flink_reviewer.config import Config, load_config, project_root
+
+if TYPE_CHECKING:
+    from flink_reviewer.review.schema import Review
 
 app = typer.Typer(
     help="Agentic reviewer for Apache Flink pull requests.",
@@ -199,8 +202,7 @@ def post(
     """Show a stored review as a GitHub review, and post it with --yes (D21)."""
     import json
 
-    from flink_reviewer.fetch.github import GitHubClient, github_token, load_snapshot
-    from flink_reviewer.fetch.http import HttpClient, HttpError, RateLimitedError
+    from flink_reviewer.fetch.mirror import GitError
     from flink_reviewer.render.github import (
         GITHUB_DIFF_CONTEXT,
         github_anchors,
@@ -208,6 +210,7 @@ def post(
         review_request,
     )
     from flink_reviewer.review.diff import parse_diff
+    from flink_reviewer.review.pipeline import file_lock
 
     cfg = load_config(config)
     number = _pr_numbers([pr], cfg)[0]
@@ -217,7 +220,15 @@ def post(
         raise typer.Exit(1)
     review = stored[0]
 
-    diff = _mirror(cfg).diff(review.base_sha, review.head_sha, GITHUB_DIFF_CONTEXT)
+    mirror = _mirror(cfg)
+    try:
+        # Reviews come with the repo, the mirror doesn't: on another machine it
+        # may be missing or lack the reviewed commit (its base is an ancestor).
+        mirror.ensure_pr(number, review.head_sha)
+        diff = mirror.diff(review.base_sha, review.head_sha, GITHUB_DIFF_CONTEXT)
+    except GitError as e:
+        typer.echo(f"#{number}: can't diff the reviewed commit: {e}")
+        raise typer.Exit(1) from e
     request = review_request(
         review,
         github_anchors(parse_diff(diff)),
@@ -227,13 +238,24 @@ def post(
     typer.echo(preview(review, request))
 
     record = cfg.paths.data_dir / "prs" / str(number) / f"posted-{review.head_sha[:12]}.json"
-    if record.exists() and not force:
-        posted = json.loads(record.read_text())
-        typer.echo(f"Already posted: {posted['html_url']} (use --force to post again)")
-        raise typer.Exit(1)
-    if not yes:
-        typer.echo("Nothing posted. Run again with --yes to post this review.")
-        return
+    # Check, post and record under one lock, so that two `post --yes` running
+    # at the same time can't both pass the check.
+    with file_lock(cfg.paths.cache_dir / "post.lock"):
+        if record.exists() and not force:
+            posted = json.loads(record.read_text())
+            typer.echo(f"Already posted: {posted['html_url']} (use --force to post again)")
+            raise typer.Exit(1)
+        if not yes:
+            typer.echo("Nothing posted. Run again with --yes to post this review.")
+            return
+        response = _send_review(cfg, review, number, request)
+        _record_post(cfg, record, review, number, request, response)
+    typer.echo(f"#{number}: posted {response['html_url']}")
+
+
+def _send_review(cfg: Config, review: Review, number: int, request: dict) -> dict:
+    from flink_reviewer.fetch.github import GitHubClient, github_token, load_snapshot
+    from flink_reviewer.fetch.http import HttpClient, HttpError, RateLimitedError
 
     snapshot = load_snapshot(cfg.paths.data_dir, number)
     if snapshot and snapshot["pr"]["head_sha"] != review.head_sha:
@@ -247,7 +269,7 @@ def post(
         raise typer.Exit(1)
     http = HttpClient(cfg.fair_use, cfg.paths.cache_dir)
     try:
-        response = GitHubClient(http, token).post(
+        return GitHubClient(http, token).post(
             f"/repos/{review.repo}/pulls/{number}/reviews", request
         )
     except (HttpError, RateLimitedError) as e:
@@ -255,6 +277,13 @@ def post(
         raise typer.Exit(1) from e
     finally:
         http.close()
+
+
+def _record_post(
+    cfg: Config, record: Path, review: Review, number: int, request: dict, response: dict
+) -> None:
+    import json
+
     posted_at = datetime.now(UTC).isoformat(timespec="seconds")
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(
@@ -283,7 +312,6 @@ def post(
             "inline_comments": len(request["comments"]),
         }
         f.write(json.dumps(entry) + "\n")
-    typer.echo(f"#{number}: posted {response['html_url']}")
 
 
 @app.command("web")
@@ -385,7 +413,7 @@ def _with_review_overrides(cfg: Config, skill: Path | None, model: str | None) -
     return cfg.model_copy(update={"review": review, "models": models})
 
 
-def _stored_reviews(cfg: Config, number: int, sha: str | None) -> list:
+def _stored_reviews(cfg: Config, number: int, sha: str | None) -> list[Review]:
     """Stored reviews of a PR, newest first, optionally only those at ``sha``."""
     from flink_reviewer.review.schema import Review
 

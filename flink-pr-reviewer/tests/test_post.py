@@ -1,7 +1,9 @@
 """`flink-reviewer post`: the GitHub review request, the preview, and posting."""
 
+import fcntl
 import json
 
+import pytest
 from typer.testing import CliRunner
 
 from flink_reviewer.cli import app
@@ -89,11 +91,12 @@ def test_preview_shows_the_body_and_each_comment_with_its_excerpt() -> None:
     assert not request["body"].startswith("\n")
 
 
-def setup_pr(config: Config, upstream) -> Review:
+def setup_pr(config: Config, upstream, *, with_mirror: bool = True) -> Review:
     repo, base, head = upstream
-    mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
-    mirror.ensure()
-    mirror.ensure_pr(5, head)
+    if with_mirror:
+        mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
+        mirror.ensure()
+        mirror.ensure_pr(5, head)
     review = make_review(head=head, base=base)
     path = config.paths.reviews_dir / "5" / f"{head[:12]}.json"
     path.parent.mkdir(parents=True)
@@ -117,6 +120,10 @@ def test_post_with_yes_posts_once(config: Config, upstream, monkeypatch) -> None
     sent = []
 
     def fake_post(_self, path, body):
+        # A second `post --yes` would wait here instead of posting again.
+        lock_file = config.paths.cache_dir / "post.lock"
+        with lock_file.open("w") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         sent.append((path, body))
         return {"id": 9, "html_url": "https://github.com/apache/flink/pull/5#review-9"}
 
@@ -136,3 +143,20 @@ def test_post_with_yes_posts_once(config: Config, upstream, monkeypatch) -> None
     again = runner.invoke(app, ["post", "5", "--yes"])
     assert again.exit_code == 1 and "Already posted" in again.output
     assert len(sent) == 1
+
+
+def test_post_fetches_the_reviewed_commit_into_a_missing_mirror(
+    config: Config, upstream, monkeypatch
+) -> None:
+    """Reviews are committed, the mirror is a local cache: a fresh checkout has
+    the review but no mirror."""
+    repo, _, _ = upstream
+    setup_pr(config, upstream, with_mirror=False)
+    home = config.paths.cache_dir.parent
+    (home / "config" / "local.toml").write_text(f'[upstream]\ngit_url = "{repo}"\n')
+
+    result = runner.invoke(app, ["post", "5"])
+
+    assert result.exit_code == 0, result.output
+    assert "Breaks callers." in result.output
+    assert (config.paths.cache_dir / "flink.git" / "HEAD").is_file()
