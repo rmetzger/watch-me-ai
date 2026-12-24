@@ -1,0 +1,336 @@
+{
+  "schema_version": 1,
+  "repo": "apache/flink",
+  "pr": 30445,
+  "title": "[FLINK-42078][table-planner] Preserve grouping sets when decorrelating a subquery aggregate",
+  "base_sha": "5824b182b56f254e9f6b3eeb2941d8282cef9e6a",
+  "head_sha": "17a4b56c5af366ec957106e8a76f8cfa809ec783",
+  "verdict": "REQUEST_CHANGES",
+  "risk": "medium",
+  "risk_reason": "The change only affects planning of correlated subqueries over aggregates with grouping sets; plain GROUP BY keeps its old path. A bug there causes planning failures or silently wrong results, and the new tests check only early plans, not execution.",
+  "summary": "The PR makes `SubQueryDecorrelator` keep ROLLUP / CUBE / GROUPING SETS when it rebuilds a subquery aggregate. It adds the correlated keys to every grouping set and copies a correlated column that is itself a group key.\n\nThe direction is right, and the mapping of the grouping sets is sound at the point where the aggregate is created. The **key copy** does not work end to end yet, for two independent reasons (details inline):\n\n1. `FlinkAggregateProjectMergeRule` collapses the copy back into the original key in the logical phase and produces duplicate grouping sets. The PR's own `y.c = x.a ... GROUP BY ROLLUP (c)` query should then fail to plan.\n2. The copy shifts the aggregate outputs, but correlated predicates above the aggregate (`t.cnt = x.b`) are not re-indexed and now read the key copy.\n\n**Test coverage:** `SubQueryTestBase` stops before `DEFAULT_REWRITE`, so the new plan tests cannot see the first problem. Two of the four new tests (`...WithCorrelatedFilter` and `...WithConstantKey`) use a non-equality correlation. `SubQueryDecorrelator` rejects that, and `RelDecorrelator` handles those queries instead, as the value-generator join in the expected plans shows. The new handling of constant keys and of correlated columns that are not group keys is therefore untested. Please add equality-correlated variants and at least one ITCase that executes these queries.\n\n**Existing gaps, not blocking, possible follow-ups:**\n- `RelDecorrelator` still omits constant keys and reuses correlated group keys when grouping sets are present, so the same query shapes with a non-equality correlation can stay wrong.\n- An equality on an expression, such as `MOD(y.c, 2) = x.a`, adds the raw column `y.c` to the grouping, which splits groups and subtotals. This also affects plain GROUP BY.\n\nI reviewed this by reading the code and did not run any queries. The strict-ordering check in Calcite's `Aggregate` is from my knowledge of the library.",
+  "comments": [
+    {
+      "path": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SubQueryDecorrelator.java",
+      "line": 642,
+      "side": "RIGHT",
+      "severity": "blocking",
+      "category": "correctness",
+      "body": "The copied key does not survive the logical phase. For the query in `testExistsOverRollupAggregateWithCorrelatedGroupKey`, this creates `Aggregate(group=[{0, 1}], groups=[[{0, 1}, {1}]])` over `Project(c=[$0], c1=[$0])`.\n\n`FlinkAggregateProjectMergeRule` (in `LOGICAL_RULES` for both batch and streaming) then maps both keys to input column 0. It permutes and sorts the grouping sets without checking for this (`FlinkAggregateProjectMergeRule.java:109-124`), so the result is `group={0}, groups=[{0}, {0}]`. Calcite requires strictly ordered grouping sets (`Group.induce` throws `must be sorted`), so planning should fail. If the duplicates were accepted, `c` would never be NULL in the subtotal row and the result would be wrong.\n\nThis affects any subquery with an equality correlation on a ROLLUP/CUBE key that is missing from some set. For example, the same query with `t.cnt > 1` planned before this change. The new plan test does not show it because `SubQueryTestBase` removes all programs from `DEFAULT_REWRITE` on.\n\nSuggested fix: skip the merge in `FlinkAggregateProjectMergeRule.newApply` when it would collapse keys of a non-simple aggregate:\n\n```java\nif (aggregate.getGroupType() != Aggregate.Group.SIMPLE\n        && newGroupSet.cardinality() != aggregate.getGroupCount()) {\n    return null;\n}\n```\n\nPlease also add an ITCase, or a plan test with the full optimizer, for this query.",
+      "confidence": 0.88,
+      "excerpt": "                         newPos++;\n+                    } else if (rel.getGroupType() != Aggregate.Group.SIMPLE\n+                            && isGroupKeyMissingFromSomeGroupSet(rel, frame, index)) {\n+                        projects.add(newPos, RexInputRef.of2(index, newInputOutput));\n+                        corCopyOutputs.put(index, newPos);\n+                        newPos++;\n                     }"
+    },
+    {
+      "path": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SubQueryDecorrelator.java",
+      "line": 644,
+      "side": "RIGHT",
+      "severity": "blocking",
+      "category": "correctness",
+      "body": "Inserting the copy shifts the aggregate outputs by one, but a correlated predicate above the aggregate is not re-indexed. Example:\n\n```sql\nSELECT * FROM x WHERE EXISTS (\n  SELECT 1 FROM (SELECT c, COUNT(*) AS cnt FROM y WHERE y.c = x.a GROUP BY ROLLUP (c)) t\n  WHERE t.cnt = x.b)\n```\n\nThe aggregate output changes from `(c, cnt)` to `(c, c1, cnt)`. In `decorrelateRel(LogicalFilter)`, only `remainingCondition` is remapped through `frame.oldToNewOutputs`. The `corConditions` keep their old indices, so `$1 = $cor0.b` now compares the key copy `c1` with `x.b`. With `x = (1, 2)` and two rows with `c = 1` in `y`, the join condition becomes `c1 = 2 AND c1 = 1`, and the row is silently lost. NOT EXISTS returns it by mistake.\n\nBefore this change no column was inserted when the correlated column was already a group key, so `$1` was still `cnt` and this query worked. The planning failure from the other comment currently hides this, but it will show up once that is fixed.\n\nSuggested fix: in `decorrelateRel(LogicalFilter)`, remap each entry of `corConditions` with `adjustInputRefs(c, frame.oldToNewOutputs, frame.r.getRowType())` before adding `frame.c`, which already uses the new indices. This also fixes the existing variant where the correlated column is not a group key (`WHERE y.d = x.a GROUP BY c`). Please add a test with a correlated predicate on the aggregate result.",
+      "confidence": 0.9,
+      "excerpt": "+                            && isGroupKeyMissingFromSomeGroupSet(rel, frame, index)) {\n+                        projects.add(newPos, RexInputRef.of2(index, newInputOutput));\n+                        corCopyOutputs.put(index, newPos);\n+                        newPos++;\n                     }\n                 }\n             }"
+    }
+  ],
+  "unanchored": [],
+  "meta": {
+    "tool_version": "0.1.0",
+    "variant_hash": "c314d20c57bd3b78",
+    "backend": "claude-code",
+    "model": "claude-opus-5-6",
+    "effort": "xhigh",
+    "skill": "eval/skills/custom-flink-review-multi",
+    "skill_hash": "d8dd02fb2de3",
+    "created_at": "2026-12-24T20:39:52+00:00",
+    "duration_s": 431.2,
+    "num_turns": 128,
+    "cost_usd_estimate": 7.341777400000001,
+    "usage": {
+      "total": {
+        "input_tokens": 62,
+        "output_tokens": 125814,
+        "cache_read_input_tokens": 2289927,
+        "cache_creation_input_tokens": 545908
+      },
+      "stages": {
+        "contracts": {
+          "model": "claude-opus-5-6",
+          "duration_s": 262.0,
+          "cost_usd_estimate": 1.8741358000000001,
+          "total": {
+            "input_tokens": 16,
+            "cache_creation_input_tokens": 135486,
+            "cache_read_input_tokens": 585919,
+            "output_tokens": 33650,
+            "output_tokens_details": {
+              "thinking_tokens": 24318
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 135486,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 6026,
+                "cache_read_input_tokens": 129593,
+                "cache_creation_input_tokens": 12772,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 12772
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "by_model": {
+            "claude-opus-5-6": {
+              "inputTokens": 16,
+              "outputTokens": 33650,
+              "cacheReadInputTokens": 585919,
+              "cacheCreationInputTokens": 135486,
+              "webSearchRequests": 0,
+              "costUSD": 1.8741358000000001,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 24318,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 135486,
+              "canonicalModel": "claude-opus-5-6",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "runtime": {
+          "model": "claude-opus-5-6",
+          "duration_s": 281.0,
+          "cost_usd_estimate": 2.0342528,
+          "total": {
+            "input_tokens": 18,
+            "cache_creation_input_tokens": 147817,
+            "cache_read_input_tokens": 697424,
+            "output_tokens": 35608,
+            "output_tokens_details": {
+              "thinking_tokens": 24899
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 147817,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 5071,
+                "cache_read_input_tokens": 139213,
+                "cache_creation_input_tokens": 15533,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 15533
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "by_model": {
+            "claude-opus-5-6": {
+              "inputTokens": 18,
+              "outputTokens": 35608,
+              "cacheReadInputTokens": 697424,
+              "cacheCreationInputTokens": 147817,
+              "webSearchRequests": 0,
+              "costUSD": 2.0342528,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 24899,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 147817,
+              "canonicalModel": "claude-opus-5-6",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "statements": {
+          "model": "claude-opus-5-6",
+          "duration_s": 286.8,
+          "cost_usd_estimate": 2.1575332000000005,
+          "total": {
+            "input_tokens": 18,
+            "cache_creation_input_tokens": 156681,
+            "cache_read_input_tokens": 746066,
+            "output_tokens": 37740,
+            "output_tokens_details": {
+              "thinking_tokens": 26802
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 156681,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 5866,
+                "cache_read_input_tokens": 146438,
+                "cache_creation_input_tokens": 16951,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 16951
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "by_model": {
+            "claude-opus-5-6": {
+              "inputTokens": 18,
+              "outputTokens": 37740,
+              "cacheReadInputTokens": 746066,
+              "cacheCreationInputTokens": 156681,
+              "webSearchRequests": 0,
+              "costUSD": 2.1575332000000005,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 26802,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 156681,
+              "canonicalModel": "claude-opus-5-6",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "judge": {
+          "model": "claude-opus-5-6",
+          "duration_s": 144.4,
+          "cost_usd_estimate": 1.2758555999999999,
+          "total": {
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 105924,
+            "cache_read_input_tokens": 260518,
+            "output_tokens": 18816,
+            "output_tokens_details": {
+              "thinking_tokens": 12082
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 105924,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 3807,
+                "cache_read_input_tokens": 98979,
+                "cache_creation_input_tokens": 14545,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 14545
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "by_model": {
+            "claude-opus-5-6": {
+              "inputTokens": 10,
+              "outputTokens": 18816,
+              "cacheReadInputTokens": 260518,
+              "cacheCreationInputTokens": 105924,
+              "webSearchRequests": 0,
+              "costUSD": 1.2758555999999999,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 12082,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 105924,
+              "canonicalModel": "claude-opus-5-6",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        }
+      },
+      "concerns": 11,
+      "decisions": [
+        {
+          "ids": [
+            "runtime-C2",
+            "statements-C1"
+          ],
+          "decision": "report",
+          "reason": "Confirmed. The rewritten plan is Aggregate(group={0,1}, groups=[{0,1},{1}]) over Project(c=$0, c1=$0). FlinkAggregateProjectMergeRule.java:109-124 maps both keys to source 0 and only sorts the permuted sets, giving [{0},{0}] with no guard. The rule is in LOGICAL_RULES for batch (287) and stream (290). SubQueryTestBase removes every program from DEFAULT_REWRITE on, so the new plan test never reaches it. The Calcite strict-ordering check is from library knowledge, but tolerating duplicates would also give wrong results."
+        },
+        {
+          "ids": [
+            "runtime-C1"
+          ],
+          "decision": "report",
+          "reason": "Confirmed. decorrelateRel(LogicalFilter) remaps only remainingCondition through frame.oldToNewOutputs (547-551). corConditions keep their old indices and are combined with frame.c unmapped (564-572), then used by addProjectionForExists. The new copy shifts aggregate outputs by one, so t.cnt = x.b reads the key copy. Before this commit no column was inserted when the correlated column was already a group key, so this case regressed."
+        },
+        {
+          "ids": [
+            "contracts-C1"
+          ],
+          "decision": "drop",
+          "reason": "The mechanism is real (RelDecorrelator.java:677-682 and 702-710 with 765-770), but the file is not touched and the behavior is unchanged by this commit. The PR only claims to change SubQueryDecorrelator. Mentioned in the summary as a follow-up."
+        },
+        {
+          "ids": [
+            "contracts-C2",
+            "runtime-C4",
+            "statements-C4"
+          ],
+          "decision": "drop",
+          "reason": "The old code with null group sets had no empty group either, so the same nullability mismatch existed in the same form. It needs a NOT NULL argument at an unchanged position, and without JVM assertions the only effect is a wider nullable type."
+        },
+        {
+          "ids": [
+            "contracts-C3",
+            "runtime-C3",
+            "statements-C2"
+          ],
+          "decision": "drop",
+          "reason": "Flink's own evaluation of multi-set grouping sets returns no grand-total row on empty input: DecomposeGroupingSetsRule.java:235 and 267 group by the keys plus $e. The rewrite matches how Flink runs the uncorrelated query, and the old code also had no such row."
+        },
+        {
+          "ids": [
+            "statements-C3"
+          ],
+          "decision": "drop",
+          "reason": "The root cause is checkCorCondition (1228-1239) accepting any EQUALS, including expressions over inner columns, and promoting raw columns to group keys. This commit does not change that, SIMPLE aggregates have the same problem, and the query was already wrong before. Mentioned in the summary."
+        }
+      ]
+    }
+  }
+}
