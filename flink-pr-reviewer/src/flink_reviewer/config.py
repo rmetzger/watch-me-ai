@@ -59,7 +59,10 @@ class ReviewConfig(_Strict):
 class WebConfig(_Strict):
     host: str
     port: int
-    submit_auth: Literal["cloudflare-access", "open"]
+    submit_auth: Literal["github", "cloudflare-access", "open"]
+    public_url: str
+    github_client_id: str
+    github_users: list[str]
     access_team_domain: str
     access_audiences: list[str]
     submitters: list[str]
