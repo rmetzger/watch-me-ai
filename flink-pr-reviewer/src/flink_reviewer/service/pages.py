@@ -143,8 +143,20 @@ def page(title: str, body: str, *, refresh: bool = False) -> str:
 """
 
 
-def error_page(title: str, message: str) -> str:
-    return page(title, f"<h1>{_e(title)}</h1>\n<p>{_e(message)}</p>")
+_SIGN_OUT = """
+<form method="post" action="/logout"><button type="submit">Sign out</button></form>"""
+
+
+def error_page(title: str, message: str, *, sign_out: bool = False) -> str:
+    return page(title, f"<h1>{_e(title)}</h1>\n<p>{_e(message)}</p>{_SIGN_OUT if sign_out else ''}")
+
+
+def sign_in_page(title: str, message: str, url: str) -> str:
+    return page(
+        title,
+        f"<h1>{_e(title)}</h1>\n<p>{_e(message)}</p>\n"
+        f'<p><a class="button" href="{_e(url)}">Sign in with GitHub</a></p>',
+    )
 
 
 # -- index -----------------------------------------------------------------
@@ -449,6 +461,7 @@ def submit_page(
     max_diff_lines: int,
     value: str = "",
     error: str | None = None,
+    sign_out: bool = False,
 ) -> str:
     error_html = f"<p class='error'>{_e(error)}</p>" if error else ""
     body = f"""<h1>Submit a pull request</h1>
@@ -466,7 +479,7 @@ Review even if the diff is larger than {max_diff_lines} changed lines</label>
 <button type="submit">Queue review</button>
 </form>
 <p class="muted">Reviews run one at a time and usually take a few minutes. The PR's current
-head commit is reviewed.</p>"""
+head commit is reviewed.</p>{_SIGN_OUT if sign_out else ""}"""
     return page("Submit a pull request", body)
 
 

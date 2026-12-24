@@ -14,7 +14,8 @@ uv run flink-reviewer worker   # reviews queued PRs, one at a time
 ```
 
 For local use, set `[web] submit_auth = "open"` in `config/local.toml`; by
-default the submit form needs Cloudflare Access.
+default the submit form is disabled. The website uses a GitHub sign-in
+(`submit_auth = "github"`); SETUP.md sections 6.2 and 6.3 show how to set it up.
 
 One-off review with an eval skill, posted to the PR by hand (D22). `post`
 without `--yes` only prints what it would send:

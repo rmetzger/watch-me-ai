@@ -1,9 +1,9 @@
 """The review website: reviews, queue status and the submit form.
 
 Runs as `flink-reviewer web`, bound to localhost; the Cloudflare Tunnel is the
-public entry point. The web process never calls GitHub or a model. It reads
-stored reviews and the queue, and adds jobs to the queue. Its only outbound
-request fetches the Cloudflare Access signing keys.
+public entry point. The web process never calls a model. It reads stored
+reviews and the queue, and adds jobs to the queue. Its only outbound requests
+are for signing people in (GitHub, or the Cloudflare Access signing keys).
 
 Routes (anything else is 404):
   GET  /                  latest review per PR, work in progress
@@ -13,8 +13,11 @@ Routes (anything else is 404):
                           (/queue is the old address)
   GET  /quality           the review skill and its eval results
   GET  /quality/<bug>     one bug of the eval set
-  GET  /submit            submit form (signed in through Cloudflare Access)
-  POST /submit            queue a review (Access token and CSRF token required)
+  GET  /submit            submit form (signed-in, allowed accounts)
+  POST /submit            queue a review (same, plus a CSRF token)
+  GET  /login             go to GitHub to sign in      (GitHub sign-in only,
+  GET  /auth/github/callback  come back from GitHub     like the next two)
+  POST /logout            sign out
   GET  /style.css, /healthz
 """
 
@@ -31,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from pydantic import ValidationError
 
@@ -41,6 +44,11 @@ from flink_reviewer.prs import parse_pr_ref
 from flink_reviewer.review.schema import Review
 from flink_reviewer.service import pages, quality_pages
 from flink_reviewer.service.auth import AuthError, DisabledAuth, Identity, SubmitAuth, make_auth
+from flink_reviewer.service.github_login import (
+    CALLBACK_PATH,
+    GitHubLogin,
+    SignInRequiredError,
+)
 from flink_reviewer.service.quality import QualityStore
 from flink_reviewer.service.queue import Queue, QueueFullError, open_queue
 from flink_reviewer.service.worker import worker_status
@@ -81,6 +89,7 @@ class Response:
     body: bytes = b""
     content_type: str = _HTML
     headers: dict[str, str] = field(default_factory=dict)
+    cookies: list[str] = field(default_factory=list)  # Set-Cookie values
 
 
 class ReviewStore:
@@ -140,6 +149,7 @@ class WebApp:
         self._store = store
         self._quality = quality or QualityStore(project_root())
         self._auth = auth
+        self._github = auth if isinstance(auth, GitHubLogin) else None
         self._clock = clock
         self._secret = secret or secrets.token_bytes(32)
 
@@ -160,6 +170,8 @@ class WebApp:
         if req.method == "POST":
             if path == "/submit":
                 return self._submit(req)
+            if path == "/logout" and self._github:
+                return self._logout(req, self._github)
             return Response(405, b"Method not allowed\n", "text/plain", {"Allow": "GET, HEAD"})
         if req.method not in ("GET", "HEAD"):
             return Response(405, b"Method not allowed\n", "text/plain", {"Allow": "GET, HEAD"})
@@ -174,6 +186,10 @@ class WebApp:
             return self._status()
         if path == "/submit":
             return self._submit_form(req, parse_qs(target.query))
+        if path == "/login" and self._github:
+            return self._login(self._github, parse_qs(target.query))
+        if path == CALLBACK_PATH and self._github:
+            return self._login_callback(req, self._github, parse_qs(target.query))
         if path == "/style.css":
             return Response(200, pages.CSS.encode(), "text/css; charset=utf-8")
         if path == "/healthz":
@@ -240,18 +256,18 @@ class WebApp:
         )
 
     def _submit_form(self, req: Request, query: dict[str, list[str]]) -> Response:
+        value = (query.get("pr") or [""])[0][:200]
         try:
             identity = self._auth.identify(req.headers)
         except AuthError as e:
-            return self._page(e.status, pages.error_page("Cannot submit", str(e)))
-        value = (query.get("pr") or [""])[0][:200]
+            return self._refused(req, e, value)
         return self._form(200, identity, value=value)
 
     def _submit(self, req: Request) -> Response:
         try:
             identity = self._auth.identify(req.headers)
         except AuthError as e:
-            return self._page(e.status, pages.error_page("Cannot submit", str(e)))
+            return self._refused(req, e)
         if not _same_origin(req.headers):
             return self._page(403, pages.error_page("Cannot submit", "Cross-site request refused."))
         content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -289,7 +305,52 @@ class WebApp:
         )  # fmt: skip
         return Response(303, headers={"Location": f"/pr/{number}/"})
 
+    # -- GitHub sign-in ----------------------------------------------------
+
+    def _login(self, github: GitHubLogin, query: dict[str, list[str]]) -> Response:
+        url, cookie = github.start((query.get("pr") or [""])[0][:200])
+        return Response(
+            303, headers={"Location": url, "Cache-Control": "no-store"}, cookies=[cookie]
+        )
+
+    def _login_callback(
+        self, req: Request, github: GitHubLogin, query: dict[str, list[str]]
+    ) -> Response:
+        try:
+            session, pr = github.finish(req.headers, {k: v[0] for k, v in query.items()})
+        except AuthError as e:
+            response = self._page(
+                e.status, pages.sign_in_page("Not signed in", str(e), github.sign_in_url(""))
+            )
+            response.headers["Cache-Control"] = "no-store"
+            response.cookies.append(github.clear_flow())
+            return response
+        location = "/submit" + (f"?{urlencode({'pr': pr})}" if pr else "")
+        return Response(
+            303,
+            headers={"Location": location, "Cache-Control": "no-store"},
+            cookies=[session, github.clear_flow()],
+        )
+
+    def _logout(self, req: Request, github: GitHubLogin) -> Response:
+        if not _same_origin(req.headers):
+            return self._page(403, pages.error_page("Cannot sign out", "Cross-site request."))
+        return Response(303, headers={"Location": "/"}, cookies=[github.clear_session()])
+
     # -- helpers -----------------------------------------------------------
+
+    def _refused(self, req: Request, error: AuthError, pr: str = "") -> Response:
+        """Why someone can't submit, with a way to sign in or switch accounts."""
+        if self._github and isinstance(error, SignInRequiredError):
+            html = pages.sign_in_page(
+                "Submit a pull request", str(error), self._github.sign_in_url(pr)
+            )
+        else:
+            signed_in = bool(self._github and self._github.signed_in(req.headers))
+            html = pages.error_page("Cannot submit", str(error), sign_out=signed_in)
+        response = self._page(error.status, html)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def _form(self, status: int, identity: Identity, *, value: str, error: str | None = None):
         html = pages.submit_page(
@@ -299,6 +360,7 @@ class WebApp:
             max_diff_lines=self._config.budget.max_diff_lines,
             value=value,
             error=error,
+            sign_out=self._github is not None,
         )
         response = self._page(status, html)
         response.headers["Cache-Control"] = "no-store"
@@ -379,6 +441,8 @@ class _Handler(BaseHTTPRequestHandler):
         }
         for name, value in all_headers.items():
             self.send_header(name, value)
+        for cookie in response.cookies:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(response.body)

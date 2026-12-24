@@ -13,6 +13,7 @@ from flink_reviewer.service.queue import Queue
 from flink_reviewer.service.web import (
     SECURITY_HEADERS,
     Request,
+    Response,
     ReviewStore,
     WebApp,
     _Handler,
@@ -365,3 +366,11 @@ def test_handler_posts_form(app: WebApp, queue: Queue) -> None:
 
     assert response.startswith("HTTP/1.0 303") and "Location: /pr/77/" in response
     assert queue.latest_for_pr("apache/flink", 77).status == "queued"
+
+
+def test_handler_sends_every_cookie(app: WebApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "handle", lambda _: Response(303, cookies=["a=1", "b=2"]))
+
+    response = raw(app, b"GET / HTTP/1.0\r\n\r\n").decode()
+
+    assert "Set-Cookie: a=1\r\n" in response and "Set-Cookie: b=2\r\n" in response
