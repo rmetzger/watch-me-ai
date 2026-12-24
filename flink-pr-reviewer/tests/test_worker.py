@@ -250,8 +250,11 @@ def test_run_job_reviews_then_skips(config: Config, upstream, queue: Queue) -> N
     mirror = Mirror(config.paths.cache_dir / "flink.git", str(repo), "master", 30)
     github = FakeGitHub(base, head)
 
-    outcome = run_job(config, job_for(queue, 5), github, mirror, FakeBackend())
+    job = job_for(queue, 5)
+    outcome = run_job(config, job, github, mirror, FakeBackend(), queue.describe)
 
+    described = queue.get(job.id)
+    assert (described.title, described.head_sha) == ("[FLINK-1] change", head)
     assert outcome == Outcome(
         "done", "Comments, 1 comment", head_sha=head, title="[FLINK-1] change"
     )

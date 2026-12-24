@@ -9,7 +9,10 @@ Routes (anything else is 404):
   GET  /                  latest review per PR, work in progress
   GET  /pr/<n>/           latest review of a PR, or its queue status
   GET  /pr/<n>/<sha12>    the review of one commit
-  GET  /queue             queue, worker status, budget
+  GET  /status            running, queued and finished jobs, worker state, limits
+                          (/queue is the old address)
+  GET  /quality           the review skill and its eval results
+  GET  /quality/<bug>     one bug of the eval set
   GET  /submit            submit form (signed in through Cloudflare Access)
   POST /submit            queue a review (Access token and CSRF token required)
   GET  /style.css, /healthz
@@ -25,7 +28,7 @@ import secrets
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -33,11 +36,12 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import ValidationError
 
 from flink_reviewer.budget import review_budget
-from flink_reviewer.config import Config
+from flink_reviewer.config import Config, project_root
 from flink_reviewer.prs import parse_pr_ref
 from flink_reviewer.review.schema import Review
-from flink_reviewer.service import pages
+from flink_reviewer.service import pages, quality_pages
 from flink_reviewer.service.auth import AuthError, DisabledAuth, Identity, SubmitAuth, make_auth
+from flink_reviewer.service.quality import QualityStore
 from flink_reviewer.service.queue import Queue, QueueFullError, open_queue
 from flink_reviewer.service.worker import worker_status
 
@@ -59,6 +63,7 @@ SECURITY_HEADERS = {
 }
 
 _PR_PATH = re.compile(r"^/pr/(\d{1,7})/?(?:([0-9a-f]{7,40})|index\.html)?$")
+_BUG_PATH = re.compile(r"^/quality/(FLINK-\d{1,6})$")
 _HTML = "text/html; charset=utf-8"
 
 
@@ -127,11 +132,13 @@ class WebApp:
         *,
         clock: Callable[[], datetime] = _now,
         secret: bytes | None = None,
+        quality: QualityStore | None = None,
     ) -> None:
         self._config = config
         self._repo = config.upstream.repo
         self._queue = queue
         self._store = store
+        self._quality = quality or QualityStore(project_root())
         self._auth = auth
         self._clock = clock
         self._secret = secret or secrets.token_bytes(32)
@@ -159,8 +166,12 @@ class WebApp:
 
         if path in ("/", "/index.html"):
             return self._index()
-        if path == "/queue":
-            return self._queue_page()
+        if path == "/quality":
+            return self._page(200, quality_pages.quality_page(self._quality.get(), self._config))
+        if bug := _BUG_PATH.match(path):
+            return self._bug(bug.group(1))
+        if path in ("/status", "/queue"):
+            return self._status()
         if path == "/submit":
             return self._submit_form(req, parse_qs(target.query))
         if path == "/style.css":
@@ -176,7 +187,9 @@ class WebApp:
 
     def _index(self) -> Response:
         now = self._clock()
-        return self._page(200, pages.index_page(self._store.all(), self._queue.active(), now))
+        reviews = self._store.all()
+        note = quality_pages.index_note(reviews, self._quality.get().headline)
+        return self._page(200, pages.index_page(reviews, self._queue.active(), now, note))
 
     def _pr(self, number: int, sha: str | None) -> Response:
         now = self._clock()
@@ -187,20 +200,44 @@ class WebApp:
             review = next((v for v in versions if v.head_sha.startswith(sha)), None)
             if review is None:
                 return self._not_found(f"No review of #{number} at commit {sha}.")
-            return self._page(200, pages.review_page(review, versions, job, position, now))
+            return self._page(200, self._review_html(review, versions, job, position, now))
         if versions:
-            return self._page(200, pages.review_page(versions[0], versions, job, position, now))
+            return self._page(200, self._review_html(versions[0], versions, job, position, now))
         if job:
             return self._page(200, pages.pending_page(self._repo, job, position, now))
         return self._not_found(f"#{number} hasn't been reviewed yet.")
 
-    def _queue_page(self) -> Response:
+    def _review_html(self, review: Review, versions, job, position: int, now: datetime) -> str:
+        score = self._quality.get().headline
+        return pages.review_page(
+            review, versions, job, position, now, quality_pages.review_note(review, score)
+        )
+
+    def _bug(self, bug: str) -> Response:
+        quality = self._quality.get()
+        results = quality.headline.results if quality.headline else ()
+        result = next((r for r in results if r.sample_id == bug), None)
+        if result is None:
+            return self._not_found(f"{bug} isn't in the eval set.")
+        return self._page(200, quality_pages.bug_page(result, (quality.truth or {}).get(bug)))
+
+    def _status(self) -> Response:
         now = self._clock()
         budget = review_budget(
             self._config.paths.runs_dir / "ledger.jsonl", self._config.budget, now
         )
         status = worker_status(self._queue, now)
-        return self._page(200, pages.queue_page(self._queue.overview(), budget, status, now))
+        return self._page(
+            200,
+            pages.status_page(
+                self._queue.overview(),
+                self._queue.stats(timedelta(days=7)),
+                budget,
+                status,
+                {r.pr: r.title for r in self._store.all()},
+                now,
+            ),
+        )
 
     def _submit_form(self, req: Request, query: dict[str, list[str]]) -> Response:
         try:

@@ -705,8 +705,10 @@ step is a variant measured against the smoke set.
         `master`, and non-UTF-8 bytes crashed the worker (fixed in #13).
 - [ ] Robert: Access application for `/submit` (GitHub login), with its AUD
       tag and the team domain in `~/reviewer/flink-pr-reviewer/config/local.toml`
-- [ ] Decide on read access: public, or behind Cloudflare Access until the
-      community has seen it
+- [x] Read access: public (Robert, 2026-12-24, D26)
+- [x] Public pages (2026-12-24, D26): `/quality` with the skill and its eval
+      results, `/status` with the system state and the queue. Review pages say
+      whether the eval results apply to them.
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
       so they stay part of the public record
 

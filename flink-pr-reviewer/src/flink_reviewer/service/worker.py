@@ -64,9 +64,15 @@ Process = Callable[["Job"], Outcome]
 
 
 def run_job(
-    config: Config, job: Job, github: GitHubClient, mirror: Mirror, backend: Backend
+    config: Config,
+    job: Job,
+    github: GitHubClient,
+    mirror: Mirror,
+    backend: Backend,
+    describe: Callable[[int, str, str], None] = lambda job_id, title, head_sha: None,
 ) -> Outcome:
-    """Fetch and review one PR. Expected failures become an Outcome."""
+    """Fetch and review one PR. Expected failures become an Outcome. ``describe``
+    is called with the PR's title and head commit before the review starts."""
     from flink_reviewer.backends import BackendError, UsageLimitError
     from flink_reviewer.fetch.github import fetch_pr_snapshot
     from flink_reviewer.fetch.http import BudgetExceededError, HttpError, RateLimitedError
@@ -95,6 +101,7 @@ def run_job(
 
     pr = snapshot["pr"]
     found = {"head_sha": pr["head_sha"], "title": pr["title"]}
+    describe(job.id, pr["title"], pr["head_sha"])
     try:
         review, path = review_pr(
             config, snapshot, mirror, backend, force=job.force, allow_large=job.allow_large
@@ -122,14 +129,18 @@ def make_process(config: Config) -> Process:
     from flink_reviewer.fetch.github import GitHubClient, github_token
     from flink_reviewer.fetch.http import HttpClient
     from flink_reviewer.fetch.mirror import Mirror
+    from flink_reviewer.service.queue import open_queue
 
+    describe = open_queue(config).describe
     mirror = Mirror.from_config(config)
     backend = make_backend(config)
 
     def process(job: Job) -> Outcome:
         http = HttpClient(config.fair_use, config.paths.cache_dir)
         try:
-            return run_job(config, job, GitHubClient(http, github_token()), mirror, backend)
+            return run_job(
+                config, job, GitHubClient(http, github_token()), mirror, backend, describe
+            )
         finally:
             http.close()
 
