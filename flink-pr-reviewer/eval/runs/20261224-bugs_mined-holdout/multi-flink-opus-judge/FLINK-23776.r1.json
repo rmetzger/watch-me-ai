@@ -1,0 +1,666 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23776",
+  "subsystem": "runtime",
+  "split": "holdout",
+  "introducing_sha": "7f3636f6b4f8bac415a7db85917ad849636bd730",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Records without a timestamp re-register the event-time lag gauge and log a WARN for every record\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java:464`\n\n- **Failure:** When a source calls `output.collect(record)` and no timestamp assigner is set (e.g. `WatermarkStrategy.noWatermarks()`), the record is built with `replace(record, NO_TIMESTAMP)`. That sets `hasTimestamp=true` with the value `Long.MIN_VALUE`, so this check passes and `eventTimeEmitted(Long.MIN_VALUE)` is called. `UNDEFINED` in `InternalSourceReaderMetricGroup` is also `Long.MIN_VALUE`, so `lastEventTime` stays undefined and every record calls `gauge(currentEmitEventTimeLag)` again. From the second record on, `AbstractMetricGroup.addMetric` takes a lock and logs a 'Name collision' WARN per record, which floods the logs and slows the source, and the registered gauge reports an overflowed lag.\n- **Fix:** Skip the call when the timestamp equals `TimestampAssigner.NO_TIMESTAMP`, either here or at the top of `eventTimeEmitted`, so the gauge is registered only once a real event time is seen.\n\n## 2. [MAJOR] First poll bypasses idle tracking, so a reader that starts idle reports sourceIdleTime 0\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java:337`\n\n- **Failure:** The OUTPUT_NOT_INITIALIZED branch calls `sourceReader.pollNext(currentMainOutput)` directly instead of the new `pollNext()` helper, which is the only caller of `idlingStarted()`. If the first poll returns NOTHING_AVAILABLE, for example on a subtask that has no split, the task waits on the availability future and does not poll again. `sourceIdleTime` then stays 0 for as long as that subtask is idle, which is the case the metric is meant to show.\n- **Fix:** Use `return convertToInternalStatus(pollNext());` in this branch.\n\n## 3. [MINOR] Event time is read after chained operators may have changed the reused StreamRecord\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java:462`\n\n- **Failure:** `output.emitRecord(streamRecord)` runs the whole operator chain before `hasTimestamp()` and `getTimestamp()` are read. With object reuse enabled, `ChainingOutput` passes the same instance downstream, and a chained `assignTimestampsAndWatermarks` overwrites its timestamp through `element.setTimestamp(newTimestamp)` (TimestampsAndWatermarksOperator.java:102). `currentEmitEventTimeLag` then reports the downstream operator's timestamp instead of the one the source emitted, so the value depends on the object reuse setting.\n- **Fix:** Read the timestamp and the has-timestamp flag into local variables before calling `output.emitRecord(streamRecord)`, and use those for the metric update.\n\n## 4. [MINOR] Gauges read idleStartTime twice and can report huge bogus values when racing with the task thread\n`flink-runtime/src/main/java/org/apache/flink/runtime/metrics/groups/InternalSourceReaderMetricGroup.java:59`\n\n- **Failure:** Metric reporters evaluate this gauge on their own thread while the task thread calls `recordEmitted()`, which sets `idleStartTime = Long.MAX_VALUE`. If that write lands between `isIdling()` and the second read of `idleStartTime`, `sourceIdleTime` becomes `now - Long.MAX_VALUE`, a huge negative number. `getLastEmitTime()` (line 124) has the same double read, so `currentEmitEventTimeLag` can jump to roughly `Long.MAX_VALUE - lastEventTime`.\n- **Fix:** Read `idleStartTime` once into a local variable in both places, and use that local for the ACTIVE check and the calculation. Making the field volatile guarantees a single fresh read.\n\n## 5. [MINOR] Unregistered SplitEnumeratorMetricGroup returns null instead of the supplied gauge\n`flink-metrics/flink-metrics-core/src/main/java/org/apache/flink/metrics/groups/UnregisteredMetricsGroup.java:176`\n\n- **Failure:** `SplitEnumeratorMetricGroup.setUnassignedSplitsGauge` documents '@return the supplied gauge', but this implementation returns null. An enumerator that keeps the returned gauge and uses it later throws a NullPointerException when it runs against `createSplitEnumeratorMetricGroup()`. `TestingSplitEnumeratorContext` in the connector test utilities returns this group.\n- **Fix:** Return `unassignedSplitsGauge` instead of `null`.",
+  "review_usage": {
+    "input_tokens": 42,
+    "output_tokens": 40784,
+    "cache_read_input_tokens": 1287352,
+    "cache_creation_input_tokens": 296241,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 34,
+        "outputTokens": 32778,
+        "cacheReadInputTokens": 1074441,
+        "cacheCreationInputTokens": 229602,
+        "webSearchRequests": 0,
+        "costUSD": 1.3537001000000002,
+        "thinkingTokens": 13577,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 229602
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8006,
+        "cacheReadInputTokens": 212911,
+        "cacheCreationInputTokens": 66639,
+        "webSearchRequests": 0,
+        "costUSD": 0.7358461999999999,
+        "thinkingTokens": 1905,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 66639
+      }
+    },
+    "reported_cost_usd": 2.0895463,
+    "estimated_cost_usd": null,
+    "duration_s": 141.46800000000002
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "That sets `hasTimestamp=true` with the value `Long.MIN_VALUE`, so this check passes and `eventTimeEmitted(Long.MIN_VALUE)` is called. `UNDEFINED` in `InternalSourceReaderMetricGroup` is also `Long.MIN_VALUE`, so `lastEventTime` stays undefined and every record calls `gauge(currentEmitEventTimeLag)` again.",
+    "reasoning": "Finding 1 identifies the exact root cause. Records with NO_TIMESTAMP still have hasTimestamp set, so eventTimeEmitted is called. Because NO_TIMESTAMP equals the UNDEFINED sentinel, the gauge is re-registered for every record and reports an overflowed lag. The proposed fix, skipping NO_TIMESTAMP, is correct.\n\nOf the other four findings, none appears clearly pedantic or stylistic. Finding 2 (idle tracking skipped on first poll), finding 3 (timestamp read after chained operators may mutate the reused record) and finding 5 (null returned despite the documented contract) describe concrete mechanisms. Finding 4 is a narrow cross-thread race on a metrics gauge, with a transient effect, so I count it as speculative or minor noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 604,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2990,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 604,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2990,
+          "webSearchRequests": 0,
+          "costUSD": 0.0182821,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2990,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0182821,
+      "estimated_cost_usd": null,
+      "duration_s": 4.128
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "5dc8c0b95660",
+  "scoring_hash": "1186e92b4ca8",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Records without a timestamp re-register the event-time lag gauge on every record and report a garbage lag",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 464,
+            "trigger": "Any FLIP-27 source whose records have no timestamp: e.g. FileSource or NumberSequenceSource using collect(record) with WatermarkStrategy.noWatermarks(), in streaming or batch.",
+            "wrong_behavior": "SourceOutputWithWatermarks and the NoOp output call reusingRecord.replace(record, NO_TIMESTAMP=Long.MIN_VALUE), which sets hasTimestamp=true, so eventTimeEmitted(Long.MIN_VALUE) is called. lastEventTime stays equal to UNDEFINED (also Long.MIN_VALUE), so every record takes the registration branch: parentMetricGroup.gauge(currentEmitEventTimeLag) again. From the second record on, AbstractMetricGroup.addMetric logs a 'Name collision' WARN per record under synchronized(this) (log flood, severe throughput loss). The registered gauge computes now - Long.MIN_VALUE, which overflows to a nonsense value.",
+            "evidence": "SourceOperator.java:464-465 guards only on hasTimestamp(); SourceOutputWithWatermarks.java:101,110 and NoOpTimestampsAndWatermarks.java:91,97-99; StreamRecord.java:115-119 sets hasTimestamp=true; TimestampAssigner.java:41 NO_TIMESTAMP=Long.MIN_VALUE; InternalSourceReaderMetricGroup.java UNDEFINED=Long.MIN_VALUE and eventTimeEmitted; AbstractMetricGroup.java:397-426.",
+            "confidence": 0.98
+          },
+          {
+            "title": "First pollNext bypasses idle tracking, so a source with no initial data reports sourceIdleTime 0",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 337,
+            "trigger": "The first emitNext (OUTPUT_NOT_INITIALIZED) returns NOTHING_AVAILABLE, e.g. a reader still waiting for split assignment, or a subtask that never gets a split (parallelism greater than partition count).",
+            "wrong_behavior": "This branch calls sourceReader.pollNext directly instead of the new pollNext() helper, so idlingStarted() is never called. The task then waits on the availability future without polling again, and sourceIdleTime stays 0 for as long as the source is idle.",
+            "evidence": "SourceOperator.java:337 `return convertToInternalStatus(sourceReader.pollNext(currentMainOutput));` versus pollNext() at lines 363-369, the only caller of idlingStarted().",
+            "confidence": 0.92
+          },
+          {
+            "title": "Record timestamp is read after the record was handed to chained operators, which may mutate it",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 464,
+            "trigger": "Object reuse enabled and a chained operator that changes the StreamRecord's timestamp, e.g. assignTimestampsAndWatermarks or a process/window operator reusing the element, chained after the source.",
+            "wrong_behavior": "MetricTrackingOutput calls output.emitRecord(streamRecord) first and then reads streamRecord.getTimestamp(), so currentEmitEventTimeLag reflects the downstream-modified (or erased) timestamp rather than the source's. An operator that erases the timestamp also changes whether the metric is updated at all.",
+            "evidence": "SourceOperator.java:461-466; StreamRecord.java:123-130 mutates in place; non-copying ChainingOutput passes the same instance. I did not open the chained operator's setTimestamp call site in this review.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Changing metricGroup() return types breaks binary compatibility for connectors built against the old API",
+            "file": "flink-core/src/main/java/org/apache/flink/api/connector/source/SourceReaderContext.java",
+            "line": 31,
+            "trigger": "A connector jar compiled against the previous SourceReaderContext or SplitEnumeratorContext calls context.metricGroup() on this runtime.",
+            "wrong_behavior": "The JVM method descriptor includes the return type, so the old `()Lorg/apache/flink/metrics/MetricGroup;` call site fails with NoSuchMethodError. Custom implementations of these interfaces (test harnesses, wrappers) also stop compiling. No bridge is provided.",
+            "evidence": "SourceReaderContext.java:31 and SplitEnumeratorContext.java:39 narrow the return type; both interfaces are @PublicEvolving, so this may be accepted for a minor release.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Unregistered SplitEnumeratorMetricGroup returns null instead of the supplied gauge",
+            "file": "flink-metrics/flink-metrics-core/src/main/java/org/apache/flink/metrics/groups/UnregisteredMetricsGroup.java",
+            "line": 176,
+            "trigger": "An enumerator does `gauge = context.metricGroup().setUnassignedSplitsGauge(g)` against the unregistered group (used by TestingSplitEnumeratorContext, MockSplitEnumeratorContext, or any harness calling createSplitEnumeratorMetricGroup()) and then uses the result.",
+            "wrong_behavior": "The method returns null, contradicting the interface's '@return the supplied gauge' and the MetricGroup.gauge convention, which leads to an NPE.",
+            "evidence": "UnregisteredMetricsGroup.java UnregisteredSplitEnumeratorMetricGroup.setUnassignedSplitsGauge `return null;`; SplitEnumeratorMetricGroup.java Javadoc '@return the supplied gauge'.",
+            "confidence": 0.85
+          }
+        ],
+        "coverage": [
+          {
+            "location": "HybridSourceSplitEnumerator proxy metricGroup()",
+            "checked": "Forwards the real context's group; only the type changed."
+          },
+          {
+            "location": "SourceReaderBase field, constructor, pollNext numRecordsIn.inc",
+            "checked": "Operator-level counter; not reused as the task counter for source tasks or chained sources. Hybrid readers share the same context."
+          },
+          {
+            "location": "SourceReader Javadoc",
+            "checked": "Documentation only."
+          },
+          {
+            "location": "SourceReaderContext.metricGroup() / SplitEnumeratorContext.metricGroup()",
+            "checked": "Searched implementers; in-repo ones are updated. Binary compatibility raised."
+          },
+          {
+            "location": "OperatorCoordinator/SourceReader/SplitEnumerator MetricGroup interfaces",
+            "checked": "Compared with the sink writer sibling; no production implementation of the enumerator group exists."
+          },
+          {
+            "location": "UnregisteredMetricsGroup factories and inner classes",
+            "checked": "IO group and counters return no-op instances; enumerator gauge setter returns null (raised)."
+          },
+          {
+            "location": "MetricNames constants",
+            "checked": "Names don't collide with existing IO metric names; currentFetchEventTimeLag is declared but not registered."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup constructor, wrap, mock",
+            "checked": "Same proxy pattern as InternalSinkWriterMetricGroup; each metric is registered once per initReader."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup idlingStarted/recordEmitted/watermarkEmitted/eventTimeEmitted/getLastEmitTime",
+            "checked": "UNDEFINED sentinel equals NO_TIMESTAMP (raised)."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup pending gauges and getIOMetricGroup",
+            "checked": "Delegate to the parent group; IO bytes counter is the task-level one, as for other operators."
+          },
+          {
+            "location": "SourceCoordinatorContext.metricGroup()",
+            "checked": "Returns null both before and after; only the type changed."
+          },
+          {
+            "location": "SourceOperator.initReader and anonymous context",
+            "checked": "Proxy still implements OperatorMetricGroup."
+          },
+          {
+            "location": "SourceOperator.open",
+            "checked": "The proxy passed to TimestampsAndWatermarks only takes a MetricGroup."
+          },
+          {
+            "location": "SourceOperator.emitNext/emitNextNotReading/pollNext",
+            "checked": "First poll skips idle tracking (raised)."
+          },
+          {
+            "location": "SourceOperator.MetricTrackingOutput",
+            "checked": "All main and per-split outputs go through it; status and latency markers are forwarded. Timestamp handling raised."
+          },
+          {
+            "location": "TestingReaderContext / TestingSplitEnumeratorContext",
+            "checked": "Public test utilities; constructor signature changed and in-repo callers updated."
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 13034,
+        "cache_read_input_tokens": 481010,
+        "cache_creation_input_tokens": 80827,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 13034,
+            "cacheReadInputTokens": 481010,
+            "cacheCreationInputTokens": 80827,
+            "webSearchRequests": 0,
+            "costUSD": 0.501777,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6034,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 80827,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.501777,
+        "estimated_cost_usd": null,
+        "duration_s": 81.203
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HybridSourceSplitEnumerator.SwitchedSplitEnumeratorContext.metricGroup",
+            "checked": "Return type change only; delegates to the real context, no threading or state change."
+          },
+          {
+            "location": "SourceReaderBase class javadoc, field, constructor",
+            "checked": "The counter is final and incremented only on the task thread; the constructor now dereferences context.metricGroup(). No task-level reuse of the source operator's numRecordsIn, so no double count found."
+          },
+          {
+            "location": "SourceReaderBase.pollNext",
+            "checked": "inc runs once per non-null record on the task thread; the recursion path does not count twice."
+          },
+          {
+            "location": "SourceReader / SourceReaderContext / SplitEnumeratorContext interfaces",
+            "checked": "Javadoc and signature changes only; no lifecycle effect."
+          },
+          {
+            "location": "OperatorCoordinatorMetricGroup, SourceReaderMetricGroup, SplitEnumeratorMetricGroup",
+            "checked": "Interfaces only. Gauge setters register once by name, which matters when a reader is recreated on the same group (HybridSource)."
+          },
+          {
+            "location": "UnregisteredMetricsGroup factories, Unregistered source/enumerator groups, DummyGauge",
+            "checked": "Stateless no-ops with no shared mutable state; DummyGauge is unused."
+          },
+          {
+            "location": "MetricNames constants",
+            "checked": "Constants only."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup constructor, wrap, mock",
+            "checked": "Registration happens once per initReader, on the task thread. The idle gauge is read from reporter threads."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.isIdling/idlingStarted/recordEmitted",
+            "checked": "Plain long written by the task thread and read by reporter threads with check-then-act; initial state is never set to idle."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.watermarkEmitted",
+            "checked": "Register-once sentinel is safe because WatermarkToDataOutput never forwards Long.MIN_VALUE."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.eventTimeEmitted/getLastEmitTime",
+            "checked": "The sentinel collides with NO_TIMESTAMP; the unsynchronized read can see ACTIVE."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.setPending*Gauge/getIOMetricGroup",
+            "checked": "Forwards to the operator group; a second registration under the same name is rejected."
+          },
+          {
+            "location": "SourceCoordinatorContext.metricGroup",
+            "checked": "Returned null before as well; only the return type changed."
+          },
+          {
+            "location": "SourceOperator.initReader/context.metricGroup",
+            "checked": "Early return keeps wrap to one call; the group is assigned before the reader factory runs."
+          },
+          {
+            "location": "SourceOperator.open",
+            "checked": "Passes the proxy group to the timestamp logic; ordering is unchanged."
+          },
+          {
+            "location": "SourceOperator.emitNext/emitNextNotReading/pollNext",
+            "checked": "The first poll bypasses the idle tracking; END_OF_INPUT and stop transitions are unchanged; the output identity assert still uses the unwrapped output."
+          },
+          {
+            "location": "SourceOperator.MetricTrackingOutput",
+            "checked": "All four DataOutput methods forward; periodic emits run on the mailbox thread; hasTimestamp is true even for NO_TIMESTAMP."
+          },
+          {
+            "location": "TestingReaderContext, TestingSplitEnumeratorContext",
+            "checked": "Test utilities; no runtime lifecycle impact."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Records without a timestamp re-register the event-time lag gauge on every record",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/metrics/groups/InternalSourceReaderMetricGroup.java",
+            "line": 111,
+            "trigger": "Any source whose records carry no timestamp, e.g. WatermarkStrategy.noWatermarks() with a reader calling output.collect(record), including batch mode with NoOpTimestampsAndWatermarks.",
+            "wrong_behavior": "The timestamp is Long.MIN_VALUE, equal to UNDEFINED, so lastEventTime stays UNDEFINED and every record calls gauge(CURRENT_EMIT_EVENT_TIME_LAG) again. AbstractMetricGroup.addMetric then takes a synchronized block and logs a 'Name collision' WARN per record, flooding logs and badly slowing the source. The gauge also reports an overflowed, meaningless lag.",
+            "evidence": "SourceOperator.java MetricTrackingOutput.emitRecord checks only hasTimestamp(); StreamRecord.replace(value, ts) sets hasTimestamp=true (StreamRecord.java:115-118). SourceOutputWithWatermarks.collect(record) passes NO_TIMESTAMP=Long.MIN_VALUE (TimestampAssigner.java:41) and RecordTimestampAssigner returns it unchanged. UNDEFINED=Long.MIN_VALUE (InternalSourceReaderMetricGroup.java:41). AbstractMetricGroup.addMetric warns on each collision.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Idle time is not started when the first poll returns NOTHING_AVAILABLE",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 337,
+            "trigger": "A subtask with no splits, or none yet (parallelism greater than the split count): the first poll in OUTPUT_NOT_INITIALIZED returns NOTHING_AVAILABLE and the availability future does not complete.",
+            "wrong_behavior": "idlingStarted() is never called, so sourceIdleTime stays 0 for a subtask that is permanently idle.",
+            "evidence": "emitNextNotReading returns convertToInternalStatus(sourceReader.pollNext(currentMainOutput)) directly; only the READING path uses the new pollNext() that calls idlingStarted(). idleStartTime is initialized to ACTIVE.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Metric reporter threads race on idleStartTime and can report absurd values",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/metrics/groups/InternalSourceReaderMetricGroup.java",
+            "line": 65,
+            "trigger": "A reporter thread evaluates sourceIdleTime or currentEmitEventTimeLag while the task thread calls recordEmitted() between the isIdling() check and the second read of idleStartTime.",
+            "wrong_behavior": "idleStartTime reads as ACTIVE (Long.MAX_VALUE): the idle time becomes now - MAX_VALUE (huge negative) and the emit lag becomes about MAX_VALUE - lastEventTime. The fields are also non-volatile, so reporters may see stale values.",
+            "evidence": "Lines 64-65: isIdling() ? clock.absoluteTimeMillis() - idleStartTime : 0; getLastEmitTime() has the same double read. recordEmitted() writes idleStartTime = ACTIVE on the task thread with no synchronization.",
+            "confidence": 0.6
+          },
+          {
+            "title": "A reader recreated on the same context cannot replace the pending gauges",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/metrics/groups/InternalSourceReaderMetricGroup.java",
+            "line": 129,
+            "trigger": "HybridSource switches from one underlying reader to the next, and both readers call setPendingRecordsGauge or setPendingBytesGauge on the shared SourceReaderContext.",
+            "wrong_behavior": "The second registration is rejected as a name collision, so the metric keeps reading the closed first reader's state (stale value, and the old reader is retained).",
+            "evidence": "HybridSourceReader creates each child with source.createReader(readerContext) (about line 218); setPending*Gauge calls gauge(name), and AbstractMetricGroup.addMetric restores the prior metric on collision. No production reader in this commit calls the setters.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 9314,
+        "cache_read_input_tokens": 300457,
+        "cache_creation_input_tokens": 72893,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 9314,
+            "cacheReadInputTokens": 300457,
+            "cacheCreationInputTokens": 72893,
+            "webSearchRequests": 0,
+            "costUSD": 0.41477769999999997,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3870,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 72893,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.41477769999999997,
+        "estimated_cost_usd": null,
+        "duration_s": 58.35
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HybridSourceSplitEnumerator context wrapper metricGroup()",
+            "checked": "Return type narrowed; still delegates to realContext."
+          },
+          {
+            "location": "SourceReaderBase constructor",
+            "checked": "Dereferences context.metricGroup().getIOMetricGroup(). The runtime context returns a non-null InternalSourceReaderMetricGroup and an operator IO group."
+          },
+          {
+            "location": "SourceReaderBase.pollNext increment",
+            "checked": "Counts once per non-null record before emit. SourceOperatorStreamTask does not also increment the operator numRecordsIn."
+          },
+          {
+            "location": "SourceReader / SourceReaderContext / SplitEnumeratorContext interfaces",
+            "checked": "Signature narrowing and javadoc only. Implementations in main code were updated."
+          },
+          {
+            "location": "OperatorCoordinatorMetricGroup, SourceReaderMetricGroup, SplitEnumeratorMetricGroup",
+            "checked": "Interface declarations only; checked the implementations against their contracts."
+          },
+          {
+            "location": "UnregisteredMetricsGroup factories and UnregisteredSourceReaderMetricGroup",
+            "checked": "Returns non-null counters and IO group; gauge setters are no-ops."
+          },
+          {
+            "location": "UnregisteredMetricsGroup.DummyGauge / UnregisteredSplitEnumeratorMetricGroup",
+            "checked": "DummyGauge is unused. setUnassignedSplitsGauge returns null despite the documented contract."
+          },
+          {
+            "location": "MetricNames constants",
+            "checked": "Values are distinct and do not collide with existing IO names."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup constructor, wrap, mock",
+            "checked": "Registers the errors counter and idle gauge once per initReader; the Long gauge ternary is correctly typed."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.isIdling, idlingStarted, recordEmitted, getNumRecordsInErrorsCounter",
+            "checked": "Sentinel logic is correct; checked the callers of idlingStarted."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.watermarkEmitted",
+            "checked": "The UNDEFINED sentinel is safe here because WatermarkToDataOutput only forwards increasing watermarks."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup.eventTimeEmitted, getLastEmitTime",
+            "checked": "The UNDEFINED sentinel collides with NO_TIMESTAMP."
+          },
+          {
+            "location": "InternalSourceReaderMetricGroup gauge setters and getIOMetricGroup",
+            "checked": "Delegate to the parent group; a duplicate name is ignored with a warning."
+          },
+          {
+            "location": "SourceCoordinatorContext.metricGroup",
+            "checked": "Still returns null as before; only the type changed."
+          },
+          {
+            "location": "SourceOperator.initReader and anonymous context",
+            "checked": "Wraps the operator group and returns it from the context; Kafka addGroup still delegates to the parent."
+          },
+          {
+            "location": "SourceOperator.open",
+            "checked": "Passes the proxy group to the event time logic; registration still goes to the operator group."
+          },
+          {
+            "location": "SourceOperator.emitNext, emitNextNotReading, pollNext",
+            "checked": "The first poll bypasses idle tracking."
+          },
+          {
+            "location": "SourceOperator.MetricTrackingOutput",
+            "checked": "All four DataOutput methods forward. The timestamp is read after the downstream chain has seen the reused record."
+          },
+          {
+            "location": "TestingReaderContext and TestingSplitEnumeratorContext",
+            "checked": "Return the unregistered specialised groups."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Records without a timestamp re-register the event-time lag gauge on every record",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/metrics/groups/InternalSourceReaderMetricGroup.java",
+            "line": 111,
+            "trigger": "Any source whose records have no timestamp, e.g. WatermarkStrategy.noWatermarks() on a source calling output.collect(record), in streaming or batch.",
+            "wrong_behavior": "Each record logs 'Name collision: Group already contains a Metric with the name currentEmitEventTimeLag' at WARN, with synchronized map operations on the hot path. This floods logs and badly hurts throughput. The gauge that was registered reports now - Long.MIN_VALUE, an overflowed garbage value, although no event time exists.",
+            "evidence": "SourceOutputWithWatermarks.java:101 and NoOpTimestampsAndWatermarks.java:91 pass TimestampAssigner.NO_TIMESTAMP (Long.MIN_VALUE). StreamRecord.replace(value, ts) sets hasTimestamp=true (StreamRecord.java:115-120), so MetricTrackingOutput (SourceOperator.java:464) calls eventTimeEmitted(Long.MIN_VALUE). That equals UNDEFINED (InternalSourceReaderMetricGroup.java:41,108), so lastEventTime stays UNDEFINED and gauge() runs again each time. AbstractMetricGroup.addMetric warns on every duplicate (lines 415-426).",
+            "confidence": 0.97
+          },
+          {
+            "title": "First poll bypasses idle tracking, so a reader idle from the start reports sourceIdleTime 0",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 337,
+            "trigger": "A subtask that gets no split (parallelism greater than the split count), or whose first poll returns NOTHING_AVAILABLE and whose availability future does not complete for a long time.",
+            "wrong_behavior": "idlingStarted() is never called, so sourceIdleTime stays 0 for as long as the reader is idle. Event-time lag also assumes the source is busy in this state.",
+            "evidence": "emitNextNotReading returns convertToInternalStatus(sourceReader.pollNext(currentMainOutput)) directly (SourceOperator.java:337). Only the private pollNext() (lines 363-369), used in READING mode, calls idlingStarted(). After NOTHING_AVAILABLE the task waits on the availability future and does not poll again.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Event time is read from the reused StreamRecord after chained operators may have mutated it",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 463,
+            "trigger": "Object reuse enabled, with the source chained to an operator that rewrites the record's timestamp, such as assignTimestampsAndWatermarks (TimestampsAndWatermarksOperator calls element.setTimestamp).",
+            "wrong_behavior": "currentEmitEventTimeLag reflects the downstream operator's timestamp (or an erased flag), not the one the source emitted.",
+            "evidence": "MetricTrackingOutput calls output.emitRecord(streamRecord) first and then hasTimestamp()/getTimestamp() (SourceOperator.java:461-465). AsyncDataOutputToOutput.emitRecord passes the same instance to output.collect (SourceOperatorStreamTask.java:183-185), and ChainingOutput does not copy. The mutation in TimestampsAndWatermarksOperator was not re-read in this review.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Unregistered split enumerator group returns null from setUnassignedSplitsGauge",
+            "file": "flink-metrics/flink-metrics-core/src/main/java/org/apache/flink/metrics/groups/UnregisteredMetricsGroup.java",
+            "line": 176,
+            "trigger": "An enumerator that stores the result, e.g. gauge = metricGroup().setUnassignedSplitsGauge(g), and later uses it while running against UnregisteredMetricsGroup.createSplitEnumeratorMetricGroup().",
+            "wrong_behavior": "NullPointerException, although the interface documents that the supplied gauge is returned.",
+            "evidence": "SplitEnumeratorMetricGroup.java javadoc says '@return the supplied gauge'; the implementation is 'return null;'.",
+            "confidence": 0.8
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 10430,
+        "cache_read_input_tokens": 292974,
+        "cache_creation_input_tokens": 75882,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10430,
+            "cacheReadInputTokens": 292974,
+            "cacheCreationInputTokens": 75882,
+            "webSearchRequests": 0,
+            "costUSD": 0.4371454,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3673,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 75882,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4371454,
+        "estimated_cost_usd": null,
+        "duration_s": 63.99
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. collect(record) passes NO_TIMESTAMP (Long.MIN_VALUE), StreamRecord.replace sets hasTimestamp=true, and eventTimeEmitted compares against UNDEFINED, which is also Long.MIN_VALUE. AbstractMetricGroup.addMetric logs a WARN on every collision (lines 415-426)."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. SourceOperator.java:337 calls sourceReader.pollNext directly. Only the private pollNext() helper calls idlingStarted(), and it is used only in READING mode."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. With object reuse, AsyncDataOutputToOutput and ChainingOutput pass the same StreamRecord instance on, and TimestampsAndWatermarksOperator.java:102 calls element.setTimestamp on it before MetricTrackingOutput reads the timestamp."
+          },
+          {
+            "ids": [
+              "runtime-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The sourceIdleTime gauge and getLastEmitTime() both read idleStartTime twice, while recordEmitted() writes Long.MAX_VALUE on the task thread. Reporters evaluate gauges on other threads, and no lock or local copy protects the reads."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. UnregisteredMetricsGroup.java:176 returns null although the interface added in this commit documents '@return the supplied gauge'. The public factory and TestingSplitEnumeratorContext expose it to connector authors."
+          },
+          {
+            "ids": [
+              "contracts-C4"
+            ],
+            "decision": "drop",
+            "reason": "The return type change is the deliberate purpose of the commit. Both interfaces are @PublicEvolving, and the project's japicmp configuration (pom.xml:2072) excludes such APIs from compatibility checks between minor versions."
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "decision": "drop",
+            "reason": "No production reader calls the pending gauge setters; only the test MockRecordEmitter does. First-registration-wins is the existing AbstractMetricGroup.addMetric policy (lines 415-426), and it already applies to any gauge that successive readers register on a shared context."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Records without a timestamp re-register the event-time lag gauge and log a WARN for every record",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 464,
+            "failure": "When a source calls `output.collect(record)` and no timestamp assigner is set (e.g. `WatermarkStrategy.noWatermarks()`), the record is built with `replace(record, NO_TIMESTAMP)`. That sets `hasTimestamp=true` with the value `Long.MIN_VALUE`, so this check passes and `eventTimeEmitted(Long.MIN_VALUE)` is called. `UNDEFINED` in `InternalSourceReaderMetricGroup` is also `Long.MIN_VALUE`, so `lastEventTime` stays undefined and every record calls `gauge(currentEmitEventTimeLag)` again. From the second record on, `AbstractMetricGroup.addMetric` takes a lock and logs a 'Name collision' WARN per record, which floods the logs and slows the source, and the registered gauge reports an overflowed lag.",
+            "fix": "Skip the call when the timestamp equals `TimestampAssigner.NO_TIMESTAMP`, either here or at the top of `eventTimeEmitted`, so the gauge is registered only once a real event time is seen."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "First poll bypasses idle tracking, so a reader that starts idle reports sourceIdleTime 0",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 337,
+            "failure": "The OUTPUT_NOT_INITIALIZED branch calls `sourceReader.pollNext(currentMainOutput)` directly instead of the new `pollNext()` helper, which is the only caller of `idlingStarted()`. If the first poll returns NOTHING_AVAILABLE, for example on a subtask that has no split, the task waits on the availability future and does not poll again. `sourceIdleTime` then stays 0 for as long as that subtask is idle, which is the case the metric is meant to show.",
+            "fix": "Use `return convertToInternalStatus(pollNext());` in this branch."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Event time is read after chained operators may have changed the reused StreamRecord",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/SourceOperator.java",
+            "line": 462,
+            "failure": "`output.emitRecord(streamRecord)` runs the whole operator chain before `hasTimestamp()` and `getTimestamp()` are read. With object reuse enabled, `ChainingOutput` passes the same instance downstream, and a chained `assignTimestampsAndWatermarks` overwrites its timestamp through `element.setTimestamp(newTimestamp)` (TimestampsAndWatermarksOperator.java:102). `currentEmitEventTimeLag` then reports the downstream operator's timestamp instead of the one the source emitted, so the value depends on the object reuse setting.",
+            "fix": "Read the timestamp and the has-timestamp flag into local variables before calling `output.emitRecord(streamRecord)`, and use those for the metric update."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Gauges read idleStartTime twice and can report huge bogus values when racing with the task thread",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/metrics/groups/InternalSourceReaderMetricGroup.java",
+            "line": 59,
+            "failure": "Metric reporters evaluate this gauge on their own thread while the task thread calls `recordEmitted()`, which sets `idleStartTime = Long.MAX_VALUE`. If that write lands between `isIdling()` and the second read of `idleStartTime`, `sourceIdleTime` becomes `now - Long.MAX_VALUE`, a huge negative number. `getLastEmitTime()` (line 124) has the same double read, so `currentEmitEventTimeLag` can jump to roughly `Long.MAX_VALUE - lastEventTime`.",
+            "fix": "Read `idleStartTime` once into a local variable in both places, and use that local for the ACTIVE check and the calculation. Making the field volatile guarantees a single fresh read."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Unregistered SplitEnumeratorMetricGroup returns null instead of the supplied gauge",
+            "file": "flink-metrics/flink-metrics-core/src/main/java/org/apache/flink/metrics/groups/UnregisteredMetricsGroup.java",
+            "line": 176,
+            "failure": "`SplitEnumeratorMetricGroup.setUnassignedSplitsGauge` documents '@return the supplied gauge', but this implementation returns null. An enumerator that keeps the returned gauge and uses it later throws a NullPointerException when it runs against `createSplitEnumeratorMetricGroup()`. `TestingSplitEnumeratorContext` in the connector test utilities returns this group.",
+            "fix": "Return `unassignedSplitsGauge` instead of `null`."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 8006,
+        "cache_read_input_tokens": 212911,
+        "cache_creation_input_tokens": 66639,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 8006,
+            "cacheReadInputTokens": 212911,
+            "cacheCreationInputTokens": 66639,
+            "webSearchRequests": 0,
+            "costUSD": 0.7358461999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1905,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 66639,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7358461999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 60.265
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:36:46.942302+00:00"
+}

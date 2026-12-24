@@ -1,0 +1,983 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-32110",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "d137c12877fa2b21688acd3a89bb947975b0553a",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] copy() returns null although the operator was made chainable\n`flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java:139`\n\n- **Failure:** In thread mode with Python operator chaining enabled, a job such as `ds.key_by(..).window(..).process(f).map(g)` with equal parallelism makes the window operator a chain head. PythonOperatorChainingOptimizer.areOperatorsChainable now accepts it, and createChainedTransformation calls copy() on it. The null result is passed into the OneInputTransformation as the operator, so building the job fails with a NullPointerException.\n- **Fix:** Return `new EmbeddedPythonWindowOperator<>(config, pythonFunctionInfo, getInputTypeInfo(), outputTypeInfo, windowSerializer)` from copy(), as the keyed sibling operator does.\n\n## 2. [BLOCKING] Non-window state uses VoidNamespace with the window serializer\n`flink-python/pyflink/fn_execution/embedded/state_impl.py:85`\n\n- **Failure:** In the window operator, `_get_or_create_keyed_state` registers all state with the window serializer but sets the namespace to VoidNamespace.INSTANCE. The count-window assigner state, the session `merging-window-set` map and `context.global_state()` state never set another namespace. TimeWindow/CountWindow/GlobalWindow.Serializer then has to serialize a VoidNamespace and throws ClassCastException. On RocksDB this happens at first access, and on the heap backend checkpoints and savepoints fail.\n- **Fix:** Register global state, assigner state and merging-window-set with VoidNamespaceSerializer. Use the window serializer only for state whose namespace is set to a window (window contents, trigger state, per-window state).\n\n## 3. [BLOCKING] Session merge overwrites the target window's reducing/aggregating state\n`flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py:135`\n\n- **Failure:** In thread mode, take a session window with reduce() or aggregate() where an out-of-order element bridges two existing sessions. MergingWindowSet keeps one session's state window as the target and passes only the others as sources. merge_namespaces combines only the sources and then calls update() on the target without reading its current value. Everything accumulated in the target session is silently lost; AggregatingStateImpl has the same fault at line 185.\n- **Fix:** After combining the sources, switch to the target namespace, read its current raw value and, if it is not None, merge it with the combined value before update(). Do this in both ReducingStateImpl and AggregatingStateImpl.\n\n## 4. [BLOCKING] Aggregating merge uses get_result() outputs as accumulators\n`flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py:171`\n\n- **Failure:** In thread mode, take a session window aggregate() whose result differs from its accumulator, for example an average over (sum, count), where an element bridges two existing sessions. merge_namespaces reads each source with self.get(), which returns agg_function.get_result(accumulator). That result is passed to agg_function.merge() and/or written back as the accumulator, even with only one source. The job then crashes on the next access or emits wrong aggregates.\n- **Fix:** Read the raw accumulator in merge_namespaces with `self._value_converter.to_internal(self._state.value())` instead of self.get().\n\n## 5. [BLOCKING] Timer callback is chosen by assigner type, not by the timer's time domain\n`flink-python/pyflink/fn_execution/datastream/embedded/operations.py:251`\n\n- **Failure:** In thread mode, combine an event-time assigner with a processing-time trigger, for example TumblingEventTimeWindows with ProcessingTimeTrigger or ContinuousProcessingTimeTrigger. Processing-time timers are sent to window_operator.on_event_time because on_timer_func is fixed by window_assigner.is_event_time(). The trigger's on_processing_time never runs, so the window does not fire and its contents are silently dropped at cleanup. The reverse combination, such as GlobalWindows with event-time timers, is also misrouted; process mode dispatches on the timer type.\n- **Fix:** Pass the time domain from onEventTime/onProcessingTime through invokeUserFunction to the Python side, for example through the timer context, and choose on_event_time or on_processing_time from it.\n\n## 6. [MAJOR] side_output_late_data breaks in thread mode\n`flink-python/pyflink/datastream/data_stream.py:2742`\n\n- **Failure:** Thread-mode windows with `.side_output_late_data(tag)` previously ran on the external operator, which supports side outputs, and now run on EmbeddedPythonWindowOperator, which does not. With get_side_output(tag), PythonConfigUtil.processSideOutput casts the operator to AbstractExternalDataStreamPythonFunctionOperator and throws ClassCastException at submission. Without it, WindowOperator yields `(tag, value)` for each late record. The embedded pipeline converts that tuple as normal output, which corrupts the main stream or crashes the converter.\n- **Fix:** Until the embedded operator supports side outputs, keep using ExternalPythonKeyedProcessOperator for window operations that use side outputs, at least when `late_data_output_tag` is set.\n\n## 7. [MAJOR] GlobalWindow timers fail with ClassCastException in getWindow()\n`flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java:203`\n\n- **Failure:** In thread mode, use GlobalWindows with a trigger that registers a timer, such as a custom timeout trigger. When the timer fires, Python calls getWindow(), whose return type erases to org.apache.flink.table.runtime.operators.window.Window. The namespace is a streaming-API GlobalWindow, which does not extend that class. The compiler-inserted cast throws ClassCastException and the task fails.\n- **Fix:** Remove the `extends Window` bound on W, or have getWindow() return Object, so that no cast to the table-runtime Window is generated.\n\n## 8. [MAJOR] Custom window types are all converted to GlobalWindow\n`flink-python/pyflink/fn_execution/datastream/embedded/operations.py:211`\n\n- **Failure:** In thread mode, take a user WindowAssigner with its own window class and serializer. The else branch selects GlobalWindowConverter, so every custom window becomes the same Java GlobalWindow namespace. On the heap backend, the state of different windows is mixed together. The Java side was given ByteArrayWrapperSerializer for this case, so serializing the GlobalWindow for RocksDB or a checkpoint throws ClassCastException.\n- **Fix:** Select GlobalWindowConverter only for the global window coder. For other coders, add a converter that encodes the window with its coder into a ByteArrayWrapper, or fall back to the external operator in data_stream.py.\n\n## 9. [MAJOR] ListState.get() became lazy, so reading and then clearing loses data\n`flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py:77`\n\n- **Failure:** In thread mode, an existing KeyedProcessFunction may run `items = state.get(); state.clear(); for i in items: ...`. get() is now a generator function, so the Java state is read only at the first iteration, after clear() has already run. The loop silently yields nothing, whereas get() previously returned an eagerly built list. Iterating the result twice also yields nothing the second time, and `if state.get()` is now always true.\n- **Fix:** Read eagerly and return an iterable list: `states = self._value_converter.to_internal(self._state.get()); return states if states else []`.\n\n## 10. [MINOR] on_timer is invoked twice per timer and the first iterator is never closed\n`flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java:144`\n\n- **Failure:** On every window timer, invokeUserFunction calls `on_timer` once and discards the result, then calls it again and iterates that result. The Python method is a generator, so the trigger logic does not run twice. Each firing still makes an extra call into Python and creates a generator wrapper that is never explicitly closed, unlike the second one.\n- **Fix:** Delete the first `interpreter.invokeMethod(\"operation\", \"on_timer\", timer.getTimestamp());` statement.",
+  "review_usage": {
+    "input_tokens": 72,
+    "output_tokens": 77165,
+    "cache_read_input_tokens": 3080156,
+    "cache_creation_input_tokens": 443495,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 62,
+        "outputTokens": 65734,
+        "cacheReadInputTokens": 2698669,
+        "cacheCreationInputTokens": 325008,
+        "webSearchRequests": 0,
+        "costUSD": 2.2273629,
+        "thinkingTokens": 32568,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 325008
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 17161,
+        "cacheReadInputTokens": 381487,
+        "cacheCreationInputTokens": 118487,
+        "webSearchRequests": 0,
+        "costUSD": 1.3674534,
+        "thinkingTokens": 7137,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 118487
+      }
+    },
+    "reported_cost_usd": 3.5948163,
+    "estimated_cost_usd": null,
+    "duration_s": 489.75300000000004
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.92,
+    "matched_excerpt": "Each firing still makes an extra call into Python and creates a generator wrapper that is never explicitly closed, unlike the second one.",
+    "reasoning": "Finding 10 points to the exact buggy statement in EmbeddedPythonWindowOperator.java, the redundant `on_timer` invocation whose result is discarded, and recommends deleting it, which matches the fix. It also gives the mechanism: the returned generator wrapper is never closed, unlike the second one, and this happens on every timer firing. It does not use the words \"native memory leak\" and rates the issue only MINOR, but the unclosed Python object wrapper is the root cause.\n\nThe other nine findings describe concrete failure scenarios with specific mechanisms. They were not verified here, but none looks stylistic or clearly speculative, so none is counted as noise.",
+    "total_findings": 10,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 642,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4051,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 642,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4051,
+          "webSearchRequests": 0,
+          "costUSD": 0.0229061,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 203,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4051,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0229061,
+      "estimated_cost_usd": null,
+      "duration_s": 4.626
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ed2c3f3e4a89",
+  "scoring_hash": "4ed23a8b50a8",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "dev-requirements.txt, pom.xml, setup.py, NOTICE (pemja 0.2.4)",
+            "checked": "All four version declarations are bumped consistently. The pemja internals were not inspected."
+          },
+          {
+            "location": "data_stream.py _get_one_input_stream_operator WINDOW branch",
+            "checked": "Checked constructor argument order, the serializer types against operator generics and converters, and side-output handling."
+          },
+          {
+            "location": "embedded/operations.py OneInputOperation/TwoInputOperation imports",
+            "checked": "on_timer forwards the generator. No change in behavior."
+          },
+          {
+            "location": "extract_process_function PROCESS/CO_PROCESS",
+            "checked": "Renamed Java arguments are passed correctly. No keyed backend is set for non-keyed functions."
+          },
+          {
+            "location": "extract_process_function KEYED_PROCESS/KEYED_CO_PROCESS",
+            "checked": "The new state path calls backend.getPartitionedState with VoidNamespace. Serializer initialization happens in both heap and batch backends."
+          },
+          {
+            "location": "extract_process_function WINDOW",
+            "checked": "Compared with process/operations.py: converter selection, timer dispatch, element and timestamp arguments, late-data output."
+          },
+          {
+            "location": "InternalWindowTimerContext",
+            "checked": "Key and window conversion match the Java context methods."
+          },
+          {
+            "location": "runtime_context.py state getters and set/get backend",
+            "checked": "Delegation to KeyedStateBackend and the namespace and serializer used for user state."
+          },
+          {
+            "location": "state_impl.py StateImpl.set_current_namespace and ValueStateImpl",
+            "checked": "window_converter is only needed on window paths."
+          },
+          {
+            "location": "ListStateImpl get/add/merge_namespaces",
+            "checked": "Java mergeNamespaces is used. get() became a generator."
+          },
+          {
+            "location": "ReducingStateImpl/AggregatingStateImpl merge_namespaces",
+            "checked": "Compared with InternalMergingState semantics: target content and accumulator handling."
+          },
+          {
+            "location": "MapStateImpl get/items/keys/values",
+            "checked": "The get converter fix is correct and null guards replace the UserFacingMapState wrapper."
+          },
+          {
+            "location": "InternalTimerServiceImpl",
+            "checked": "Argument order (namespace, timestamp) matches Java InternalTimerService."
+          },
+          {
+            "location": "window_operator.py merging_sets_state",
+            "checked": "The descriptor path works through MapStateImpl, but uses the window serializer with VoidNamespace."
+          },
+          {
+            "location": "converters.py window converters",
+            "checked": "Java constructors and getters exist. GlobalWindow is the fallback for unknown coders."
+          },
+          {
+            "location": "operation_utils.py and embedded/operations.py plumbing",
+            "checked": "keyed_state_backend is passed in the right positions."
+          },
+          {
+            "location": "embedded/state_impl.py KeyedStateBackend",
+            "checked": "Compared with DefaultKeyedStateStore and AbstractKeyedStateBackend.getPartitionedState."
+          },
+          {
+            "location": "PythonOperatorChainingOptimizer",
+            "checked": "The new upOperator entry requires a working copy()."
+          },
+          {
+            "location": "AbstractOne/TwoInput embedded operators",
+            "checked": "getKeyedStateBackend is set before the exec and is null for non-keyed operators."
+          },
+          {
+            "location": "EmbeddedPythonWindowOperator constructor/open/proto",
+            "checked": "Compared with the keyed sibling. Timer service name 'window-timers' differs from process mode 'user-timers'; no cross-mode restore is promised."
+          },
+          {
+            "location": "onEventTime/onProcessingTime/invokeUserFunction",
+            "checked": "Time domain propagation and the number of invocations."
+          },
+          {
+            "location": "copy, getFunctionContext, WindowContextImpl, WindowTimerContextImpl",
+            "checked": "copy returns null. getWindow performs a generic cast to the table Window class."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "copy() returns null but the operator was made chainable, so job construction fails",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 139,
+            "trigger": "Thread mode with default python.operator-chaining.enabled=true: ds.key_by(..).window(..).process(f).map(g), with equal parallelism.",
+            "wrong_behavior": "The optimizer treats the window operator as a chain head and calls copy(), which returns null. The chained transformation is built with a null operator, so execute() fails with an NPE. The process-mode sibling returns a real copy that keeps the namespace serializer.",
+            "evidence": "PythonOperatorChainingOptimizer.java areOperatorsChainable now lists EmbeddedPythonWindowOperator as upOperator. createChainedTransformation calls ((DataStreamPythonFunctionOperator) upOperator).copy(...). EmbeddedPythonWindowOperator.java:139 returns null. EmbeddedPythonKeyedProcessOperator.copy returns a new instance.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Non-window state is registered with the window serializer but VoidNamespace as namespace",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 85,
+            "trigger": "Thread mode: a count window (the assigner's tumble/slide count state via runtime_context.get_state), a session window ('merging-window-set' map state), or state from global_state() or open() in a window function. Then either use the RocksDB backend, or take a checkpoint on the heap backend.",
+            "wrong_behavior": "The state holds VoidNamespace.INSTANCE under TimeWindow/CountWindow/GlobalWindow.Serializer, and nothing sets a window namespace. RocksDB throws ClassCastException on first access while serializing the namespace. Heap works in memory but fails when the snapshot serializes the namespace, so checkpoints and savepoints fail. Process mode and the Java WindowOperator do not do this; Java uses VoidNamespaceSerializer for such state.",
+            "evidence": "KeyedStateBackend._get_or_create_keyed_state passes (JVoidNamespace_INSTANCE, self._window_serializer). The WINDOW branch builds it with getWindowSerializer(). AbstractKeyedStateBackend.getPartitionedState:413-418 creates the state with that serializer and sets the namespace. window.py CountTumblingWindowAssigner.assign_windows uses get_runtime_context().get_state. window_operator.py WindowContext.global_state returns runtime_context. The existing tests pass only because no checkpoint or RocksDB is involved.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Merging reducing/aggregating state overwrites the target window's existing contents",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 85,
+            "trigger": "Thread mode session window with reduce() (or a ContinuousEventTimeTrigger's fire-time state): window A holds data, then a later element or a bridging window causes a merge where A is the target state window and B is a source.",
+            "wrong_behavior": "merge_namespaces combines only the sources and then update()s the target with that value. The data already in the target is lost, so results are wrong. InternalMergingState semantics, and the remote backend, merge the sources into the target.",
+            "evidence": "MergingWindowSet.add_window removes the target state window from merged_state_windows (merged_state_windows.remove(merged_state_window)). ReducingStateImpl.merge_namespaces (lines 117-135) and AggregatingStateImpl.merge_namespaces (167-185) never read the target before self._state.update(merged).",
+            "confidence": 0.93
+          },
+          {
+            "title": "AggregatingState merge feeds get_result() outputs into merge() and stores them as the accumulator",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 167,
+            "trigger": "Thread mode: session window .aggregate(AggregateFunction) where get_result differs in type or value from the accumulator (e.g. an average), and windows merge.",
+            "wrong_behavior": "self.get() returns agg_function.get_result(accumulator). Those outputs are passed to agg_function.merge and written back as the accumulator, which crashes on the next add/get or gives wrong aggregates. Even a single source gets converted to an output value.",
+            "evidence": "AggregatingStateImpl.get returns self._agg_function.get_result(accumulator). merge_namespaces uses source_state = self.get(), then merge and update.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Timer callback chosen by assigner time type rather than the fired timer's domain",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 251,
+            "trigger": "Thread mode: an event-time window with a processing-time trigger (e.g. TumblingEventTimeWindows + ContinuousProcessingTimeTrigger or ProcessingTimeTrigger), or GlobalWindows with a trigger registering event-time timers.",
+            "wrong_behavior": "A processing-time timer is delivered to on_event_time (and the reverse). The trigger's on_processing_time never runs, so windows never fire or behave wrongly. Process mode dispatches by timer_type.",
+            "evidence": "operations.py:251-260 defines on_timer_func once based on window_assigner.is_event_time(). EmbeddedPythonWindowOperator.onEventTime and onProcessingTime both call invokeUserFunction(timer) without a time domain. process/input_handler.py:93-105 switches on timer_type.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Late-data side output is unsupported in thread mode but not rejected",
+            "file": "flink-python/pyflink/datastream/data_stream.py",
+            "line": 2742,
+            "trigger": "Thread mode with .side_output_late_data(tag), with or without get_side_output(tag).",
+            "wrong_behavior": "With get_side_output, PythonConfigUtil.processSideOutput casts the upstream operator to AbstractExternalDataStreamPythonFunctionOperator and throws ClassCastException at submission. Without it, a late record makes the window operator yield (tag, value), which the Java operator converts and collects as a normal main output, causing a crash or corrupt output. The test was moved to process mode only.",
+            "evidence": "window_operator.py process_element yields self.late_data_output_tag, value. EmbeddedPythonWindowOperator and processElement collect every result through outputDataConverter. PythonConfigUtil.java:153-157 performs the cast.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Timers on GlobalWindows throw ClassCastException in getWindow()",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 203,
+            "trigger": "Thread mode: GlobalWindows with a trigger that registers a processing-time or event-time timer (e.g. ContinuousProcessingTimeTrigger or a custom trigger), and the timer fires.",
+            "wrong_behavior": "W is bounded by org.apache.flink.table.runtime.operators.window.Window, so `return timer.getNamespace()` has a checkcast to that class. The namespace is the streaming-api GlobalWindow, which does not extend it, and the task fails.",
+            "evidence": "The class declares W extends Window and imports the table-runtime Window. streaming GlobalWindow extends org.apache.flink.streaming.api.windowing.windows.Window. data_stream.py passes GlobalWindow.Serializer to this operator.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Custom window types are converted to GlobalWindow",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 211,
+            "trigger": "Thread mode with a user WindowAssigner whose serializer is not Time, Count or Global (the Java side then uses ByteArrayWrapperSerializer).",
+            "wrong_behavior": "GlobalWindowConverter.to_external turns every custom window into the Java GlobalWindow singleton, which is then used with ByteArrayWrapperSerializer. This gives a ClassCastException or merged and lost window identity. Process mode supports this case, and thread mode does not reject it.",
+            "evidence": "operations.py:206-211 falls back to GlobalWindowConverter for any non-Time/Count coder. data_stream.py's else branch selects ByteArrayWrapperSerializer.",
+            "confidence": 0.85
+          },
+          {
+            "title": "on_timer invoked twice and the first PyIterator is never closed",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 144,
+            "trigger": "Every window timer firing in thread mode.",
+            "wrong_behavior": "The first invokeMethod result is discarded without close(). Because on_timer returns a lazy generator it probably does not run the trigger twice, but each firing creates an unreleased Python iterator reference, a likely native leak. The keyed sibling calls it once. Whether pemja releases unclosed PyIterators on GC was not verified.",
+            "evidence": "Lines 144-148 call invokeMethod(\"operation\",\"on_timer\",..) twice. Only the second result is closed.",
+            "confidence": 0.7
+          },
+          {
+            "title": "ListState.get() in thread-mode keyed functions now returns a one-shot generator",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 77,
+            "trigger": "An existing thread-mode KeyedProcessFunction doing len(state.get()), indexing it, iterating it twice, or testing `if state.get()`.",
+            "wrong_behavior": "It previously returned a list. It now returns a generator, which is always truthy, has no len and is exhausted after one pass. Process-mode return behavior was not verified.",
+            "evidence": "ListStateImpl.get changed from `return self._value_converter.to_internal(self._state.get())` to a function containing `yield from states`.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Direct getPartitionedState skips descriptor serializer initialization done by DefaultKeyedStateStore",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 83,
+            "reason": "AbstractKeyedStateBackend.getOrCreateKeyedState:357-358 and BatchExecutionKeyedStateBackend:169-170 both call initializeSerializerUnlessSet."
+          },
+          {
+            "title": "Bypassing the Java UserFacing state wrappers causes null iteration errors",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 213,
+            "reason": "MapStateImpl items, keys and values, and ListStateImpl.get, now guard against null or empty results before iterating."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 24,
+        "output_tokens": 21346,
+        "cache_read_input_tokens": 1149821,
+        "cache_creation_input_tokens": 123437,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 24,
+            "outputTokens": 27076,
+            "cacheReadInputTokens": 1149821,
+            "cacheCreationInputTokens": 123437,
+            "webSearchRequests": 0,
+            "costUSD": 0.8795381000000002,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 11534,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 123437,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8795381000000002,
+        "estimated_cost_usd": null,
+        "duration_s": 357.033
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "dev-requirements.txt, pom.xml, setup.py, NOTICE",
+            "checked": "pemja 0.2.3 to 0.2.4 is bumped consistently; the library internals were not inspected."
+          },
+          {
+            "location": "data_stream.py:_get_one_input_stream_operator",
+            "checked": "Thread mode now picks EmbeddedPythonWindowOperator. Checked the serializer choice, side outputs, chaining and restore."
+          },
+          {
+            "location": "embedded/operations.py: extract_process_function (PROCESS, KEYED_PROCESS, CO_PROCESS, KEYED_CO_PROCESS)",
+            "checked": "The keyed state backend is wired up before open; state names and VoidNamespace serializer match the old RuntimeContext path."
+          },
+          {
+            "location": "embedded/operations.py: WINDOW branch",
+            "checked": "Open and close order, timer callbacks, choice of time domain, late-data output."
+          },
+          {
+            "location": "process_function.py:InternalWindowTimerContext",
+            "checked": "Key and window are read from the current timer."
+          },
+          {
+            "location": "runtime_context.py: state getters and backend setter",
+            "checked": "Delegate to KeyedStateBackend; traced namespace handling through getPartitionedState."
+          },
+          {
+            "location": "state_impl.py:StateImpl.set_current_namespace",
+            "checked": "Converts the window and sets it on a Java state object shared by name."
+          },
+          {
+            "location": "state_impl.py:ValueStateImpl/ListStateImpl",
+            "checked": "Value access; list get on null; list merge delegates to Java mergeNamespaces."
+          },
+          {
+            "location": "state_impl.py:ReducingStateImpl/AggregatingStateImpl merge_namespaces",
+            "checked": "Compared with MergingWindowSet's source list and accumulator semantics."
+          },
+          {
+            "location": "state_impl.py:MapStateImpl",
+            "checked": "The get converter fix and the null guards on items, keys and values."
+          },
+          {
+            "location": "timerservice_impl.py:InternalTimerServiceImpl",
+            "checked": "Register and delete convert the namespace and forward to the Java timer service."
+          },
+          {
+            "location": "window_operator.py:open",
+            "checked": "The merging-window-set state is created through the embedded backend with the window serializer."
+          },
+          {
+            "location": "converters.py: window converters",
+            "checked": "Java window classes match the serializers; GlobalWindow is a different class hierarchy from table Window."
+          },
+          {
+            "location": "operation_utils.py and embedded/operations.py constructors",
+            "checked": "keyed_state_backend is threaded through positionally."
+          },
+          {
+            "location": "embedded/state_impl.py:KeyedStateBackend",
+            "checked": "getPartitionedState is always called with VoidNamespace, including when the serializer is a window serializer."
+          },
+          {
+            "location": "PythonOperatorChainingOptimizer.areOperatorsChainable",
+            "checked": "The window operator is now chainable as upstream; followed the path to copy()."
+          },
+          {
+            "location": "AbstractOne/TwoInputEmbeddedPythonFunctionOperator",
+            "checked": "The backend is passed to Python; it is null for non-keyed operators and unused there."
+          },
+          {
+            "location": "EmbeddedPythonWindowOperator: constructor, open, createUserDefinedFunctionsProto",
+            "checked": "Timer service is created before super.open; the key converter is set."
+          },
+          {
+            "location": "EmbeddedPythonWindowOperator: onEventTime, onProcessingTime, invokeUserFunction",
+            "checked": "Output timestamp, iterator ownership, repeated invocation."
+          },
+          {
+            "location": "EmbeddedPythonWindowOperator: getFunctionContext, getTimerContext, copy, context classes",
+            "checked": "copy returns null; checked the generic casts in getWindow."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Reducing/aggregating merge overwrites the target window's state",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 135,
+            "trigger": "Thread mode, session windows with reduce(). Window A holds a value and element B arrives so that they merge. MergingWindowSet keeps A's state window as the target and removes it from the sources, leaving the other state windows as sources.",
+            "wrong_behavior": "merge_namespaces combines only the sources and then calls update() on the target, replacing what the target already held. Accumulated elements are lost and window results are wrong. This affects window contents and trigger ReducingState (for example a count trigger). AggregatingStateImpl does the same at line 185.",
+            "evidence": "merging_window_set.py:103 `merged_state_windows.remove(merged_state_window)` then passes the rest to merge; window_operator.py:265 calls window_state.merge_namespaces(state_window_result, merged_state_windows); state_impl.py:117-135 and 167-185 never read the target before update().",
+            "confidence": 0.92
+          },
+          {
+            "title": "AggregatingState merge merges get_result outputs instead of accumulators",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 171,
+            "trigger": "Thread mode, session window .aggregate() where the output type differs from the accumulator, e.g. an average with accumulator (sum, count), and two windows merge.",
+            "wrong_behavior": "self.get() returns get_result(acc). That value is passed to agg_function.merge and stored back as the accumulator, so the job crashes or produces wrong aggregates.",
+            "evidence": "state_impl.py:147-153 get() returns self._agg_function.get_result(accumulator); lines 169-185 use that as source_state for merge() and update().",
+            "confidence": 0.95
+          },
+          {
+            "title": "State is accessed with VoidNamespace under a window namespace serializer",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 85,
+            "trigger": "Thread mode with session windows (the merging-window-set MapState), or a ProcessWindowFunction using context.global_state().",
+            "wrong_behavior": "The state is registered with TimeWindow.Serializer and its namespace is set to VoidNamespace, which nothing changes afterwards. RocksDB serializes the namespace on access and should throw ClassCastException. The heap backend stores it and should fail when a checkpoint serializes the namespace, so the job cannot checkpoint.",
+            "evidence": "KeyedStateBackend._get_or_create_keyed_state passes JVoidNamespace_INSTANCE with self._window_serializer; operations.py WINDOW builds it with getWindowSerializer(); window_operator.py:331-335 creates merging-window-set through it; AbstractKeyedStateBackend.getPartitionedState (lines 392-420) calls setCurrentNamespace(namespace) and registers with that serializer. WindowContext.global_state returns runtime_context, which uses the same backend. No checkpoint or RocksDB run was executed.",
+            "confidence": 0.88
+          },
+          {
+            "title": "copy() returns null, so chaining after a thread-mode window fails",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 167,
+            "trigger": "Thread mode with default operator chaining: ds.key_by(..).window(..).process(..).map(f).",
+            "wrong_behavior": "The optimizer treats the window operator as a chainable upstream and calls copy(), gets null and builds a transformation with a null operator. Job graph construction fails with an NPE.",
+            "evidence": "PythonOperatorChainingOptimizer.java:429-434 adds EmbeddedPythonWindowOperator as upstream; createChainedTransformation lines 294-314 use the copy() result; EmbeddedPythonWindowOperator.copy returns null, while the keyed sibling returns a new instance.",
+            "confidence": 0.95
+          },
+          {
+            "title": "side_output_late_data now fails or misbehaves in thread mode",
+            "file": "flink-python/pyflink/datastream/data_stream.py",
+            "line": 2742,
+            "trigger": "Thread mode with .side_output_late_data(tag) followed by get_side_output(tag). This ran on the external operator before the commit.",
+            "wrong_behavior": "processSideOutput casts the upstream Python operator to AbstractExternalDataStreamPythonFunctionOperator, which throws ClassCastException when the job is submitted. Without get_side_output, late elements are yielded as (tag, value) tuples into the main output converter, corrupting output or crashing.",
+            "evidence": "PythonConfigUtil.java:152-157 casts unconditionally; window_operator.py:423 yields (late_data_output_tag, value); embedded/operations.py:56-58 converts every item as main output. The test for this was moved to process mode only.",
+            "confidence": 0.88
+          },
+          {
+            "title": "GlobalWindow timers hit ClassCastException in getWindow()",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 203,
+            "trigger": "Thread mode, GlobalWindows with a trigger that registers a timer (processing-time or event-time trigger); the timer fires and Python calls window_timer_context.window().",
+            "wrong_behavior": "The namespace is a streaming GlobalWindow, but W is bounded by table.runtime...window.Window, so the compiler-inserted cast in getWindow() throws and the task fails.",
+            "evidence": "Class declares W extends org.apache.flink.table.runtime.operators.window.Window (abstract, implements Comparable only); data_stream.py:2734-2737 uses streaming GlobalWindow.Serializer; converters.py GlobalWindowConverter registers GlobalWindow.get().",
+            "confidence": 0.82
+          },
+          {
+            "title": "Timer callback chosen by assigner type rather than timer time domain",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 253,
+            "trigger": "Thread mode, event-time window assigner with a processing-time trigger (or the reverse).",
+            "wrong_behavior": "A processing-time timer is dispatched to on_event_time, so trigger.on_processing_time never runs and the window does not fire. Process mode dispatches by the timer's type.",
+            "evidence": "operations.py:253-262 binds one on_timer_func from window_assigner.is_event_time(); the Java onProcessingTime and onEventTime both call on_timer(timestamp) only; process/input_handler.py:93-105 dispatches on timer_type.",
+            "confidence": 0.95
+          },
+          {
+            "title": "on_timer is invoked twice and the first iterator is never closed",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 142,
+            "trigger": "Every window timer firing.",
+            "wrong_behavior": "The first invokeMethod returns a generator wrapper that is discarded without iteration or close(), leaking a Python object reference per timer and growing memory in a long-running job. User logic does not run twice because the generator is lazy.",
+            "evidence": "invokeUserFunction lines 142-146 call invokeMethod(\"operation\",\"on_timer\",..) twice; FunctionOperation.on_timer contains yield; only the second PyIterator is closed. The leak depends on pemja having no finalizer for PyIterator, which was not checked.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Timers are lost when restoring thread-mode window jobs from earlier checkpoints",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 97,
+            "trigger": "A window job configured with execution-mode=thread ran on ExternalPythonKeyedProcessOperator before this commit; it is upgraded and restored from a savepoint.",
+            "wrong_behavior": "Restored timers belong to the service \"user-timers\", but the new operator only registers \"window-timers\", so pending windows never fire. The state written by the external path may also not match the typed serializers used now.",
+            "evidence": "ExternalPythonKeyedProcessOperator.java:112 uses getInternalTimerService(\"user-timers\", ...); EmbeddedPythonWindowOperator.open uses \"window-timers\". State serializer compatibility was not verified.",
+            "confidence": 0.5
+          },
+          {
+            "title": "Processing-time timer after endInput hits a closed window operator",
+            "file": "flink-python/pyflink/fn_execution/datastream/window/window_operator.py",
+            "line": 341,
+            "trigger": "Bounded input in thread mode with processing-time windows: a timer fires after endInput() has called operation.close() and before timers are quiesced.",
+            "wrong_behavior": "close() sets trigger_context to None, so on_processing_time raises AttributeError and fails the job.",
+            "evidence": "AbstractOneInputEmbeddedPythonFunctionOperator.endInput (lines 138-142) invokes operation close; WindowOperator.close nulls trigger_context. Whether a timer can run in that interval was not proven.",
+            "confidence": 0.35
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Keyed process state becomes unreadable after switching from RuntimeContext to the keyed state backend",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 82,
+            "reason": "For non-window operators the serializer is VoidNamespaceSerializer with the same names and descriptors, and getOrCreateKeyedState initializes descriptor serializers and applies TTL (AbstractKeyedStateBackend.java:355-364)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 20,
+        "output_tokens": 19005,
+        "cache_read_input_tokens": 805999,
+        "cache_creation_input_tokens": 94847,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 20,
+            "outputTokens": 19005,
+            "cacheReadInputTokens": 805999,
+            "cacheCreationInputTokens": 94847,
+            "webSearchRequests": 0,
+            "costUSD": 0.6500779,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 9824,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 94847,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6500779,
+        "estimated_cost_usd": null,
+        "duration_s": 124.09
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "ReducingState/AggregatingState merge_namespaces overwrites the target window's existing contents",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 117,
+            "trigger": "Thread mode, session windows with reduce() or aggregate() (or a CountTrigger, which uses ReducingState). A new element bridges or merges two or more existing windows, so the sources are non-empty and the target state window already holds data.",
+            "wrong_behavior": "Only the source values are merged, then update() writes them over the target. The target's earlier value is lost, giving wrong sums or counts.",
+            "evidence": "state_impl.py:117-139 and 167-189 never read the target before _state.update. merging_window_set.py removes merged_state_window (the target) from merged_state_windows before calling merge. The InternalMergingState contract (internal_state.py:77) merges sources into the target; the process-mode remote backend (fn_execution/state_impl.py:1160-1172) commits the target and merges into it.",
+            "confidence": 0.95
+          },
+          {
+            "title": "AggregatingStateImpl.merge_namespaces merges get_result() outputs and stores them as the accumulator",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 171,
+            "trigger": "Thread mode, session window aggregate() where the accumulator differs from the result, e.g. an average with a (sum, count) accumulator, when windows merge.",
+            "wrong_behavior": "self.get() returns agg_function.get_result(acc). agg_function.merge then receives results rather than accumulators, and the output is written back as the accumulator. This crashes or corrupts the aggregate, even with a single source.",
+            "evidence": "state_impl.py:154-160 get() applies get_result; lines 171-189 use get() and then update(to_external(merged)).",
+            "confidence": 0.97
+          },
+          {
+            "title": "merging-window-set and global state keep namespace VoidNamespace under the window serializer",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 84,
+            "trigger": "Thread mode: (a) any session window (merging_sets_state is obtained once and never gets set_current_namespace); (b) a ProcessWindowFunction using context.global_state().get_state(...). Time or count windows, on the RocksDB backend at first access, or on the heap backend at checkpoint.",
+            "wrong_behavior": "TimeWindow.Serializer or CountWindow.Serializer is asked to serialize VoidNamespace.INSTANCE and throws ClassCastException. Session windows fail with RocksDB, or checkpoints fail with heap state.",
+            "evidence": "state_impl.py:83-87 calls getPartitionedState(VoidNamespace.INSTANCE, self._window_serializer, ...). AbstractKeyedStateBackend.java:400-418 sets that namespace on the state. window_operator.py:335 creates the MapState and never sets a namespace. window_operator.py:200-201 global_state returns runtime_context, which never sets one either.",
+            "confidence": 0.88
+          },
+          {
+            "title": "Timer callback chosen by assigner type instead of the fired timer's type",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 252,
+            "trigger": "Thread mode, TumblingEventTimeWindows with ProcessingTimeTrigger or ContinuousProcessingTimeTrigger (or a processing-time assigner with an event-time trigger).",
+            "wrong_behavior": "A processing-time timer is dispatched to on_event_time, so trigger.on_event_time runs (CONTINUE) and the window never fires on it. Process mode dispatches by timer type.",
+            "evidence": "operations.py:252-261 selects on window_assigner.is_event_time(). EmbeddedPythonWindowOperator.onEventTime/onProcessingTime both call the same on_timer without a time domain. process/input_handler.py:93-106 dispatches by timer_type.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Late-data side output is emitted into the main stream in thread mode",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 123,
+            "trigger": "Thread mode with side_output_late_data(tag) and a late element. Before this commit, windows in thread mode ran on the external operator, which supports it.",
+            "wrong_behavior": "window_operator yields (tag, value). The embedded pipeline converts that tuple as a normal output, so the main stream is corrupted or the conversion crashes, and the side output stays empty.",
+            "evidence": "window_operator.py:421-423 yields the tuple. embedded/operations.py _output_elements converts every item. EmbeddedPythonWindowOperator passes hasSideOutput=false and has no side-output handling. The test was moved to ProcessWindowTests only.",
+            "confidence": 0.95
+          },
+          {
+            "title": "EmbeddedPythonWindowOperator.copy returns null, but the operator is now chainable",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 150,
+            "trigger": "Thread mode: ds.key_by(..).window(..).process(f).map(g) with equal parallelism and chaining enabled.",
+            "wrong_behavior": "The chaining optimizer calls upOperator.copy(), gets null and fails with an NPE while building the job graph.",
+            "evidence": "EmbeddedPythonWindowOperator.java:150-153 returns null. PythonOperatorChainingOptimizer.java:429-434 adds the window operator as a chainable upstream, and lines 294-299 use copy()'s result.",
+            "confidence": 0.95
+          },
+          {
+            "title": "GlobalWindow timers throw ClassCastException",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 204,
+            "trigger": "Thread mode, GlobalWindows with any trigger that registers a timer (e.g. ContinuousProcessingTimeTrigger), when the timer fires.",
+            "wrong_behavior": "getWindow() returns W, bounded by the table runtime Window. The timer namespace is a streaming GlobalWindow, which is not a subclass of it, so the inserted checkcast throws.",
+            "evidence": "The operator declares W extends org.apache.flink.table.runtime.operators.window.Window. That class only implements Comparable; streaming GlobalWindow extends the streaming Window. converters.py GlobalWindowConverter creates the streaming GlobalWindow.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Custom window types are converted to GlobalWindow",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 207,
+            "trigger": "Thread mode with a user WindowAssigner that uses its own window class and serializer (the ByteArrayWrapperSerializer branch in data_stream.py). This worked before through the external operator.",
+            "wrong_behavior": "Every namespace maps to JGlobalWindow, so windows collapse or are lost. ByteArrayWrapperSerializer then receives a GlobalWindow object and throws ClassCastException.",
+            "evidence": "operations.py:207-212 falls back to GlobalWindowConverter for any coder other than TimeWindow or CountWindow. data_stream.py still routes thread mode to EmbeddedPythonWindowOperator for custom serializers.",
+            "confidence": 0.85
+          },
+          {
+            "title": "on_timer is invoked twice and the first generator is never closed",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 157,
+            "trigger": "Every window timer firing in thread mode.",
+            "wrong_behavior": "The first invokeMethod's returned generator wrapper is discarded without close(), leaking a Python reference on each firing. It does not execute the body unless pemja eagerly iterates, which I did not verify.",
+            "evidence": "EmbeddedPythonWindowOperator.java:155-161 has two on_timer invocations. FunctionOperation.on_timer is a generator (yield from). The sibling EmbeddedPythonKeyedProcessOperator.java:146-148 calls it once.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Thread-mode window state and timers from before the upgrade are not picked up",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 101,
+            "trigger": "Restore a savepoint from a job that ran windows with python.execution-mode=thread before this commit (it used ExternalPythonKeyedProcessOperator).",
+            "wrong_behavior": "Timers were stored under 'user-timers' but the new operator registers 'window-timers', so pending windows never fire. State serializers may also differ, which was not verified.",
+            "evidence": "ExternalPythonKeyedProcessOperator.java:112 uses \"user-timers\"; the new operator uses \"window-timers\" at line 101.",
+            "confidence": 0.55
+          }
+        ],
+        "coverage": [
+          {
+            "location": "dev-requirements.txt / pom.xml / setup.py / NOTICE",
+            "checked": "pemja 0.2.3 to 0.2.4 is consistent across files; pemja internals not inspected."
+          },
+          {
+            "location": "data_stream.py _get_one_input_stream_operator",
+            "checked": "Thread-mode routing and serializer selection; custom and global window serializers give problems (see concerns)."
+          },
+          {
+            "location": "embedded/operations.py extract_process_function (PROCESS, KEYED_PROCESS, CO_PROCESS, KEYED_CO_PROCESS)",
+            "checked": "Renamed context arguments and keyed backend wiring set before open; getPartitionedState initializes serializers."
+          },
+          {
+            "location": "embedded/operations.py WINDOW branch",
+            "checked": "Converter choice, element path and timer dispatch; two defects."
+          },
+          {
+            "location": "process_function.py InternalWindowTimerContext",
+            "checked": "timestamp, window and key accessors match the Java methods."
+          },
+          {
+            "location": "runtime_context.py get_*_state / set/get backend",
+            "checked": "Delegation to KeyedStateBackend; namespace is not set for global state."
+          },
+          {
+            "location": "state_impl.py StateImpl, ValueStateImpl",
+            "checked": "Namespace conversion and value conversion."
+          },
+          {
+            "location": "state_impl.py ListStateImpl",
+            "checked": "Generator get() handles null; window operator materializes it; mergeNamespaces argument order."
+          },
+          {
+            "location": "state_impl.py Reducing/Aggregating merge_namespaces",
+            "checked": "Executed by hand; target lost and result/accumulator confusion."
+          },
+          {
+            "location": "state_impl.py MapStateImpl",
+            "checked": "The _v_converter fix and null guards on entries, keys and values."
+          },
+          {
+            "location": "timerservice_impl.py InternalTimerServiceImpl",
+            "checked": "Argument order (namespace, time) matches the Java InternalTimerService."
+          },
+          {
+            "location": "window_operator.py open (merging set)",
+            "checked": "Embedded backend MapState path; namespace never set."
+          },
+          {
+            "location": "converters.py window converters",
+            "checked": "Java classes and accessors; GlobalWindow class mismatch with the operator's type bound."
+          },
+          {
+            "location": "operation_utils.py / embedded/operations.py plumbing",
+            "checked": "keyed_state_backend argument order passed through correctly."
+          },
+          {
+            "location": "embedded/state_impl.py KeyedStateBackend",
+            "checked": "getPartitionedState behavior read in AbstractKeyedStateBackend."
+          },
+          {
+            "location": "PythonOperatorChainingOptimizer",
+            "checked": "New chainable upstream requires a working copy()."
+          },
+          {
+            "location": "AbstractOne/TwoInputEmbeddedPythonFunctionOperator",
+            "checked": "keyed_state_backend is set and passed; null only for non-keyed operators."
+          },
+          {
+            "location": "EmbeddedPythonWindowOperator (constructor, open, protos, onEventTime, onProcessingTime, contexts, copy, invokeUserFunction)",
+            "checked": "Compared with the keyed-process sibling; key conversion and timestamps fine; defects listed."
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Direct getPartitionedState skips state serializer initialization",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 84,
+            "reason": "AbstractKeyedStateBackend.getOrCreateKeyedState (lines 357-359) calls initializeSerializerUnlessSet itself."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 19653,
+        "cache_read_input_tokens": 742849,
+        "cache_creation_input_tokens": 106724,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 19653,
+            "cacheReadInputTokens": 742849,
+            "cacheCreationInputTokens": 106724,
+            "webSearchRequests": 0,
+            "costUSD": 0.6977469,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 11210,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 106724,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6977469,
+        "estimated_cost_usd": null,
+        "duration_s": 127.368
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "copy() at EmbeddedPythonWindowOperator:139 returns null. areOperatorsChainable accepts the operator as upstream, and createChainedTransformation passes the null result to OneInputTransformation without a check."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "_get_or_create_keyed_state pairs VoidNamespace.INSTANCE with the window serializer. The count assigner state, merging-window-set and global_state never set another namespace. The Time, Count and Global serializers are typed, so serializing VoidNamespace throws ClassCastException."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "MergingWindowSet removes the target state window from the sources, and merge_namespaces then calls update() on the target without reading it. The sources are non-empty when an element bridges two or more existing sessions. A merge with a single existing window has no sources and is harmless."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "AggregatingStateImpl.get() applies get_result, and merge_namespaces passes that output to merge() and stores it as the accumulator. This is a separate root cause from the target overwrite."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C7",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "on_timer_func is fixed by window_assigner.is_event_time(), and Java passes no time domain. Process mode dispatches on timer_type in input_handler.py."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C5",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "window_operator.py:423 yields (tag, value) and the embedded pipeline converts every item as main output. processSideOutput also casts unconditionally to the external operator. Before this commit, thread-mode windows ran on the external operator, so this is a regression of a public API."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C6",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "W is bounded by the table-runtime Window, and streaming GlobalWindow does not extend it. The inserted cast in getWindow() therefore fails for every GlobalWindow timer."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "The else branch at operations.py:211 maps every other coder to GlobalWindowConverter, while data_stream.py still sends custom serializers to the embedded operator with ByteArrayWrapperSerializer."
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "runtime-C8",
+              "statements-C9"
+            ],
+            "decision": "report",
+            "reason": "The duplicate call at line 144 is confirmed, and its result is neither used nor closed. on_timer is a lazy generator, so user logic does not run twice, which limits the effect to MINOR."
+          },
+          {
+            "ids": [
+              "contracts-C10"
+            ],
+            "decision": "report",
+            "reason": "get() changed from an eager list to a lazy generator whose body reads the Java state only on first iteration. Reading, clearing and then iterating now silently yields nothing in existing keyed functions."
+          },
+          {
+            "ids": [
+              "runtime-C9",
+              "statements-C10"
+            ],
+            "decision": "drop",
+            "reason": "The timer service names differ, but this requires restoring state across a swap to a different operator class with different state serializers. I found no compatibility promise for that swap in the code."
+          },
+          {
+            "ids": [
+              "runtime-C10"
+            ],
+            "decision": "drop",
+            "reason": "Only a timer mail queued in the short interval between endInput and finish could hit this. The close-in-endInput behavior is existing shared code in AbstractOneInputEmbeddedPythonFunctionOperator, applies equally to the other embedded keyed operators, and was not changed here."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct: AbstractKeyedStateBackend.getOrCreateKeyedState lines 357-358 initialize the serializer."
+          },
+          {
+            "ids": [
+              "contracts-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct: MapStateImpl items, keys and values and ListStateImpl.get check for null or empty results before iterating."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct: non-window operators use the default VoidNamespaceSerializer with matching namespace, and getOrCreateKeyedState applies TTL and serializer initialization."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "copy() returns null although the operator was made chainable",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 139,
+            "failure": "In thread mode with Python operator chaining enabled, a job such as `ds.key_by(..).window(..).process(f).map(g)` with equal parallelism makes the window operator a chain head. PythonOperatorChainingOptimizer.areOperatorsChainable now accepts it, and createChainedTransformation calls copy() on it. The null result is passed into the OneInputTransformation as the operator, so building the job fails with a NullPointerException.",
+            "fix": "Return `new EmbeddedPythonWindowOperator<>(config, pythonFunctionInfo, getInputTypeInfo(), outputTypeInfo, windowSerializer)` from copy(), as the keyed sibling operator does."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Non-window state uses VoidNamespace with the window serializer",
+            "file": "flink-python/pyflink/fn_execution/embedded/state_impl.py",
+            "line": 85,
+            "failure": "In the window operator, `_get_or_create_keyed_state` registers all state with the window serializer but sets the namespace to VoidNamespace.INSTANCE. The count-window assigner state, the session `merging-window-set` map and `context.global_state()` state never set another namespace. TimeWindow/CountWindow/GlobalWindow.Serializer then has to serialize a VoidNamespace and throws ClassCastException. On RocksDB this happens at first access, and on the heap backend checkpoints and savepoints fail.",
+            "fix": "Register global state, assigner state and merging-window-set with VoidNamespaceSerializer. Use the window serializer only for state whose namespace is set to a window (window contents, trigger state, per-window state)."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Session merge overwrites the target window's reducing/aggregating state",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 135,
+            "failure": "In thread mode, take a session window with reduce() or aggregate() where an out-of-order element bridges two existing sessions. MergingWindowSet keeps one session's state window as the target and passes only the others as sources. merge_namespaces combines only the sources and then calls update() on the target without reading its current value. Everything accumulated in the target session is silently lost; AggregatingStateImpl has the same fault at line 185.",
+            "fix": "After combining the sources, switch to the target namespace, read its current raw value and, if it is not None, merge it with the combined value before update(). Do this in both ReducingStateImpl and AggregatingStateImpl."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Aggregating merge uses get_result() outputs as accumulators",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 171,
+            "failure": "In thread mode, take a session window aggregate() whose result differs from its accumulator, for example an average over (sum, count), where an element bridges two existing sessions. merge_namespaces reads each source with self.get(), which returns agg_function.get_result(accumulator). That result is passed to agg_function.merge() and/or written back as the accumulator, even with only one source. The job then crashes on the next access or emits wrong aggregates.",
+            "fix": "Read the raw accumulator in merge_namespaces with `self._value_converter.to_internal(self._state.value())` instead of self.get()."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Timer callback is chosen by assigner type, not by the timer's time domain",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 251,
+            "failure": "In thread mode, combine an event-time assigner with a processing-time trigger, for example TumblingEventTimeWindows with ProcessingTimeTrigger or ContinuousProcessingTimeTrigger. Processing-time timers are sent to window_operator.on_event_time because on_timer_func is fixed by window_assigner.is_event_time(). The trigger's on_processing_time never runs, so the window does not fire and its contents are silently dropped at cleanup. The reverse combination, such as GlobalWindows with event-time timers, is also misrouted; process mode dispatches on the timer type.",
+            "fix": "Pass the time domain from onEventTime/onProcessingTime through invokeUserFunction to the Python side, for example through the timer context, and choose on_event_time or on_processing_time from it."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "side_output_late_data breaks in thread mode",
+            "file": "flink-python/pyflink/datastream/data_stream.py",
+            "line": 2742,
+            "failure": "Thread-mode windows with `.side_output_late_data(tag)` previously ran on the external operator, which supports side outputs, and now run on EmbeddedPythonWindowOperator, which does not. With get_side_output(tag), PythonConfigUtil.processSideOutput casts the operator to AbstractExternalDataStreamPythonFunctionOperator and throws ClassCastException at submission. Without it, WindowOperator yields `(tag, value)` for each late record. The embedded pipeline converts that tuple as normal output, which corrupts the main stream or crashes the converter.",
+            "fix": "Until the embedded operator supports side outputs, keep using ExternalPythonKeyedProcessOperator for window operations that use side outputs, at least when `late_data_output_tag` is set."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "GlobalWindow timers fail with ClassCastException in getWindow()",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 203,
+            "failure": "In thread mode, use GlobalWindows with a trigger that registers a timer, such as a custom timeout trigger. When the timer fires, Python calls getWindow(), whose return type erases to org.apache.flink.table.runtime.operators.window.Window. The namespace is a streaming-API GlobalWindow, which does not extend that class. The compiler-inserted cast throws ClassCastException and the task fails.",
+            "fix": "Remove the `extends Window` bound on W, or have getWindow() return Object, so that no cast to the table-runtime Window is generated."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Custom window types are all converted to GlobalWindow",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/operations.py",
+            "line": 211,
+            "failure": "In thread mode, take a user WindowAssigner with its own window class and serializer. The else branch selects GlobalWindowConverter, so every custom window becomes the same Java GlobalWindow namespace. On the heap backend, the state of different windows is mixed together. The Java side was given ByteArrayWrapperSerializer for this case, so serializing the GlobalWindow for RocksDB or a checkpoint throws ClassCastException.",
+            "fix": "Select GlobalWindowConverter only for the global window coder. For other coders, add a converter that encodes the window with its coder into a ByteArrayWrapper, or fall back to the external operator in data_stream.py."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "ListState.get() became lazy, so reading and then clearing loses data",
+            "file": "flink-python/pyflink/fn_execution/datastream/embedded/state_impl.py",
+            "line": 77,
+            "failure": "In thread mode, an existing KeyedProcessFunction may run `items = state.get(); state.clear(); for i in items: ...`. get() is now a generator function, so the Java state is read only at the first iteration, after clear() has already run. The loop silently yields nothing, whereas get() previously returned an eagerly built list. Iterating the result twice also yields nothing the second time, and `if state.get()` is now always true.",
+            "fix": "Read eagerly and return an iterable list: `states = self._value_converter.to_internal(self._state.get()); return states if states else []`."
+          },
+          {
+            "severity": "MINOR",
+            "title": "on_timer is invoked twice per timer and the first iterator is never closed",
+            "file": "flink-python/src/main/java/org/apache/flink/streaming/api/operators/python/embedded/EmbeddedPythonWindowOperator.java",
+            "line": 144,
+            "failure": "On every window timer, invokeUserFunction calls `on_timer` once and discards the result, then calls it again and iterates that result. The Python method is a generator, so the trigger logic does not run twice. Each firing still makes an extra call into Python and creates a generator wrapper that is never explicitly closed, unlike the second one.",
+            "fix": "Delete the first `interpreter.invokeMethod(\"operation\", \"on_timer\", timer.getTimestamp());` statement."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 17161,
+        "cache_read_input_tokens": 381487,
+        "cache_creation_input_tokens": 118487,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 17161,
+            "cacheReadInputTokens": 381487,
+            "cacheCreationInputTokens": 118487,
+            "webSearchRequests": 0,
+            "costUSD": 1.3674534,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7137,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 118487,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.3674534,
+        "estimated_cost_usd": null,
+        "duration_s": 132.72
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:16:47.957678+00:00"
+}

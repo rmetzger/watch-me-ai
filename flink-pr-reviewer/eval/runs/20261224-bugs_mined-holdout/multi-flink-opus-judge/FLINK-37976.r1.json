@@ -1,0 +1,691 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-37976",
+  "subsystem": "table-runtime",
+  "split": "holdout",
+  "introducing_sha": "2d158168e397045a2034946b890f260c2933974a",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Records recovered into an existing epoch are never counted, causing hangs or lost results\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java:163`\n\n- **Failure:** On a fresh controller, recovery(r, new Watermark(Long.MIN_VALUE), 0) matches the initial epoch, as does any second record recovered with an already known watermark. submitRecord then skips epochManager.onRecord(), the only place that increments ongoingRecordCount, but completeRecord still decrements it. If r completes before the next watermark, the count is -1, so the closed epoch never satisfies `ongoingRecordCount == 0` and its watermark and all later epochs' results are held forever. If the watermark arrives first, the epoch finishes and is popped while r is in flight, so the watermark overtakes r and r's result is collected into a detached epoch and never emitted.\n- **Fix:** Increment the count when an existing epoch is passed, for example by calling epoch.incrementCount() in the `epoch != null` branch, or by adding an EpochManager.onEpoch(epoch) like the one in the flink-runtime EpochManager.\n\n## 2. [BLOCKING] pendingElements() modifies the live finishedBuffer while building the snapshot\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java:106`\n\n- **Failure:** Trigger: key K has a finished record held behind an earlier unfinished epoch, plus an active (and possibly blocked) record, when pendingElements() is called for a checkpoint. mergedMap.merge stores finishedBuffer's own deque, and the following push() and addAll() add the active and blocked records to that live deque. output() removes only one occurrence per record, so the extra entries stay after the records are emitted. Later snapshots then contain duplicates and already emitted records, which are replayed as duplicate output after a restore, and the buffer grows with each checkpoint.\n- **Fix:** Build the result from new deques, for example `mergedMap.computeIfAbsent(key, k -> new ArrayDeque<>()).addAll(value)` for both finishedBuffer and blockingBuffer, so internal deques are never stored in the returned map.\n\n## 3. [BLOCKING] Snapshot places the active record before earlier finished records of the same key\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java:115`\n\n- **Failure:** Trigger: for key K, r1 has finished but waits behind an earlier epoch, and r2 is in flight when pendingElements() runs. Finished records are merged first, but the active record is then added with Deque.push(), which inserts at the head, so the result is [r2, r1, ...]. Replaying that deque through recovery() processes and emits r2 before r1. This breaks the per-key order the controller exists to guarantee and can give wrong final results for changelog input.\n- **Fix:** Append the active record with add()/addLast() instead of push(), giving the order finished, active, blocked.\n\n## 4. [MAJOR] Replaying the per-key snapshot through recovery() can create epochs in the wrong watermark order\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java:150`\n\n- **Failure:** pendingElements() returns an unordered per-key map, so a key-by-key replay can recover key A's record from epoch W=5 before key B's record from epoch W=3 or the initial Long.MIN_VALUE epoch. The first call closes and pops the empty initial epoch and emits watermark 5. For B, getProperEpoch() then finds no exact match, and submitWatermark() appends the older epoch at the tail. B's result is emitted after watermark 5, which it originally preceded, so downstream can drop it as late, and a regressed watermark is also emitted. No operator calls this yet, but neither method states an ordering requirement.\n- **Fix:** Make recovery independent of replay order, for example by having the controller recover all pending records together, sorted by epoch watermark while keeping the per-key order. Alternatively, return the snapshot in epoch order and have recovery() reject a watermark lower than the active epoch's.",
+  "review_usage": {
+    "input_tokens": 32,
+    "output_tokens": 29843,
+    "cache_read_input_tokens": 729719,
+    "cache_creation_input_tokens": 179107,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 28,
+        "outputTokens": 25425,
+        "cacheReadInputTokens": 654926,
+        "cacheCreationInputTokens": 137730,
+        "webSearchRequests": 0,
+        "costUSD": 0.8707186,
+        "thinkingTokens": 13085,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 137730
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 4,
+        "outputTokens": 4418,
+        "cacheReadInputTokens": 74793,
+        "cacheCreationInputTokens": 41377,
+        "webSearchRequests": 0,
+        "costUSD": 0.43435060000000003,
+        "thinkingTokens": 1428,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 41377
+      }
+    },
+    "reported_cost_usd": 1.3050692000000002,
+    "estimated_cost_usd": null,
+    "duration_s": 101.64399999999999
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "submitRecord then skips epochManager.onRecord(), the only place that increments ongoingRecordCount, but completeRecord still decrements it.",
+    "reasoning": "Finding 1 identifies the exact root cause: when an existing epoch is passed on the recovery path, incrementCount() is never called, yet completeRecord still decrements. It also describes both consequences in the ground truth (a negative count that blocks later watermarks and epochs, and an epoch finishing early while records are in flight) and suggests the correct fix.\n\nThe other three findings are distinct, concrete defect claims about snapshotting and recovery: mutation of the live finishedBuffer, per-key ordering in the snapshot, and epoch ordering on replay. Each gives a specific trigger. The fourth is somewhat speculative, since the review itself notes that no operator calls this yet and it depends on the replay order a future caller chooses. It is counted as likely noise. The second and third appear plausible and substantive.",
+    "total_findings": 4,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 489,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2735,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 489,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2735,
+          "webSearchRequests": 0,
+          "costUSD": 0.016112099999999997,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2735,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.016112099999999997,
+      "estimated_cost_usd": null,
+      "duration_s": 3.804
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "c290385b1559",
+  "scoring_hash": "dddbd682fe25",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamElementQueueEntry (visibility)",
+            "checked": "Widening an @Internal interface to public; implementations in the queue package are unaffected."
+          },
+          {
+            "location": "AecRecord ctors/reset/setters/getters/toString",
+            "checked": "reset assigns all three fields; getters are consistent with their use in the controller."
+          },
+          {
+            "location": "AecRecord.equals/hashCode",
+            "checked": "Used by finishedBuffer removal. It delegates to the mutable content equality of Epoch, but the same epoch reference is reflexively equal."
+          },
+          {
+            "location": "Epoch ctor/collect/setOutput/counters/getWatermark",
+            "checked": "setOutput keeps the first consumer, which captures the same epoch each time."
+          },
+          {
+            "location": "Epoch.tryFinish/close/free",
+            "checked": "Compared with the runtime EpochManager.Epoch. It drains outputs, then finishes when CLOSED and count is 0, so it depends on the count being incremented for every submitted record."
+          },
+          {
+            "location": "Epoch.equals/hashCode/toString",
+            "checked": "Content-based over mutable fields; only reached through AecRecord."
+          },
+          {
+            "location": "EpochManager ctor/onRecord",
+            "checked": "The initial epoch has watermark MIN_VALUE and onRecord increments the count."
+          },
+          {
+            "location": "EpochManager.getProperEpoch",
+            "checked": "Its only caller is recovery; the returned epoch is not incremented."
+          },
+          {
+            "location": "EpochManager.onNonRecord/completeOneRecord/tryFinishInQueue",
+            "checked": "Compared with the runtime sibling: order is close, offer, try finish. Emission goes downstream synchronously and no re-entry path was found."
+          },
+          {
+            "location": "EpochManager.close/getActiveEpoch",
+            "checked": "Clears the queues only."
+          },
+          {
+            "location": "KeyAccountingUnit",
+            "checked": "Matches the runtime KeyAccountingUnit; the added ifOccupy returns true when the key is free, which matches its use."
+          },
+          {
+            "location": "RecordsBuffer.enqueueRecord/pop/finish/output",
+            "checked": "Size counters and the move between buffers are consistent."
+          },
+          {
+            "location": "RecordsBuffer.pendingElements",
+            "checked": "Deque aliasing and per-key order are wrong."
+          },
+          {
+            "location": "RecordsBuffer.sizeToString/close/getters",
+            "checked": "sizeToString is used only for debug logging."
+          },
+          {
+            "location": "TableAsyncExecutionController ctor/registerMetrics",
+            "checked": "Fields are assigned correctly and each gauge maps to its getter."
+          },
+          {
+            "location": "completeRecord",
+            "checked": "Order of finish, release, collect, epoch completion and trigger verified."
+          },
+          {
+            "location": "recovery/submitRecord",
+            "checked": "Count accounting and epoch reconstruction are wrong on the recovery path."
+          },
+          {
+            "location": "submitWatermark/pendingElements",
+            "checked": "Compared with AsyncWaitOperator, whose snapshot keeps watermarks in order."
+          },
+          {
+            "location": "outputRecord/close/test accessors",
+            "checked": "Key and index are derived consistently."
+          },
+          {
+            "location": "trigger/tryOccupyKey/ifOccupy/getKey",
+            "checked": "The key is free before pop; asyncInvoke exceptions are wrapped."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Recovered records that find an existing epoch are not counted in it",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 163,
+            "trigger": "Restore a record with epoch watermark Long.MIN_VALUE, which matches the initial epoch, or a second record of any already recreated epoch. recovery() calls submitRecord(record, epoch, idx). Then a watermark arrives before the async call completes.",
+            "wrong_behavior": "The epoch's ongoingRecordCount stays 0 (or too low), so on close it becomes FINISHED and is popped, and the watermark is emitted ahead of the in-flight records. On completion the result is collected into the popped epoch and the count goes negative. tryFinishInQueue never visits that epoch again, so the result is never emitted (data loss after recovery).",
+            "evidence": "submitRecord only calls epochManager.onRecord(), the sole caller of incrementCount, when epoch == null (lines 160-167). Epoch.tryFinish finishes on ongoingRecordCount == 0 && CLOSED. EpochManager.completeOneRecord only decrements, and tryFinishInQueue only walks outputQueue. The sibling runtime EpochManager.onEpoch(epoch) increments ongoingRecordCount for this case.",
+            "confidence": 0.97
+          },
+          {
+            "title": "pendingElements() mutates the live buffers during a snapshot",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 102,
+            "trigger": "Key k has a finished but not yet emitted record (its epoch is behind an unfinished one) and also an active or blocked record. A checkpoint then calls pendingElements().",
+            "wrong_behavior": "mergedMap stores the finishedBuffer deque itself, then pushes the active record and addAll's the blocked records into it. The live finishedBuffer now holds records that have not finished. Later checkpoints contain duplicates, which are replayed as duplicate output after restore. The extra entries can also stay in finishedBuffer after their single output() removal, since they are added again on each snapshot.",
+            "evidence": "Lines 104-125: the first mergedMap.merge inserts `value` by reference; computeIfAbsent(...).push(value) and existingValue.addAll(newValue) then modify that same deque. finishSize is not updated. output() removes only one instance per record.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Snapshot puts the active record ahead of earlier finished records of the same key",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 115,
+            "trigger": "Key k: record r1 has finished but is held behind an earlier epoch, and r2 of the same key is active. A checkpoint is taken.",
+            "wrong_behavior": "The returned deque is [r2, r1, ...]. Replaying it on recovery processes and emits r2 before r1, which breaks the per-key ordering this controller exists to guarantee.",
+            "evidence": "finishedBuffer is merged first, then activeBuffer is added with Deque.push, which inserts at the head.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Recovery cannot rebuild epoch order from the per-key snapshot",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 144,
+            "trigger": "Pending records are A(epoch W1), A(epoch W2), B(epoch W0 < W1). They are replayed through recovery() grouped by key, as pendingElements() returns them.",
+            "wrong_behavior": "getProperEpoch(W0) finds nothing, so submitWatermark(W0) appends a new epoch after W2. Watermarks are then emitted out of order (W0 after W1/W2) and B's result is held behind watermarks it originally preceded, so it can become late downstream.",
+            "evidence": "recovery() only looks up an exact watermark match or appends at the tail through EpochManager.onNonRecord. pendingElements() returns Map<KEY, Deque> with no epoch ordering. AsyncWaitOperator instead snapshots queue.values() in segment order. No operator yet shows the replay order, so that the caller iterates the map key by key is assumed.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Pending watermarks with no following records are not in the snapshot",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 188,
+            "trigger": "Submit record r, then watermark W5 while r is still in flight, then checkpoint and fail.",
+            "wrong_behavior": "The snapshot holds only r with epoch watermark MIN_VALUE. W5 was consumed from the input but not yet emitted, and it is not restored, so downstream timers and windows wait for a later watermark. On an idle or ending source that may never come.",
+            "evidence": "pendingElements() returns only AecRecords; the closing watermark lives in the closed epoch's action and in the newly opened empty epoch, which no record references. AsyncWaitOperator snapshots WatermarkQueueEntry elements too. An operator not yet written could store watermarks separately, but the controller exposes no accessor for them.",
+            "confidence": 0.6
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "outputRecord fails to remove the finished record because AecRecord equality depends on mutable Epoch state",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 192,
+            "reason": "reusedRecord holds the same Epoch and StreamRecord references as the stored AecRecord, and Epoch.equals returns true for identical references whatever their mutable state (Epoch.java equals, `this == obj`)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 9002,
+        "cache_read_input_tokens": 195821,
+        "cache_creation_input_tokens": 54207,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 9002,
+            "cacheReadInputTokens": 195821,
+            "cacheCreationInputTokens": 54207,
+            "webSearchRequests": 0,
+            "costUSD": 0.32644609999999996,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4406,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 54207,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.32644609999999996,
+        "estimated_cost_usd": null,
+        "duration_s": 57.734
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamElementQueueEntry.java:35",
+            "checked": "Interface made public; no runtime or lifecycle change."
+          },
+          {
+            "location": "AecRecord constructors/reset/setters/getters/equals/hashCode",
+            "checked": "Mutable reused instance is only used as a remove() probe on the task thread; equals matches the stored epoch by identity."
+          },
+          {
+            "location": "Epoch constructor/collect/setOutput/count/getWatermark",
+            "checked": "Consumer set once per epoch; counter is balanced only through EpochManager.onRecord."
+          },
+          {
+            "location": "Epoch.tryFinish/close/free/equals/hashCode",
+            "checked": "Head-only draining and watermark action after count reaches 0; depends on an accurate count."
+          },
+          {
+            "location": "EpochManager constructor/onRecord/getProperEpoch",
+            "checked": "getProperEpoch returns an epoch without touching its count; see recovery concern."
+          },
+          {
+            "location": "EpochManager.onNonRecord/completeOneRecord/close/getActiveEpoch/tryFinishInQueue",
+            "checked": "Watermark ordering across closed epochs is correct when counts are balanced."
+          },
+          {
+            "location": "KeyAccountingUnit occupy/ifOccupy/release",
+            "checked": "Same record reference used for occupy and release; task-thread use only."
+          },
+          {
+            "location": "RecordsBuffer enqueueRecord/pop/finish/output",
+            "checked": "Per-key FIFO and counters balanced in the normal path."
+          },
+          {
+            "location": "RecordsBuffer.pendingElements",
+            "checked": "Aliases and mutates live deques and gets order wrong."
+          },
+          {
+            "location": "RecordsBuffer sizeToString/close/metrics/test getters",
+            "checked": "Metric gauges read without synchronisation, monitoring only; close clears all maps."
+          },
+          {
+            "location": "TableAsyncExecutionController constructor/registerMetrics",
+            "checked": "No threads, timers or resources created."
+          },
+          {
+            "location": "TableAsyncExecutionController.completeRecord",
+            "checked": "finish, release, collect, emit, trigger sequence; assumes the mailbox thread, as the test does."
+          },
+          {
+            "location": "TableAsyncExecutionController.recovery",
+            "checked": "Count not incremented and watermark order depends on replay order."
+          },
+          {
+            "location": "TableAsyncExecutionController.submitRecord/submitWatermark",
+            "checked": "Normal path increments the count and enqueues; a failure in asyncInvoke propagates as a RuntimeException."
+          },
+          {
+            "location": "TableAsyncExecutionController pendingElements/outputRecord/close/test getters",
+            "checked": "pendingElements delegates to the faulty buffer method; the others are consistent."
+          },
+          {
+            "location": "TableAsyncExecutionController trigger/tryOccupyKey/ifOccupy/getKey",
+            "checked": "One in-flight record per key; the next one is triggered on completion."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "recovery() reuses an existing epoch without incrementing its ongoing-record count",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 148,
+            "trigger": "After restore, call recovery(r, new Watermark(Long.MIN_VALUE), 0). The initial epoch matches, so this takes the getProperEpoch branch. The same happens for any second record recovered with a watermark already seen. Then r completes, or a watermark arrives.",
+            "wrong_behavior": "submitRecord with a non-null epoch skips epochManager.onRecord(), but completeRecord still calls completeOneRecord, so the count goes negative or undercounts. A count of -1 never satisfies ongoingRecordCount == 0, so the closed head epoch never finishes: the watermark is never emitted and results in all later epochs are held forever (hang). With mixed counts it can reach 0 while records are still in flight, so the watermark overtakes them and their results are collected into an epoch already popped from the queue and are never emitted (data loss).",
+            "evidence": "TableAsyncExecutionController.java:146-148 and 160-166 (onRecord only when epoch == null); EpochManager.onRecord is the only incrementCount caller; completeRecord calls completeOneRecord unconditionally; Epoch.java:98 requires ongoingRecordCount == 0.",
+            "confidence": 0.97
+          },
+          {
+            "title": "pendingElements() mutates the live buffers while collecting the snapshot",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 115,
+            "trigger": "Key K has a finished-but-not-emitted record (held behind an earlier epoch), an active record and possibly blocked records, and pendingElements() is called for a checkpoint.",
+            "wrong_behavior": "mergedMap.merge inserts the live finishedBuffer deque itself (same for blockingBuffer when nothing else is present). The active record is then pushed and the blocked records are addAll'ed into that live deque. Each snapshot permanently adds duplicates to finishedBuffer. output() removes only one occurrence, so stale records remain and are snapshotted again and replayed (duplicate output), and the buffer grows with every checkpoint. The returned deques can also change after the snapshot is taken.",
+            "evidence": "RecordsBuffer.java:102-124: merge() on an absent key stores the passed Deque reference; computeIfAbsent(...).push and existingValue.addAll then modify it; output() at lines 92-99 removes a single element.",
+            "confidence": 0.96
+          },
+          {
+            "title": "pendingElements() puts the active record ahead of finished records of the same key",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 115,
+            "trigger": "Key K: r1 has finished but is still waiting on an earlier epoch (so it is in finishedBuffer), r2 is in flight. Take pendingElements().",
+            "wrong_behavior": "Deque.push is addFirst, so the result is [r2, r1, blocked...]. Replaying after restore processes and emits r2 before r1, breaking per-key order, which for changelog rows can give a wrong final result.",
+            "evidence": "RecordsBuffer.java:113-115: finished entries are merged first, then the active one is push()ed to the head of the deque.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Recovery from a per-key snapshot can regress or reorder watermarks",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 150,
+            "trigger": "The snapshot is grouped by key, so replay yields key A records with epoch watermarks W1 and W5, then key B with W2 (no epoch for W2 exists).",
+            "wrong_behavior": "getProperEpoch(W2) misses, so submitWatermark(W2) is appended after W5. The W2 record lands behind the W5 watermark and is emitted late, and the watermark sent downstream goes backwards. A watermark with no records after it is also not captured at all.",
+            "evidence": "pendingElements() returns Map<KEY, Deque> with no global or epoch order; recovery() at lines 144-151 creates epochs strictly in call order. No operator calls recovery() yet, so the replay order is the open step.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 7117,
+        "cache_read_input_tokens": 126143,
+        "cache_creation_input_tokens": 41448,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 7117,
+            "cacheReadInputTokens": 126143,
+            "cacheCreationInputTokens": 41448,
+            "webSearchRequests": 0,
+            "costUSD": 0.2495883,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3902,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 41448,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.2495883,
+        "estimated_cost_usd": null,
+        "duration_s": 49.588
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamElementQueueEntry visibility",
+            "checked": "Only widened to public; no behavior change."
+          },
+          {
+            "location": "AecRecord ctors, reset, setters, getters",
+            "checked": "Fields assigned correctly; reusedRecord reset happens just before its only use."
+          },
+          {
+            "location": "AecRecord equals/hashCode/toString",
+            "checked": "Value equality over record, mutable epoch and inputIndex; drives the removal in RecordsBuffer.output."
+          },
+          {
+            "location": "Epoch ctor, collect, setOutput, counters, getWatermark",
+            "checked": "setOutput keeps the first consumer, which captures that epoch, so this is consistent."
+          },
+          {
+            "location": "Epoch.tryFinish, close, free",
+            "checked": "Drains output, finishes only when CLOSED with count exactly 0, then runs the watermark action once."
+          },
+          {
+            "location": "Epoch equals/hashCode",
+            "checked": "Built from mutable count and status; no hashed collection is keyed on it."
+          },
+          {
+            "location": "EpochManager ctor, onRecord, getProperEpoch",
+            "checked": "Count increments only in onRecord; lookup returns the first epoch with an equal watermark."
+          },
+          {
+            "location": "EpochManager.onNonRecord, completeOneRecord, tryFinishInQueue, close",
+            "checked": "Head-only finishing keeps watermarks behind earlier records, given correct counts."
+          },
+          {
+            "location": "KeyAccountingUnit occupy, ifOccupy, release",
+            "checked": "ifOccupy is inverted in name only and its caller matches; release compares identity with the same StreamRecord instance."
+          },
+          {
+            "location": "RecordsBuffer ctor, enqueueRecord, pop, finish",
+            "checked": "Blocking, active and finished transitions and size counters are consistent."
+          },
+          {
+            "location": "RecordsBuffer.output",
+            "checked": "Removes the first equal element; the boolean result is ignored."
+          },
+          {
+            "location": "RecordsBuffer.pendingElements",
+            "checked": "Traced deque aliasing and ordering: defective."
+          },
+          {
+            "location": "RecordsBuffer sizeToString, close, metrics getters",
+            "checked": "sizeToString over-counts blocking entries, but it is only used in debug logging."
+          },
+          {
+            "location": "Controller ctor, registerMetrics",
+            "checked": "Fields wired correctly; gauges read the matching getters."
+          },
+          {
+            "location": "Controller.completeRecord",
+            "checked": "Order finish, release, collect, decrement, trigger is correct."
+          },
+          {
+            "location": "Controller.recovery and submitRecord",
+            "checked": "Traced both branches: the existing-epoch branch never increments the count."
+          },
+          {
+            "location": "Controller submitWatermark, pendingElements, outputRecord, close, test accessors",
+            "checked": "The watermark is emitted when the preceding epoch finishes; delegations are correct."
+          },
+          {
+            "location": "Controller trigger, tryOccupyKey, ifOccupy, getKey",
+            "checked": "Pops only when the key is free; exceptions are wrapped in RuntimeException."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Recovery into an existing epoch never increments its ongoing count",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 163,
+            "trigger": "On a fresh controller, call recovery(r, new Watermark(Long.MIN_VALUE), 0). getProperEpoch finds the initial epoch. r then completes, and later submitWatermark(W) arrives. The same happens for any second recovered record of an epoch created by the else branch.",
+            "wrong_behavior": "completeRecord decrements a count that was never incremented, so it goes negative or reaches 0 while records are still in flight. With a negative count, tryFinish never sees count == 0: the watermark is never emitted and every later epoch's results stay queued (hang). With mixed counts, the epoch can finish early and emit the watermark ahead of in-flight records.",
+            "evidence": "TableAsyncExecutionController.java:147-148 passes the found epoch to submitRecord. Lines 161-165 call epochManager.onRecord() (the only incrementCount) just when epoch == null. completeRecord always calls completeOneRecord, which decrements. Epoch.java:98 requires ongoingRecordCount == 0.",
+            "confidence": 0.98
+          },
+          {
+            "title": "pendingElements() mutates the live finishedBuffer deques",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 115,
+            "trigger": "Key k has a finished record A still held by a non-head epoch, plus an active record B (and optionally blocked C) when pendingElements() is called for a snapshot. For example: a key-x record in epoch 1 is slow, a watermark arrives, k's A completes in epoch 2, and k's B is in flight.",
+            "wrong_behavior": "mergedMap.merge stores finishedBuffer's own deque when the key is absent. push(B) and addAll(blocked) then modify internal state. B and C stay in finishedBuffer permanently after they are emitted once, because output() removes only one equal element. finishedBuffer.get(k) never empties, so later snapshots contain already-emitted records (duplicates on restore) and the state grows with each checkpoint.",
+            "evidence": "RecordsBuffer.java:104-112: merge with an absent key inserts `value` itself. Line 115: computeIfAbsent returns that deque and pushes onto it. Lines 116-124: existingValue.addAll(newValue) appends to it. No copy is made anywhere.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Snapshot order puts the active record before earlier finished records of the same key",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 115,
+            "trigger": "Same key: A has finished but is not yet emitted (held behind an earlier epoch) and B is active when pendingElements() runs.",
+            "wrong_behavior": "The returned deque is [B, A, blocked...] instead of [A, B, blocked...]. Replaying it on restore processes and emits B before A, which breaks per-key order. It can also give recovery() a later watermark before an earlier one.",
+            "evidence": "RecordsBuffer.java:113-115 uses Deque.push, which inserts at the head, after the finished records were placed at lines 104-112. A always precedes B because B is only popped after A completes.",
+            "confidence": 0.95
+          },
+          {
+            "title": "recovery() of an out-of-order watermark appends a regressed epoch",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 150,
+            "trigger": "A caller replays pendingElements() key by key: key k1 has records under watermarks 5 and 10, then key k2 has a record under watermark 3, which has no epoch in the queue yet.",
+            "wrong_behavior": "getProperEpoch(3) finds nothing, so submitWatermark(3) is appended after epoch 10. The k2 record is ordered behind the later epochs and a regressed watermark is queued. The open step is that no production caller exists yet, so the replay order is unproven.",
+            "evidence": "TableAsyncExecutionController.java:146-152 and EpochManager.java:64-70,79-85 use exact equality only, with no ordered insertion. pendingElements() returns a per-key HashMap with no watermark ordering.",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "KeyAccountingUnit.release identity comparison could spuriously throw",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/KeyAccountingUnit.java",
+            "line": 58,
+            "reason": "trigger occupies with element.get().getRecord() and completeRecord releases with aecRecord.getRecord(), which is the same instance on the same AecRecord."
+          },
+          {
+            "title": "trigger appears to proceed only when the key is occupied",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 255,
+            "reason": "KeyAccountingUnit.ifOccupy returns !containsKey, so true means the key is free."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 9306,
+        "cache_read_input_tokens": 332962,
+        "cache_creation_input_tokens": 42075,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 9306,
+            "cacheReadInputTokens": 332962,
+            "cacheCreationInputTokens": 42075,
+            "webSearchRequests": 0,
+            "costUSD": 0.29468420000000006,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4777,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 42075,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.29468420000000006,
+        "estimated_cost_usd": null,
+        "duration_s": 64.228
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. submitRecord calls onRecord() (the only incrementCount caller) only when epoch == null, while completeRecord always decrements. The initial epoch matches Long.MIN_VALUE, so recovery() reaches this on a fresh controller. The runtime EpochManager.onEpoch increments in the same case."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Map.merge on an absent key stores the live finishedBuffer deque by reference, then push/addAll modify it. No copy is made anywhere, and output() removes only one occurrence. A finished and an active record coexist for a key whenever its epoch is held behind an earlier one."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Deque.push inserts at the head, so the active record goes before the finished records of the same key, although those always arrived earlier. This is a separate cause from the aliasing: copying the deque would not fix it."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed in the controller. pendingElements() exposes only an unordered per-key map, and recovery() either matches a watermark exactly or appends a new epoch at the tail. No operator calls it yet, but replaying the snapshot in the order the API returns it triggers the problem, and neither method states an ordering requirement."
+          },
+          {
+            "ids": [
+              "contracts-C5"
+            ],
+            "decision": "drop",
+            "reason": "The snapshot does omit a trailing watermark, but no wrong result was proven. Watermarks are progress signals that are generated again after a restore, and any later watermark, including the final MAX_WATERMARK, supersedes the lost one. The remaining effect is a delay until the next watermark."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct. reusedRecord carries the same Epoch instance as the stored record, and Epoch.equals returns true on `this == obj`."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct. occupy and release both use getRecord() of the same AecRecord, so the identity check holds."
+          },
+          {
+            "ids": [
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct. ifOccupy returns !containsKey, so trigger() proceeds only when the key is free. Only the name is misleading."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Records recovered into an existing epoch are never counted, causing hangs or lost results",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 163,
+            "failure": "On a fresh controller, recovery(r, new Watermark(Long.MIN_VALUE), 0) matches the initial epoch, as does any second record recovered with an already known watermark. submitRecord then skips epochManager.onRecord(), the only place that increments ongoingRecordCount, but completeRecord still decrements it. If r completes before the next watermark, the count is -1, so the closed epoch never satisfies `ongoingRecordCount == 0` and its watermark and all later epochs' results are held forever. If the watermark arrives first, the epoch finishes and is popped while r is in flight, so the watermark overtakes r and r's result is collected into a detached epoch and never emitted.",
+            "fix": "Increment the count when an existing epoch is passed, for example by calling epoch.incrementCount() in the `epoch != null` branch, or by adding an EpochManager.onEpoch(epoch) like the one in the flink-runtime EpochManager."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "pendingElements() modifies the live finishedBuffer while building the snapshot",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 106,
+            "failure": "Trigger: key K has a finished record held behind an earlier unfinished epoch, plus an active (and possibly blocked) record, when pendingElements() is called for a checkpoint. mergedMap.merge stores finishedBuffer's own deque, and the following push() and addAll() add the active and blocked records to that live deque. output() removes only one occurrence per record, so the extra entries stay after the records are emitted. Later snapshots then contain duplicates and already emitted records, which are replayed as duplicate output after a restore, and the buffer grows with each checkpoint.",
+            "fix": "Build the result from new deques, for example `mergedMap.computeIfAbsent(key, k -> new ArrayDeque<>()).addAll(value)` for both finishedBuffer and blockingBuffer, so internal deques are never stored in the returned map."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Snapshot places the active record before earlier finished records of the same key",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/RecordsBuffer.java",
+            "line": 115,
+            "failure": "Trigger: for key K, r1 has finished but waits behind an earlier epoch, and r2 is in flight when pendingElements() runs. Finished records are merged first, but the active record is then added with Deque.push(), which inserts at the head, so the result is [r2, r1, ...]. Replaying that deque through recovery() processes and emits r2 before r1. This breaks the per-key order the controller exists to guarantee and can give wrong final results for changelog input.",
+            "fix": "Append the active record with add()/addLast() instead of push(), giving the order finished, active, blocked."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Replaying the per-key snapshot through recovery() can create epochs in the wrong watermark order",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+            "line": 150,
+            "failure": "pendingElements() returns an unordered per-key map, so a key-by-key replay can recover key A's record from epoch W=5 before key B's record from epoch W=3 or the initial Long.MIN_VALUE epoch. The first call closes and pops the empty initial epoch and emits watermark 5. For B, getProperEpoch() then finds no exact match, and submitWatermark() appends the older epoch at the tail. B's result is emitted after watermark 5, which it originally preceded, so downstream can drop it as late, and a regressed watermark is also emitted. No operator calls this yet, but neither method states an ordering requirement.",
+            "fix": "Make recovery independent of replay order, for example by having the controller recover all pending records together, sorted by epoch watermark while keeping the per-key order. Alternatively, return the snapshot in epoch order and have recovery() reject a watermark lower than the active epoch's."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 4418,
+        "cache_read_input_tokens": 74793,
+        "cache_creation_input_tokens": 41377,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 4,
+            "outputTokens": 4418,
+            "cacheReadInputTokens": 74793,
+            "cacheCreationInputTokens": 41377,
+            "webSearchRequests": 0,
+            "costUSD": 0.43435060000000003,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 1428,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 41377,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.43435060000000003,
+        "estimated_cost_usd": null,
+        "duration_s": 37.416
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:51:52.827293+00:00"
+}

@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18665",
+  "subsystem": "connectors",
+  "split": "dev",
+  "introducing_sha": "b0e334afc7eb5531996b21d28e212febc7d38bf8",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I've traced the sink, commit, partition listing and pruning paths, and that is enough to write up the review.\n\n## Findings\n\nI found these by reading the source at `HEAD`; I did not run any tests. `FS/` means `flink-table/flink-table-runtime-blink/src/main/java/org/apache/flink/table/filesystem/`.\n\n### BLOCKING\n\n**1. The leftover staging directory makes tables with one partition key unreadable after the first insert**\n`FS/FileSystemTableSink.java:112` (`toStagingPath`), `FS/FileSystemTableSource.java` (`getPartitions`)\n\n- **Cause:**\n  - `toStagingPath()` creates `<table>/.staging_<ts>` while the plan is being translated.\n  - On commit, `FileSystemCommitter` deletes only the `cp-0` child, so the `.staging_<ts>` directory is never removed, even on success.\n  - `getPartitions()` calls `PartitionPathUtils.searchPartSpecAndPaths`. Its `listStatusRecursively` uses plain `fs.listStatus`, not the existing `listStatusWithoutHidden`.\n- **Failure:** With `PARTITIONED BY (dt)`, `.staging_<ts>` sits at the expected depth and is returned as a partition with an empty spec.\n  - An unfiltered read throws `TableException: Partition keys are: [dt], incomplete partition spec: {}` in `toFullLinkedPartSpec`.\n  - A read with a partition filter fails in `PartitionPruner.convertPartitionToRow`, at `partition(fieldName)` on a missing key.\n- **Other triggers:**\n  - `explain()` also calls `translateToPlan`, so explaining an INSERT creates the directory too.\n  - With two keys, a failed or running job that leaves `.staging_<ts>/cp-0` behind causes the same error.\n- **Why tests miss it:** The ITCase uses only two partition keys, and an empty staging directory has no entries at level 2.\n- **Fix:** Skip hidden files in `listStatusRecursively`, delete `tmpPath` after commit and on failure, and create the staging directory at runtime rather than at planning time. Add a test with a single partition key.\n\n**2. NULL values are corrupted, or crash the job, when writing partitioned tables**\n`FS/RowDataPartitionComputer.java:86` and `:107`\n\n- **Cause:** `generatePartValues` and `projectColumnsToWrite` call `TypeGetterSetters.get(...)` without checking `in.isNullAt(...)`. That method does no null check itself, and the other main-code callers I found guard it.\n- **Failure with `BinaryRow` input** (for example, after the sort for dynamic partitions): `setNullAt` zeroes the slot, so a NULL `INT` is silently written as `0` and a NULL `STRING` as `\"\"`. A NULL `INT` partition value goes to `p=0` instead of the default partition.\n- **Failure with `GenericRow` input:** `(int) fields[i]` throws an NPE for primitive types.\n- **Fix:** Check `isNullAt` first in both methods and use `null` in that case. Add tests with NULL data and partition columns.\n\n### MAJOR\n\n**3. The bulk writer path never closes its output stream**\n`FS/FileSystemTableSink.java`, `createBulkWriterOutputFormat`\n\n- **Cause:** `open()` passes a new `FSDataOutputStream` straight to the factory and keeps no reference. `close()` calls only `writer.flush()` and `writer.finish()`. The `BulkWriter.finish()` contract says it MUST NOT close the stream and that the invoker must do so.\n- **Failure:** Every file leaks a stream. On filesystems that publish or finalize a file on close (such as S3 or HDFS), the file may be missing or incomplete when the committer renames it.\n- **Fix:** Store the stream in a transient field and close it after `finish()`, in a `finally` block.\n\n**4. Reading the default (NULL) partition throws**\n`FS/FileSystemTableSource.java`, `getPartitions` and `getPaths`\n\n- **Cause:** `getPartitions()` maps the default partition name to `null`, which the pruner needs. `getPaths()` then passes that spec to `generatePartitionPath` without mapping it back.\n- **Failure:** `escapePathName(null)` throws `TableException: Path should not be null or empty`. One row with a NULL or empty string partition value makes any scan that includes that partition fail.\n- **Fix:** Convert `null` back to `defaultPartName` in `toFullLinkedPartSpec` before generating the path.\n\n**5. Streaming inserts are accepted but can lose data or never commit it**\n`FS/FileSystemTableSink.java`, `consumeDataStream`\n\n- **Cause:** The sink is an `AppendStreamTableSink`, so `StreamExecSink` accepts it. It writes through `FileSystemOutputFormat`, which has no checkpoint integration and commits only in `finalizeGlobal`, when the job finishes.\n- **Failure:**\n  - With an unbounded source, `finalizeGlobal` is never reached, so output stays in the staging directory.\n  - With checkpointing on, a restarted task reopens the format, and the `PartitionTempFileManager` constructor deletes that task's temp directory. The source resumes from its checkpoint, so records written before it are lost.\n- **Test gap:** `StreamFileSystemITCaseBase` is abstract and this commit adds no concrete subclass, so the streaming path is not exercised.\n- **Fix:** Reject unbounded or streaming use with a clear error until a checkpoint-aware sink exists, or implement one.\n\n**6. `DATE` partition values are written as epoch days**\n`FS/RowDataPartitionComputer.java:86-87`\n\n- **Cause:** `TypeGetterSetters.get` returns the internal `int` for `DATE` and `TIME`, and `toString()` is applied to it.\n- **Failure:** A dynamic insert of `2020-01-01` creates `dt=18262`. On read, `PartitionPruner` calls `dateStringToUnixDate(\"18262\")`, which parses it as the year 18262. `WHERE dt = DATE '2020-01-01'` therefore prunes the partition and silently returns no rows.\n- **Fix:** Format partition values by logical type so they round-trip with `PartitionPruner`, or reject unsupported partition types.\n\n**7. Format factories in user jars are not discovered**\n`FS/FileSystemTableFactory.java:138`, `createFormatFactory`\n\n- **Cause:** The lookup uses `FileSystemTableFactory.class.getClassLoader()`. When the Blink table jar is in `lib/`, that is the parent classloader, which cannot see service files in the user jar. The `TableFactoryService.find` overload without a classloader uses the thread context classloader.\n- **Failure:** A `FileSystemFormatFactory` packaged in the job jar fails with `NoMatchingTableFactoryException`.\n- **Fix:** Use `Thread.currentThread().getContextClassLoader()`, or call the overload without a classloader.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 11140,
+    "cache_read_input_tokens": 478062,
+    "cache_creation_input_tokens": 113386,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 11140,
+        "cacheReadInputTokens": 478062,
+        "cacheCreationInputTokens": 113386,
+        "webSearchRequests": 0,
+        "costUSD": 1.2255484,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3300,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 113386,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 1.2255484,
+    "estimated_cost_usd": null,
+    "duration_s": 84.99
+  },
+  "judge": {
+    "verdict": "missed",
+    "confidence": 0.98,
+    "matched_excerpt": "",
+    "reasoning": "The bug is that FileSystemTableFactory passes the full catalog schema, including computed columns, to the source and sink instead of the physical schema, and that supportedProperties() omits the computed-column expression key. None of the seven findings mentions computed columns, physical versus full schema, schema derivation in createTableSource or createTableSink, or supportedProperties(). The only FileSystemTableFactory finding (#7) concerns classloader use for format factory discovery, which is unrelated. The other findings cover staging directories, NULL handling, unclosed streams, default partitions, streaming commit and DATE partition formatting. None of them appears clearly stylistic or pedantic.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 552,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3602,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 552,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3602,
+          "webSearchRequests": 0,
+          "costUSD": 0.0202101,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 153,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3602,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0202101,
+      "estimated_cost_usd": null,
+      "duration_s": 4.164
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "8e83496c662f",
+  "scoring_hash": "c8b586ccd2cc",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T14:41:22.284973+00:00"
+}

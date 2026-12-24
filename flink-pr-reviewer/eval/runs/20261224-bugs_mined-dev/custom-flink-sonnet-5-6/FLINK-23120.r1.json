@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23120",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "079bbacd1754a766198e4b7e22644845baaef51b",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "The commit has serious bugs in the state-backed MapView path, and the new tests never run that path. I found these by reading the code; I didn't run anything.\n\nThe tests miss it because `CountDistinctAggregateFunction.get_accumulator_type` (`test_aggregate.py`) declares `f0` as `DataTypes.MAP(...)`, not `DataTypes.MAP_VIEW(...)`. `CommonPythonAggregate` therefore emits no `MapViewSpec`, so `StateMapView`, the map state cache and the Java map handler are never used. Switching the test to `MAP_VIEW` (with `BIGINT` values) should be the first fix.\n\n## BLOCKING\n\n**1. The heap backend stores a reused, mutable key object**\n`BeamPythonFunctionRunner.java`, `handleMapAppendRequest`\n- **Failure:** `mapState.put(reuseByteArrayWrapper, ...)` passes the same instance every time, and `HeapMapState.put` stores that reference directly in a `HashMap`. The next `setData`/`setOffset`/`setLimit`, including one from a GET, changes every key already stored, across all Flink keys and map states. Lookups then return wrong results, and checkpoints write wrong key bytes.\n- **Fix:** allocate a new wrapper with its own copy of the bytes (`Arrays.copyOfRange`) for every `put`. The reusable wrapper is only safe for lookups.\n\n**2. `ByteArrayWrapperSerializer` writes a 1-byte length but reads 4 bytes**\n`ByteArrayWrapperSerializer.java`, `serialize` and `copy(DataInputView, DataOutputView)`\n- **Failure:** `target.write(length)` writes only the low byte, while both `deserialize` methods call `readInt()`. A heap-backend checkpoint serializes map keys with this serializer, so restoring it reads a garbage length and fails or corrupts state. Keys over 255 bytes also lose their length.\n- **Fix:** use `writeInt` in both places, and `readFully` instead of `read` when reading the bytes.\n\n**3. `put_all` iterates a dict as if it yielded pairs**\n`state_impl.py`, `InternalSynchronousMapRuntimeState.put_all`\n- **Failure:** `for map_key, map_value in dict_value` iterates only the keys. `put_all({\"hello\": 1})` raises `ValueError`. `put_all({\"Hi\": 1})` silently stores `\"H\" -> \"i\"`.\n- **Fix:** iterate `dict_value.items()`.\n\n**4. Read cache eviction raises `KeyError` for missing or deleted entries**\n`state_impl.py`, `CachedMapState.on_evict`\n- **Failure:** only entries with `exists=True` are added to `_existed_keys`, but eviction always calls `.remove(key)`. Once the cache is full, evicting a cached miss or delete raises `KeyError`.\n  - `contains()` catches it and can return `False` for a key that exists.\n  - During `commit()`, it fires after `_write_cache.clear()` but before the append is sent, so those writes are lost.\n- **Fix:** use `_existed_keys.discard(key)`.\n\n## MAJOR\n\n**5. `is_empty()` returns wrong answers**\n`state_impl.py`, `CachedMapState.put`, `check_empty` and `is_empty`\n- **Deleted keys stay marked as present:** putting `(False, None)` never removes the key from `_existed_keys`. After deleting the only entry and flushing, `is_empty()` returns `False`.\n- **Pending writes are ignored:** after `put(a)` then `remove(b)` on an empty map, `remove` resets `_is_empty`. The backend is queried before `a` is flushed, so it returns `True`.\n- **Pending clear is ignored:** `clear()` then `remove(x)` queries the old, uncleared backend map and returns `False`.\n- **Fix:** discard deleted keys in `CachedMapState.put`, and call `commit()` in `is_empty()` before asking the handler.\n\n## MINOR\n\n**6. Append and clear results are never awaited**\n`state_impl.py`, `CachingMapStateHandler.extend`\n- **Failure:** `extend` doesn't return the result of `_append_raw`. `commit()` sets `to_await = None`, which also overwrites the clear future, so failed writes can go unnoticed.\n- **Fix:** `return self._append_raw(...)`.\n\n**7. Pending writes are dropped on key change when `python.state.cache.size=0`**\n`state_impl.py`, `RemoteKeyedStateBackend.set_current_key`\n- **Failure:** the old internal state is neither cached nor committed before being replaced, so its buffered writes disappear.\n- **Fix:** commit it in that branch.\n\n**8. The membership check in `commit()` never matches**\n`state_impl.py`, `RemoteKeyedStateBackend.commit`\n- **Failure:** `LRUCache` has no `__contains__`, so `in` falls back to `__iter__`, which yields values rather than keys. Every current state is committed a second time. This looks harmless today but isn't what the code intends.\n- **Fix:** add `__contains__` to `LRUCache`.\n\n**9. `MapView` doesn't extend `DataView`**\n`data_view.py`\n- **Failure:** `class MapView(Generic[K, V])` breaks the contract its docstring describes, so `isinstance(view, DataView)` is `False`.\n- **Fix:** declare it `class MapView(DataView, Generic[K, V])`.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 10904,
+    "cache_read_input_tokens": 406781,
+    "cache_creation_input_tokens": 101137,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 10904,
+        "cacheReadInputTokens": 406781,
+        "cacheCreationInputTokens": 101137,
+        "webSearchRequests": 0,
+        "costUSD": 0.5542860999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6598,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 101137,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.5542860999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 76.339
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "`target.write(length)` writes only the low byte, while both `deserialize` methods call `readInt()`.",
+    "reasoning": "Finding 2 identifies the exact root cause in ByteArrayWrapperSerializer: serialize() and copy(DataInputView, DataOutputView) write a one-byte length while deserialize() reads four bytes. It also describes the consequence (a restored checkpoint fails or is corrupted) and recommends writeInt and readFully. It omits the secondary problem of offset and limit not being reset on reuse, which does not affect the core match.\n\nThe review raises 9 distinct findings. I judged likely noise to be finding 8 (a redundant second commit that the review itself calls harmless) and finding 9 (a class hierarchy and isinstance contract point with little demonstrated impact). The other findings describe concrete functional defects. They were not independently verified here.",
+    "total_findings": 9,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 460,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3079,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 460,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3079,
+          "webSearchRequests": 0,
+          "costUSD": 0.0171981,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3079,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0171981,
+      "estimated_cost_usd": null,
+      "duration_s": 3.577
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "96b4bf4e5aa8",
+  "scoring_hash": "71daf5e34e24",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T13:42:29.157765+00:00"
+}

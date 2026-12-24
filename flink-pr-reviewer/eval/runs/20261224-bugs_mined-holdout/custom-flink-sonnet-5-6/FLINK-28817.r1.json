@@ -1,0 +1,145 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-28817",
+  "subsystem": "connectors",
+  "split": "holdout",
+  "introducing_sha": "2984d87ed7761a6ca345b8b79bcb6dd49db0442b",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "**Review of `2984d87e` ([FLINK-24064] HybridSource restore from savepoint)**\n\nStoring the wrapped splits and enumerator state as opaque bytes is a sound way to make deserialization independent of the sources. However, restoring after a source switch still looks broken. I traced these paths by reading the code and did not run any tests.\n\n## BLOCKING\n\n**1. After a restore at source index > 0, earlier sources are never registered**\n`HybridSourceSplitEnumerator.java`, `sendSwitchSourceEvent` (line ~148) and `switchEnumerator`\n\n`switchedSources` is now a new map in each enumerator instance. On restore, `switchEnumerator()` registers only `currentSourceIndex`, but readers still have to be walked forward from earlier indices.\n\nFailure path, with a checkpoint taken at source index 1 followed by a global failover or savepoint restore:\n- A reader with no restored splits starts with `currentSourceIndex = -1` and sends `SourceReaderFinishedEvent(-1)`.\n- `handleSourceEvent` records `-1` for that subtask. Since `-1 < 1`, it calls `sendSwitchSourceEvent(subtask, 0)`.\n- `switchedSources.sourceOf(0)` throws `NullPointerException: Source for index=0 not available`.\n- The job fails, restores the same state and fails again.\n\nA reader holding splits from source 0, or source 0 splits returned to `pendingSplits`, hits the same lookup.\n\nThis also affects in-process failover. Before this commit, the map lived on the `HybridSource` object, so a recreated enumerator in the same JVM could still find earlier sources.\n\n**Suggested fix:** make every source up to `currentSourceIndex` available after restore. For deferred factories this probably means persisting the resolved `Source` instances (they are serializable) in the enumerator state, because they can't be rebuilt without the previous enumerator (see finding 2). Skipping readers straight to the current index is only safe if they hold no splits for earlier sources, and the event doesn't reliably tell you that.\n\n## MAJOR\n\n**2. Deferred source factories get a `null` previous enumerator on restore**\n`HybridSourceSplitEnumerator.java`, `switchEnumerator` (lines ~252–270)\n\nOn restore, `currentEnumerator` is `null`, so `getPreviousEnumerator()` returns `null` and the factory is still invoked. The example in the `HybridSource` Javadoc calls `previousEnumerator.getEndTimestamp()`, so restoring at a deferred source throws a `NullPointerException` before `restoreEnumerator` is reached. The call itself predates this commit, but restore can now get this far, and it is the scenario the commit is meant to fix.\n\n**Suggested fix:** persist the resolved source as in finding 1 and don't call the factory again on restore.\n\n**3. `hashCode` is inconsistent with `equals`**\n`HybridSourceSplit.java`, `hashCode` (line ~78)\n\n`equals` compares contents with `Arrays.equals`, but `Objects.hash(wrappedSplitBytes, sourceIndex)` uses the array's identity hash. Two equal splits, such as an original and its deserialized copy, will almost always hash differently. That breaks lookup and deduplication in hash-based collections, including the `LinkedHashSet<SplitT>` in `SplitAssignmentTracker`.\n\n**Suggested fix:** `31 * Arrays.hashCode(wrappedSplitBytes) + sourceIndex`.\n\n## MINOR\n\n**4. No test restores after a switch**\n`HybridSourceSplitEnumeratorTest.java`, `testRestoreEnumerator`\n\nThe test only snapshots and restores at source index 0, so it misses findings 1 and 2. Add a case that switches to source 1, round-trips the state through the serializer, restores into a new enumerator and sends `SourceReaderFinishedEvent(-1)` from a reader. A second case should use a deferred factory that reads the previous enumerator.\n\n## Related, not introduced by this commit\n\n`HybridSourceReader.snapshotState` only saves the current reader's splits. Anything still in `restoredSplits` is left out, so a checkpoint taken after recovery but before the `SwitchSourceEvent` arrives would lose those splits. It's worth fixing while working on restore.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 5908,
+    "cache_read_input_tokens": 193481,
+    "cache_creation_input_tokens": 51320,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 5908,
+        "cacheReadInputTokens": 193481,
+        "cacheCreationInputTokens": 51320,
+        "webSearchRequests": 0,
+        "costUSD": 0.2837241,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3494,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 51320,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.2837241,
+    "estimated_cost_usd": null,
+    "duration_s": 41.231
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "`switchedSources` is now a new map in each enumerator instance. On restore, `switchEnumerator()` registers only `currentSourceIndex`, but readers still have to be walked forward from earlier indices... `switchedSources.sourceOf(0)` throws `NullPointerException: Source for index=0 not available`.",
+    "reasoning": "Finding 1 matches the ground-truth root cause and failure path. The per-enumerator SwitchedSources holds only the current source after restore, a new reader reporting -1 is advanced to index 0, and sourceOf(0) throws a NullPointerException.\n\nThere are five distinct items: the four numbered findings plus the pre-existing restoredSplits note. None is counted as noise on the following basis:\n- Finding 2 (deferred factory receives a null previous enumerator on restore) is a plausible real defect.\n- Finding 3 (hashCode using array identity) is a real defect.\n- Finding 4 (missing test for restore after a switch) is an actionable test gap.\n\nThe fifth item, about restoredSplits not being snapshotted, is explicitly described as not introduced by this commit. It is therefore unrelated to the reviewed change and counted as noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 564,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2651,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 564,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2651,
+          "webSearchRequests": 0,
+          "costUSD": 0.016526100000000002,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2651,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.016526100000000002,
+      "estimated_cost_usd": null,
+      "duration_s": 4.02
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "c6dba16637af",
+  "scoring_hash": "0965f3e51555",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "After a restore at source index > 0, earlier sources are never registered in switchedSources (NPE)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "HybridSourceSplitEnumerator.java:72 creates a fresh SwitchedSources per enumerator. On restore, start() calls switchEnumerator(), which puts only currentSourceIndex (line 271). A reader without restored splits sends SourceReaderFinishedEvent(-1) (HybridSourceReader.java:71-76). handleSourceEvent then records -1, sees -1 < currentSourceIndex and calls sendSwitchSourceEvent(subtask, 0) (lines 203-223). That calls switchedSources.sourceOf(0) (line 148), whose checkNotNull throws. No guard skips to the restored index. The parent kept the map on the HybridSource object, so in-process failover could still find earlier sources. This is a regression in the scenario the commit targets."
+      },
+      {
+        "title": "Deferred source factories get a null previous enumerator on restore",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "On restore, currentEnumerator is null at HybridSourceSplitEnumerator.java:250, so getPreviousEnumerator() returns null (lines 261-267). The factory is still invoked unconditionally at lines 269-270, before restoreEnumerator at line 285. The documented example at HybridSource.java:66-70 dereferences previousEnumerator, so it would throw an NPE. The parent used switchedSources.computeIfAbsent on a map shared through HybridSource, so in-process failover reused the resolved source. This commit removed that reuse and also made savepoint restore reach this code."
+      },
+      {
+        "title": "HybridSourceSplit.hashCode is inconsistent with equals",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In HybridSourceSplit.java, equals uses Arrays.equals(wrappedSplitBytes, ...), but hashCode uses Objects.hash(wrappedSplitBytes, sourceIndex), which takes the byte array's identity hash. Equal splits with distinct arrays, such as a deserialized copy, therefore hash differently. The commit introduced this by replacing the wrapped split object with a byte[]. The cited SplitAssignmentTracker impact is weak, because it only adds, iterates and removes by subtask (lines 97-139). It is still a clear contract violation in a public class with a one-line fix."
+      },
+      {
+        "title": "No test restores the enumerator after a source switch",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "HybridSourceSplitEnumeratorTest.java:167-183 calls setupEnumeratorAndTriggerSourceSwitch() but then replaces the enumerator with a new one from createEnumerator (line 169), so the snapshot and restore happen at source index 0. It sends no reader events after the restore and does not round-trip the state through the serializer. Restore after a switch is the purpose of this commit, and such a test would have caught the missing-source NPE."
+      },
+      {
+        "title": "HybridSourceReader.snapshotState omits restoredSplits (related, not introduced by this commit)",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "HybridSourceReader.java:112-118 does snapshot only currentReader's splits and ignores restoredSplits. However, the diff changes only the wrapSplits call in that method, and the parent had the same currentReader-or-emptyList logic. The problem existed before this commit, as the review itself says, so it is not a defect of this change."
+      }
+    ],
+    "usage": {
+      "input_tokens": 4,
+      "output_tokens": 2838,
+      "cache_read_input_tokens": 63573,
+      "cache_creation_input_tokens": 45902,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 4,
+          "outputTokens": 2838,
+          "cacheReadInputTokens": 63573,
+          "cacheCreationInputTokens": 45902,
+          "webSearchRequests": 0,
+          "costUSD": 0.43670659999999994,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1146,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 45902,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.43670659999999994,
+      "estimated_cost_usd": null,
+      "duration_s": 28.478
+    }
+  },
+  "timestamp": "2026-12-24T15:33:20.634899+00:00"
+}

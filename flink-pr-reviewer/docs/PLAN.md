@@ -631,6 +631,13 @@ step is a variant measured against the smoke set.
       the GitHub review and sends it only with `--yes`. First use:
       apache/flink#30446 (reviewed; not posted yet, because the `gh` token
       has no write access to apache/flink).
+- [x] Multi-agent review and larger bug set (2026-12-24, D27, D28): `bugs_mined`
+      (131 checked pairs), `eval mine`, `eval audit`, comparison with human
+      comments on 103 reviewed PRs. Results in `eval/MULTI_AGENT.md`.
+- [x] Try one verification agent per finding (2026-12-24, D29): no gain, not adopted
+- [ ] Use the multi-agent review in `flink-reviewer review` and the worker
+      (both take a single skill file today)
+- [ ] Rerun it on the PRs where people found bugs we missed
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`
@@ -644,9 +651,9 @@ step is a variant measured against the smoke set.
 - [ ] Quick wins, each measured: Flink `AGENTS.md` from the base commit as
       rules (R2); git history, blame and JIRA context (R6); effort `high` vs
       `xhigh`
-- [ ] Pipeline v2: finder → verifier with symmetric proof, verdict computed
-      in code (R3)
-- [ ] Specialist passes picked by triage, with an ablation per pass (R4)
+- [ ] Pipeline v2: finder → verifier with symmetric proof (done in the eval
+      harness, D27), verdict computed in code (R3)
+- [ ] Specialist passes picked by triage (R4; passes exist, triage doesn't)
 - [ ] Repeated runs with voting; second model vendor if available (R5)
 - [ ] Flink severity rubric and false-positive guide in `guidelines/`, grown
       from labels (R8)

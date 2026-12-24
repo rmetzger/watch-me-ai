@@ -1,0 +1,151 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-34225",
+  "subsystem": "network",
+  "split": "holdout",
+  "introducing_sha": "1199c7106a42ae8954a7f6eb8966db6f1596c497",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `1199c710` (FLINK-33743: consume multiple subpartitions in one input channel)\n\nI found these by reading the code; I didn't run any tests. Bash was denied partway through, so I finished with the read-only Read and Grep tools.\n\n### MAJOR\n\n**1. Cached buffers are never recycled on release**\n`UnionResultSubpartitionView.releaseAllResources()`\n- **Failure:** `cacheBuffer()` pulls up to 10 buffers out of the child views into `cachedBuffers`. On cancel, failover or channel release, only the child views are released. The child views no longer own the cached buffers, so those are lost, including pooled network or disk-read buffers.\n- **Also:** the method takes no lock, so a concurrent `notifyDataAvailable` or `getNextBuffer` can refill the cache during or after release.\n- **Fix:** under `lock`, set `isReleased`, recycle and clear every cached buffer, then release the child views. Make `cacheBuffer()` and `notifyDataAvailable` do nothing once released.\n\n**2. A child view can deliver data before it is registered, causing an NPE**\n`ResultPartition.createSubpartitionView` and `UnionResultSubpartitionView.cacheBuffer()`\n- **Failure:** `createSubpartitionView(i, unionView)` connects the view to its producers before `notifyViewCreated(i, view)` runs. In that window, the disk IO thread or the memory tier's producer thread can call `notifyDataAvailable(view)`.\n- **Result:** `cacheBuffer()` reads a buffer, and `allViews.inverse().get(view)` returns `null`. The next `peekNextBufferSubpartitionId()` throws an NPE when it unboxes that value.\n- **Also:** `allViews` is a `HashBiMap` that is written without `lock` and read under it.\n- **Fix:** register under `lock`, and don't consume from a view until it is registered. For example, defer early notifications and replay them in `notifyViewCreated`.\n\n**3. The recovery metadata path cannot work**\n`RemoteInputChannel.getInflightBuffersUnsafe`, `SingleInputGate.readBufferFromInputChannel`\n- **Checkpoint fails:** `RECOVERY_METADATA` is declared with `isBuffer=false`, but it is added to the in-flight buffers. `ChannelStatePersister.startPersisting` passes them to `addInputData`, and `ChannelStateWriteRequest.checkBufferIsBuffer` rejects it with `IllegalArgumentException`. This happens whenever a shared remote channel has in-flight data to spill.\n- **Type would be lost anyway:** channel state stores only bytes, and `InputChannelRecoveredStateHandler` restores them into an ordinary data buffer. Even if the write succeeded, the event would be read as record bytes.\n- **Flag is always false:** `buffer.getDataType() == DATA_BUFFER` is evaluated inside the `RECOVERY_METADATA` branch. The stored subpartition ID is therefore ignored, and a partial record can be continued from the wrong subpartition.\n- **Local channels:** `LocalInputChannel` never produces this metadata.\n- **Reachability:** it needs unaligned checkpoints over hybrid shuffle. Batch jobs don't checkpoint, so this looks latent today.\n- **Fix:** either remove this half-wired path until recovery is supported, or persist the metadata in a form that survives the write and restore, and store `true` for the partial-record flag. Add a checkpoint and restore test.\n\n### MINOR\n\n**4. Suppressed end events are not recycled**\n`SingleInputGate.waitAndGetNextData`\n- The first N−1 `END_OF_DATA` and `END_OF_PARTITION` buffers hit `continue`. That skips the `recycleBuffer()` that `transformEvent` would normally do, which leaks any of them that are backed by a pool.\n- **Fix:** call `buffer.get().recycleBuffer()` before each `continue`.\n\n**5. Legacy hybrid mode no longer sends end events without credit**\n`HsSubpartitionConsumer.getAvailabilityAndBacklog`\n- It checks `cachedNextDataType == EVENT_BUFFER`. End events now have their own types, so with zero credit they are reported as unavailable until credit arrives.\n- This also disagrees with `CreditBasedSequenceNumberingViewReader.getNextDataType`, which uses `isEvent()` and is documented as having to match.\n- **Fix:** use `cachedNextDataType.isEvent()`.\n\n**6. The subpartition ID and the buffer are not read atomically**\n`PartitionRequestQueue.writeAndFlushNextMessageIfPossible` with the union view\n- `peekNextBufferSubpartitionId()` can return `-1` on an empty view. A producer can then add data before `getNextBuffer()` runs, so the buffer is sent with subpartition `-1`.\n- The receiving `RemoteInputChannel` would then report `-1` for its head buffer, and the gate treats that as no data, so the channel can stall. The window is narrow.\n- **Fix:** return the subpartition ID together with the buffer, or skip the send when the peek returns `-1` and retry.",
+  "review_usage": {
+    "input_tokens": 20,
+    "output_tokens": 16684,
+    "cache_read_input_tokens": 957397,
+    "cache_creation_input_tokens": 115321,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 20,
+        "outputTokens": 17299,
+        "cacheReadInputTokens": 957397,
+        "cacheCreationInputTokens": 115321,
+        "webSearchRequests": 0,
+        "costUSD": 0.7300536999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9674,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 115321,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.7300536999999999,
+    "estimated_cost_usd": null,
+    "duration_s": 293.413
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "`createSubpartitionView(i, unionView)` connects the view to its producers before `notifyViewCreated(i, view)` runs... `allViews.inverse().get(view)` returns `null`. The next `peekNextBufferSubpartitionId()` throws an NPE when it unboxes that value.",
+    "reasoning": "Finding #2 identifies the same root cause as the ground truth. A child view can call notifyDataAvailable before notifyViewCreated registers it, so cacheBuffer consumes its buffers while the inverse BiMap lookup returns null, which later causes an NPE in peekNextBufferSubpartitionId. It also notes that the HashBiMap is written without the lock and read under it, covering the thread-safety half of the bug.\n\nThere are six distinct findings. None is clearly stylistic or pedantic. Finding #3, on the recovery metadata path, is described by the review itself as latent (\"Batch jobs don't checkpoint\"), so it is counted as speculative noise. The others describe concrete failure mechanisms, though they were not verified here.",
+    "total_findings": 6,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 521,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2994,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 521,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2994,
+          "webSearchRequests": 0,
+          "costUSD": 0.0174681,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2994,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0174681,
+      "estimated_cost_usd": null,
+      "duration_s": 3.65
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "24d66fc6a0a7",
+  "scoring_hash": "a8ecb07f1db8",
+  "stages": [],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "1. Cached buffers are never recycled on release (UnionResultSubpartitionView.releaseAllResources)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "cacheBuffer() (UnionResultSubpartitionView.java:117-146) polls up to 10 buffers out of the child views into cachedBuffers. releaseAllResources() (182-187) only releases the child views and takes no lock. TieredStorageResultSubpartitionView.releaseAllResources only recycles what is still in its NettyPayloadManagers, so already polled buffers have no owner left. Disk-tier buffers are slices of BatchShuffleReadBufferPool segments whose recycler is DiskIOScheduler.recycle, which decrements numRequestedBuffers. Cancel or failover with a non-empty cache therefore leaks segments from a pool shared across the TaskManager."
+      },
+      {
+        "title": "2. Child view can deliver data before it is registered, causing an NPE (ResultPartition.createSubpartitionView)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "createSubpartitionView(i, unionView) reaches TieredStorageNettyServiceImpl.createResultSubpartitionView, which calls connectionEstablished. DiskIOScheduler.connectionEstablished calls triggerScheduling, which runs the read on ioExecutor. That thread can call unionView.notifyDataAvailable(view) before notifyViewCreated runs. cacheBuffer() then stores allViews.inverse().get(view) == null (UnionResultSubpartitionView.java:144), and peekNextBufferSubpartitionId() unboxes it at line 92, throwing an NPE. notifyViewCreated (84-86) also writes the HashBiMap without the lock. No guard closes the window, and the disk IO thread is a real concurrent caller."
+      },
+      {
+        "title": "3. The recovery metadata path cannot work (RemoteInputChannel / SingleInputGate)",
+        "status": "unproven",
+        "would_fix": false,
+        "reason": "The code defects are real: RECOVERY_METADATA has isBuffer=false, ChannelStateWriteRequest.checkBufferIsBuffer (line 237-239) would reject it, and the DATA_BUFFER comparison inside the RECOVERY_METADATA branch of SingleInputGate is always false. I found no reachable trigger. The metadata is only added when consumedSubpartitionIndexSet.size() > 1, and SingleInputGateFactory only builds such channels for new-mode hybrid shuffle, a batch shuffle. Batch execution does not support checkpoints (BatchExecutionCheckpointStorage.java:32), so there is no in-flight data to persist or restore. The review itself calls it latent. It is dormant scaffolding, not something to fix now."
+      },
+      {
+        "title": "4. Suppressed END_OF_DATA / END_OF_PARTITION buffers are not recycled (SingleInputGate.waitAndGetNextData)",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "The first N-1 end events hit `continue` without a recycle, while the normal path recycles in transformEvent's finally block. This matters for local channels: LocalInputChannel.getNextBuffer passes the producer's buffer straight through. For the disk tier, ProducerMergedPartitionFileReader.sliceBuffer (lines 232-239) returns events as retained slices of the pooled read segment. An unrecycled slice pins the whole segment, so DiskIOScheduler.recycle is never called and numRequestedBuffers never drops. This happens in normal successful jobs with shared channels. The fix is one line in each branch."
+      },
+      {
+        "title": "5. Legacy hybrid mode no longer sends end events without credit (HsSubpartitionConsumer.getAvailabilityAndBacklog)",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The comparison with EVENT_BUFFER is now too narrow, but the claimed delay does not occur. cachedNextDataType is only set in updateConsumingStatus from the last getNextBuffer result. If that next type is an end event, CreditBasedSequenceNumberingViewReader.getNextDataType uses isEvent() and returns it even with zero credit. PartitionRequestQueue.writeAndFlushNextMessageIfPossible then re-registers the reader immediately through moreAvailable(). enqueueAvailableReader returns early for registered readers, so getAvailabilityAndBacklog is not consulted in that state. When the reader is not registered, the cached type is NONE, null or a data type, and the old check gave the same answer. What remains is a consistency cleanup."
+      },
+      {
+        "title": "6. Subpartition ID and buffer are not read atomically (PartitionRequestQueue with the union view)",
+        "status": "refuted",
+        "would_fix": false,
+        "reason": "The peek cannot return -1 and then be followed by a buffer. A reader only enters availableReaders if getAvailabilityAndBacklog() reported available, which the union view does only when cachedBuffers is non-empty, or if next.moreAvailable() was true, which means cachedBuffers.peek() existed. Buffers are only removed from cachedBuffers in getNextBuffer(), called from the single Netty event loop thread. Producer threads only append to the FIFO queue. A polled reader therefore always has a non-empty cache, and peek and getNextBuffer see the same head element."
+      }
+    ],
+    "usage": {
+      "input_tokens": 10,
+      "output_tokens": 7021,
+      "cache_read_input_tokens": 330932,
+      "cache_creation_input_tokens": 106577,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 10,
+          "outputTokens": 7021,
+          "cacheReadInputTokens": 330932,
+          "cacheCreationInputTokens": 106577,
+          "webSearchRequests": 0,
+          "costUSD": 1.0592624,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 2432,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 106577,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 1.0592624,
+      "estimated_cost_usd": null,
+      "duration_s": 55.309
+    }
+  },
+  "timestamp": "2026-12-24T14:56:09.131646+00:00"
+}

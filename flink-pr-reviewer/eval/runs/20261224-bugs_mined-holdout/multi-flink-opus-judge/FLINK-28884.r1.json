@@ -1,0 +1,900 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-28884",
+  "subsystem": "network",
+  "split": "holdout",
+  "introducing_sha": "d0b133814838e3614a41e70b5e6a27b80afa0967",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Deadlock between getNextBuffer() and the spilling decision (view lock vs. partition read/write lock)\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java:83`\n\n- **Failure:** getNextBuffer() holds the view's `lock` while memoryDataView.consumeBuffer()/peekNextToConsumeDataType() acquires the result partition read lock. Concurrently, the task thread in HsMemoryDataManager.handleDecision() holds the write lock and runs decideActionWithGlobalInfo -> getNextBufferIndexToConsume -> view.getConsumingOffset(), which needs the view's `lock`. Both spilling strategies take this path once the memory threshold is exceeded. The producer task and the consuming (Netty) thread then block each other forever.\n- **Fix:** Do not take the view lock in getConsumingOffset(): make lastConsumedBufferIndex volatile (still written under the lock) and return it directly. Alternatively, collect the consuming offsets before acquiring the write lock.\n\n## 2. [BLOCKING] Consumer and spiller share one Buffer instance, so Netty's reader index changes corrupt the spill file\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionMemoryDataManager.java:152`\n\n- **Failure:** consumeBuffer() hands the same Buffer object downstream that stays in HsBufferContext and may be spilled later or concurrently; HsFullSpillingStrategy spills consumed buffers too (ConsumeStatus.ALL). Netty writes this object directly and advances its readerIndex on partial socket writes or with SSL. HsMemoryDataSpiller then writes a header with getSize() (the writer index) but only the remaining getNioBufferReadable() bytes. When the file reader skips over that buffer in a region using the header length, it lands at the wrong offset and returns garbage or fails with a corruption error.\n- **Fix:** Return a view with independent indices to the consumer: `tuple.f0.getBuffer().readOnlySlice()` in the BufferAndBacklog. The reference count is shared, so the existing retain in consumed() is still correct.\n\n## 3. [MAJOR] Error path in getNextBuffer() releases the disk view while still holding the view lock, which can deadlock\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java:88`\n\n- **Failure:** The catch block calls releaseInternal() inside synchronized(lock), so the \"release outside of lock\" step still holds the reentrant view lock when it requests HsFileDataManager.lock. HsFileDataManager.release() holds that manager lock while calling reader.fail(), which first enqueues the error and then calls view.notifyDataAvailable(), needing the view lock. If the consumer polls the error between those two steps, both threads hang. Any other exception in getNextBuffer() can deadlock the same way with the IO thread, which calls getConsumingOffset() under the manager lock in prepareAndGetAvailableReaders().\n- **Fix:** Record the throwable inside the synchronized block and call releaseInternal(cause) after leaving it, i.e. put the try/catch around synchronized(lock).\n\n## 4. [MAJOR] Releasing the disk view leaks its preloaded read buffers\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java:243`\n\n- **Failure:** When a consumer is cancelled or released while loadedBuffers holds read-ahead data, releaseDataView() only removes the reader from HsFileDataManager.allReaders. The buffers are never recycled, because fail() is the only code that drains them and it is no longer called for a removed reader. An in-flight readBuffers() can even add more buffers after the release. The segments of the TaskManager-wide BatchShuffleReadBufferPool are lost and numRequestedBuffers stays elevated, so later batch reads stall or time out.\n- **Fix:** On release, mark the reader as released and, synchronized with readBuffers(), drain loadedBuffers and recycle each buffer. Make readBuffers() return without loading once the reader is released. SortMergeSubpartitionReader.releaseInternal() does the equivalent.\n\n## 5. [MAJOR] Backlog ignores data in memory, so consumers without exclusive credit hang\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java:121`\n\n- **Failure:** getAvailabilityAndBacklog() returns only diskDataView.getBacklog(), which is 0 while the data is still in memory. With 0 exclusive buffers per channel the reader has no credit, and PartitionRequestQueue announces backlog only if it is > 0, so the consumer never requests floating buffers and never sends credit. Because needNotify starts as false and getNextBuffer() is never called, later data notifications are dropped as well and the job hangs. A final event that arrives in memory at zero credit is stuck the same way.\n- **Fix:** Include memoryDataView.getBacklog() in the reported backlog (e.g. the max or sum of both views), also in the getNumberOfQueuedBuffers methods, and initialize needNotify to true.\n\n## 6. [MAJOR] notifyNewBufferSize() throws, so enabling buffer debloating fails the job\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java:199`\n\n- **Failure:** With taskmanager.network.memory.buffer-debloat.enabled, StreamTask periodically calls triggerDebloating(), and SingleInputGate.announceBufferSize() sends the new size to every channel regardless of partition type. LocalInputChannel calls view.notifyNewBufferSize() directly, and remote channels reach it through PartitionRequestQueue and CreditBasedSequenceNumberingViewReader. This view then throws UnsupportedOperationException and fails the consumer.\n- **Fix:** Make notifyNewBufferSize() a no-op, as SortMergeSubpartitionReader does.\n\n## 7. [MINOR] consumeBuffer() races with fail() and replaces the real failure with a NullPointerException\n`flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java:210`\n\n- **Failure:** consumeBuffer() peeks and then polls loadedBuffers without synchronization, while fail() on the IO or releasing thread drains the deque and appends an error entry. If fail() runs between the peek and the poll, poll() returns null or the error entry, and checkNotNull or getIndex() throws an NPE. The view reports that NPE as its failure cause. The actual I/O error is logged only at debug level in HsFileDataManager.readData().\n- **Fix:** Handle the polled element instead of assuming it matches the peek: if poll() returns an error entry, throw its throwable; if it returns null, return Optional.empty() so that the notification from fail() delivers the error.",
+  "review_usage": {
+    "input_tokens": 46,
+    "output_tokens": 62154,
+    "cache_read_input_tokens": 1587435,
+    "cache_creation_input_tokens": 358248,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 36,
+        "outputTokens": 47541,
+        "cacheReadInputTokens": 1213709,
+        "cacheCreationInputTokens": 245073,
+        "webSearchRequests": 0,
+        "costUSD": 1.5771449,
+        "thinkingTokens": 26624,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 245073
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 14865,
+        "cacheReadInputTokens": 373726,
+        "cacheCreationInputTokens": 113175,
+        "webSearchRequests": 0,
+        "costUSD": 1.2774852,
+        "thinkingTokens": 7942,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 113175
+      }
+    },
+    "reported_cost_usd": 2.8546301,
+    "estimated_cost_usd": null,
+    "duration_s": 427.331
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "Because needNotify starts as false and getNextBuffer() is never called, later data notifications are dropped as well and the job hangs.",
+    "reasoning": "Finding 5 identifies the ground-truth mechanism. With zero exclusive buffers the consumer has no credit and gets a zero backlog. needNotify starts as false and is never recomputed because getNextBuffer() is not called, so later notifications are dropped and the job hangs. Its proposed fix includes initializing needNotify to true. The finding also attributes part of the problem to the backlog ignoring in-memory data, but the needNotify root cause is stated explicitly.\n\nThe other six findings describe concrete failure mechanisms: deadlocks, shared buffer indices, a buffer leak, an unsupported operation and a race. None is clearly stylistic or pedantic. They were not independently verified against the code.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 699,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3664,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 699,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3664,
+          "webSearchRequests": 0,
+          "costUSD": 0.0219281,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 245,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3664,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0219281,
+      "estimated_cost_usd": null,
+      "duration_s": 4.777
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "57f5c280aef9",
+  "scoring_hash": "a737c73da5f0",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HsDataView (new interface)",
+            "checked": "Compared the Javadoc with both implementations. peek says 'in memory', and the file reader rethrows errors."
+          },
+          {
+            "location": "HsFileDataManager.registerNewSubpartition",
+            "checked": "Return type and releaser wiring. Readers are held in a HashSet keyed by the reader's equals."
+          },
+          {
+            "location": "HsFileDataManager.releaseSubpartitionReader",
+            "checked": "Buffer recycling, lock order, repeat calls (unregisterRequester and close are idempotent), releaseFuture."
+          },
+          {
+            "location": "HsMemoryDataManager.registerSubpartitionView / BufferAndNextDataType removal",
+            "checked": "Returns the per-channel manager. No remaining production users of the removed class seen in the files read."
+          },
+          {
+            "location": "HsSubpartitionFileReader / Factory signature",
+            "checked": "Extends HsDataView; the factory's added releaser argument is passed through."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl constructor, consumeBuffer, peek, releaseDataView, getBacklog",
+            "checked": "Concurrency with fail() and readBuffers, ownership of loaded buffers, backlog meaning."
+          },
+          {
+            "location": "HsSubpartitionMemoryDataManager.consumeBuffer/getBacklog/releaseDataView",
+            "checked": "Lock order against the write lock, buffer retain in HsBufferContext.consumed, backlog value."
+          },
+          {
+            "location": "HsSubpartitionView.getNextBuffer",
+            "checked": "Locks held while calling the data views, failure path, needNotify."
+          },
+          {
+            "location": "HsSubpartitionView.notifyDataAvailable",
+            "checked": "needNotify initial value against the Netty and local consumers; listener is called outside the lock."
+          },
+          {
+            "location": "HsSubpartitionView.getAvailabilityAndBacklog",
+            "checked": "Against SortMergeSubpartitionReader and PartitionRequestQueue.enqueueAvailableReader."
+          },
+          {
+            "location": "HsSubpartitionView.releaseAllResources/isReleased/getConsumingOffset/getFailureCause",
+            "checked": "Callers of getConsumingOffset are the spiller and the IO thread; release flows to releaseInternal."
+          },
+          {
+            "location": "HsSubpartitionView.setDiskDataView/setMemoryDataView",
+            "checked": "Single assignment. No production caller yet."
+          },
+          {
+            "location": "HsSubpartitionView.resumeConsumption/acknowledgeAllDataProcessed/queued-buffer getters/notifyNewBufferSize",
+            "checked": "Against SortMergeSubpartitionReader and the LocalInputChannel buffer-size announcement."
+          },
+          {
+            "location": "HsSubpartitionView.tryReadFromDisk/updateConsumingStatus/releaseInternal",
+            "checked": "Next-type substitution, sequence number check, release outside the lock and reentrancy."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "View lock held while taking the memory manager read lock: ABBA deadlock with spill decisions",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 83,
+            "trigger": "A Netty thread in getNextBuffer() holds view.lock and calls memoryDataView.consumeBuffer or peekNextToConsumeDataType, which needs resultPartitionLock (the read lock). Meanwhile the task thread, in handleDecision, holds the write lock and runs decideActionWithGlobalInfo -> getNextBufferIndexToConsume -> view.getConsumingOffset(), which needs view.lock.",
+            "wrong_behavior": "Both threads block forever, so the producer task and the consumer's Netty thread hang.",
+            "evidence": "HsSubpartitionView.getNextBuffer and getConsumingOffset synchronize on lock. HsSubpartitionMemoryDataManager.callWithLock takes resultPartitionLock. HsMemoryDataManager:89-94 (write and read locks of the same RW lock), :188-196, :250.",
+            "confidence": 0.92
+          },
+          {
+            "title": "File reader release or failure under view lock inverts order with HsFileDataManager.lock",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 89,
+            "trigger": "getNextBuffer() catches an exception, for example the disk reader's stored failure, and calls releaseInternal inside synchronized(lock). releaseInternal's inner synchronized is reentrant, so view.lock is still held at releaseDataView(). Meanwhile the IO thread holds HsFileDataManager.lock in prepareAndGetAvailableReaders -> prepareForScheduling -> getConsumingOffset(), which needs view.lock.",
+            "wrong_behavior": "Deadlock between the Netty thread and the IO thread. The 'release outside of lock' intent is defeated on the error path.",
+            "evidence": "HsSubpartitionView.getNextBuffer catch block and releaseInternal; HsFileDataManager:181-184 and :312-320; HsSubpartitionFileReaderImpl:186-188.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Releasing the view never recycles buffers already loaded by the file reader",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 243,
+            "trigger": "A consumer releases or cancels while loadedBuffers holds read-ahead buffers, or while the IO thread is still reading for this reader (it holds a copy of the reader in its priority queue).",
+            "wrong_behavior": "releaseDataView only removes the reader from allReaders. The segments from the TaskManager-wide BatchShuffleReadBufferPool are never recycled and numRequestedBuffers is never decremented. The pool drains, and later reads time out. A running round can also add more buffers to the released reader.",
+            "evidence": "releaseDataView -> HsFileDataManager.releaseSubpartitionReader -> removeSubpartitionReaders (:350-356), with no recycling. fail() (:167-181) is the only drain. The sibling SortMergeSubpartitionReader.releaseInternal recycles buffersRead and sets isReleased to reject late adds.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Availability and backlog ignore the actual data: only the disk backlog is used, and a stale cached next type",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 124,
+            "trigger": "A remote consumer with 0 credit (for example 0 exclusive buffers), with data only in memory. Or the consumer caught up (cachedNextDataType NONE or null) and then an EndOfPartition event, or a disk reader failure, arrives.",
+            "wrong_behavior": "The backlog is diskDataView.getBacklog() = 0 even though memory holds buffers, so no backlog is announced and no floating credit is granted. An event or error at the head is reported unavailable at 0 credit, because only the cached type is consulted. The consumer can hang. needNotify also starts false, so later notifications are dropped if getNextBuffer was never called. In the other direction, any credit > 0 reports available with no data.",
+            "evidence": "getAvailabilityAndBacklog uses the cached type and disk backlog only. PartitionRequestQueue:105-113 announces only if backlog > 0 and returns if unavailable. SortMergeSubpartitionReader.getAvailabilityAndBacklog peeks the real head, returns true when released, and counts all queued data.",
+            "confidence": 0.75
+          },
+          {
+            "title": "notifyNewBufferSize throws although consumers call it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 214,
+            "trigger": "Buffer debloating is enabled (taskmanager.network.memory.buffer-debloat.enabled) on a job that consumes this view. SingleInputGate.announceBufferSize reaches LocalInputChannel -> view.notifyNewBufferSize, or a NewBufferSize message reaches CreditBasedSequenceNumberingViewReader.",
+            "wrong_behavior": "UnsupportedOperationException fails the consumer task or the connection.",
+            "evidence": "LocalInputChannel:343-348, SingleInputGate:399-417, CreditBasedSequenceNumberingViewReader.notifyNewBufferSize. The sibling SortMergeSubpartitionReader.notifyNewBufferSize is a no-op.",
+            "confidence": 0.75
+          },
+          {
+            "title": "consumeBuffer peek-then-poll races with fail()",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 210,
+            "trigger": "The IO thread or release() calls fail() between checkAndGetFirstBufferIndexOrError and loadedBuffers.poll() on the Netty thread.",
+            "wrong_behavior": "poll returns null, so checkNotNull throws NPE, or it returns the error item and getIndex() throws 'Is error'. The real failure cause is replaced by an NPE. The consumer can also be handed a buffer that fail() is concurrently recycling.",
+            "evidence": "fail() is synchronized and drains from the tail; consumeBuffer (:202-226) is not synchronized.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Released reader can remove a newer reader for the same subpartition (equality by subpartitionId)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsFileDataManager.java",
+            "line": 183,
+            "trigger": "A second view registers for the same subpartition while the old one still exists; HsMemoryDataManager explicitly allows replacement. The new reader is not added to the HashSet. Or, after the old one failed and was removed, the new one is added and the old view is then released.",
+            "wrong_behavior": "The new reader is never scheduled, or the old view's release removes it, so the new consumer stalls. It is open whether the runtime ever creates two views per subpartition.",
+            "evidence": "allReaders is a HashSet (:98); HsSubpartitionFileReaderImpl.equals and hashCode use only subpartitionId (:87-101); the releaser is newly wired to removeAll.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Repeated reader removal unregisters or closes twice",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsFileDataManager.java",
+            "line": 350,
+            "reason": "unregisterRequester is a plain collection remove (BatchShuffleReadBufferPool:193-195), and closeQuietly followed by nulling the channel is safe to repeat."
+          },
+          {
+            "title": "Memory buffer handed downstream is double-recycled after selective release",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionMemoryDataManager.java",
+            "line": 137,
+            "reason": "HsBufferContext.consumed() retains the buffer before handing it out, and release() recycles only the manager's own reference."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 12540,
+        "cache_read_input_tokens": 326290,
+        "cache_creation_input_tokens": 81039,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 12540,
+            "cacheReadInputTokens": 326290,
+            "cacheCreationInputTokens": 81039,
+            "webSearchRequests": 0,
+            "costUSD": 0.482205,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7215,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 81039,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.482205,
+        "estimated_cost_usd": null,
+        "duration_s": 82.629
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HsDataView (interface)",
+            "checked": "Traced which threads call each method: netty/consumer consumes, peeks, reads backlog and releases."
+          },
+          {
+            "location": "HsFileDataManager.registerNewSubpartition",
+            "checked": "Runs under fdm.lock. The HashSet add uses reader equality by subpartitionId only, so a second registration can be dropped."
+          },
+          {
+            "location": "HsFileDataManager.releaseSubpartitionReader",
+            "checked": "Lock order against view.lock, loaded-buffer ownership, in-flight IO reads, last-reader channel close, same-key removal."
+          },
+          {
+            "location": "HsMemoryDataManager.registerSubpartitionView",
+            "checked": "Registers view ops that write-lock holders call back into (getConsumingOffset); this sets up a lock-order cycle."
+          },
+          {
+            "location": "HsMemoryDataManager: BufferAndNextDataType removal",
+            "checked": "Only consumeBuffer used it; no time-related effect."
+          },
+          {
+            "location": "HsSubpartitionFileReader interface and Factory",
+            "checked": "Releaser is passed through; the reader now also serves as a consumer-thread view."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl constructor / Factory.createFileReader",
+            "checked": "Plain field wiring."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.consumeBuffer",
+            "checked": "Unsynchronized against synchronized fail() and readBuffers(); peek-then-poll race."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.peekNextToConsumeDataType",
+            "checked": "Same race window (a single peek, so safe); errors are rethrown."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.releaseDataView",
+            "checked": "Does not recycle loadedBuffers or stop an in-flight readBuffers."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.getBacklog / checkAndGetFirstBufferIndexOrError",
+            "checked": "Concurrent deque size and peek; checked whether a stale head index can occur and found no path."
+          },
+          {
+            "location": "HsSubpartitionMemoryDataManager.peekNextToConsumeDataType / consumeBuffer",
+            "checked": "Takes the read lock while the caller holds view.lock; reference retain and release pairing; next type ignores disk."
+          },
+          {
+            "location": "HsSubpartitionMemoryDataManager.getBacklog / releaseDataView",
+            "checked": "Unsynchronized size is advisory only; memory view holds nothing to release per view."
+          },
+          {
+            "location": "HsSubpartitionView fields and constructor",
+            "checked": "Guarding and initial value needNotify=false."
+          },
+          {
+            "location": "HsSubpartitionView.getNextBuffer",
+            "checked": "Holds view.lock across memory locks and, on the exception path, across the file manager lock."
+          },
+          {
+            "location": "HsSubpartitionView.notifyDataAvailable",
+            "checked": "Missed wake-ups across the disk and memory sources; listener is called outside the lock."
+          },
+          {
+            "location": "HsSubpartitionView.getAvailabilityAndBacklog",
+            "checked": "Backlog source and use by PartitionRequestQueue announcements."
+          },
+          {
+            "location": "HsSubpartitionView.releaseAllResources / isReleased / getConsumingOffset / getFailureCause",
+            "checked": "Locking; getConsumingOffset is called from the task thread and IO thread while they hold other locks."
+          },
+          {
+            "location": "HsSubpartitionView.setDiskDataView / setMemoryDataView",
+            "checked": "Guarded set-once; no production wiring yet."
+          },
+          {
+            "location": "HsSubpartitionView.resumeConsumption / acknowledgeAllDataProcessed / notifyNewBufferSize",
+            "checked": "Stubs; no time-related issue for batch consumption."
+          },
+          {
+            "location": "HsSubpartitionView.unsynchronizedGetNumberOfQueuedBuffers / getNumberOfQueuedBuffers",
+            "checked": "Report disk backlog only (same root cause as the backlog concern)."
+          },
+          {
+            "location": "HsSubpartitionView.tryReadFromDisk / updateConsumingStatus",
+            "checked": "Offset update and notify flag; lookahead falls back disk to memory only."
+          },
+          {
+            "location": "HsSubpartitionView.releaseInternal",
+            "checked": "Idempotent; releases the disk view only; reentrant monitor when called from getNextBuffer."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Deadlock between getNextBuffer (view.lock then memory read lock) and the spill decision (write lock then view.lock)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 87,
+            "trigger": "A netty thread is in getNextBuffer holding view.lock and calls memoryDataView.consumeBuffer or peekNextToConsumeDataType, which needs resultPartition readLock. At the same time the task thread, in requestBufferFromPool or onBufferFinished with a memory threshold exceeded, runs handleDecision, takes the write lock and calls decideActionWithGlobalInfo.",
+            "wrong_behavior": "The writer calls getNextBufferIndexToConsume, then view.getConsumingOffset(), which blocks on view.lock. The netty thread blocks on the read lock. Both hang permanently, stalling the producer task and the netty event loop. The same applies to close() via the strategy if it asks for consume indexes, and across several views of one partition.",
+            "evidence": "HsSubpartitionView.java:87-96 (synchronized(lock) around consumeBuffer); HsSubpartitionView getConsumingOffset is synchronized(lock); HsSubpartitionMemoryDataManager.java:129-143 and 486-494 (callWithLock takes the read lock); HsMemoryDataManager.java:248-250 (write lock around decideActionWithGlobalInfo) and 185-193 (calls getConsumingOffset); HsFullSpillingStrategy.java:154 and HsSelectiveSpillingStrategy.java:93 call getNextBufferIndexToConsume.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Deadlock when getNextBuffer fails: releaseDataView runs while view.lock is still held",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 100,
+            "trigger": "consumeBuffer throws (for example a disk read failure stored by reader.fail). The catch block calls releaseInternal(cause) inside synchronized(lock). Meanwhile the IO thread is in prepareAndGetAvailableReaders for the same file manager.",
+            "wrong_behavior": "releaseInternal's 'outside of lock' release is still inside the reentrant outer monitor, so the netty thread holds view.lock and waits for HsFileDataManager.lock. The IO thread holds HsFileDataManager.lock and, through prepareForScheduling, calls operations.getConsumingOffset() and waits for view.lock. Both deadlock.",
+            "evidence": "HsSubpartitionView.java getNextBuffer: catch inside synchronized(lock) calls releaseInternal, which calls diskDataView.releaseDataView(); HsFileDataManager.java:181-185 takes lock; HsFileDataManager.java:312-320 and HsSubpartitionFileReaderImpl.java:186-188 call getConsumingOffset under fdm.lock.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Releasing a disk reader never recycles its preloaded read buffers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 243,
+            "trigger": "A consumer releases or cancels the view (downstream failover, cancel, or a getNextBuffer error) while loadedBuffers is non-empty, or while the IO thread is inside readBuffers for this reader.",
+            "wrong_behavior": "releaseDataView only removes the reader from allReaders. Its buffers are never recycled and, being removed, it is never failed by HsFileDataManager.release() either. An in-flight read can keep adding buffers. The buffers of the TM-wide BatchShuffleReadBufferPool leak and numRequestedBuffers stays elevated, eventually starving all batch reads.",
+            "evidence": "HsSubpartitionFileReaderImpl.java:242-245; HsFileDataManager.java:181-185 and 349-356 (set removal only); HsFileDataManager.java:188-199 fails only readers still in allReaders; the only recycling of loadedBuffers is in fail() at lines 174-178.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Backlog reports only disk-loaded buffers, ignoring data held in memory",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 143,
+            "trigger": "A remote consumer with zero exclusive buffers per channel (initialCredit == 0) has its unconsumed data only in memory, so the disk reader's loadedBuffers is empty.",
+            "wrong_behavior": "getAvailabilityAndBacklog returns backlog 0 with credit 0, so PartitionRequestQueue never announces a backlog. The consumer never requests floating buffers or sends credit, and the job hangs. With exclusive buffers, the consumer under-requests floating buffers, and unsynchronizedGetNumberOfQueuedBuffers under-reports too. needNotify also starts false, so a later memory append sends no notification before the first getNextBuffer.",
+            "evidence": "HsSubpartitionView getAvailabilityAndBacklog returns diskDataView.getBacklog() only; PartitionRequestQueue.java:105-112 announces only if backlog > 0; HsSubpartitionFileReaderImpl.java:247-250 returns loadedBuffers.size(); HsSubpartitionMemoryDataManager.java:160 has a memory backlog that is never consulted here.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Lookahead after a memory read ignores data already preloaded from disk, losing the wake-up",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 91,
+            "trigger": "Buffer i is still in memory. Buffer i+1 was spilled and released, and the disk reader preloaded it (its notification was ignored because needNotify was false). The consumer then takes buffer i from memory.",
+            "wrong_behavior": "Memory reports nextDataType NONE because its head is not i+1, and the disk view is not peeked. needNotify becomes true, but the reader has already notified and later loads do not notify while the queue is non-empty. A local consumer stalls with data ready; a remote one stalls until an unrelated credit arrives. Memory's onDataAvailable fires only when the queue size is <= 1.",
+            "evidence": "HsSubpartitionView.tryReadFromDisk patches NONE from memory, but the memory branch in getNextBuffer has no disk peek; HsSubpartitionMemoryDataManager.java:140-141 and 385-391; HsSubpartitionFileReaderImpl.java:161-163 notifies only when the queue held nothing before the load; HsSubpartitionMemoryDataManager.java:371-374.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Readers are keyed by subpartitionId only, so a replacement reader is dropped or removed by the old one",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsFileDataManager.java",
+            "line": 183,
+            "trigger": "A new view for subpartition N is registered before the old view for N is released (downstream restart where the new request arrives first). A late IOException on an already released reader can also run after a new one was added.",
+            "wrong_behavior": "allReaders.add silently rejects the new, equal reader, so it is never scheduled. The old view's releaseSubpartitionReader then empties the entry, or a late failure removes the new reader, and the new consumer never gets disk data.",
+            "evidence": "HsSubpartitionFileReaderImpl.java:88-102 equals/hashCode use subpartitionId only; HsFileDataManager.java:165 ignores the add result; HsFileDataManager.java:181-185 (new in this commit) and 349-351 remove by equality. Open step: whether the future HsResultPartition can have two live views for one subpartition.",
+            "confidence": 0.5
+          },
+          {
+            "title": "consumeBuffer peek-then-poll races with fail()",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 210,
+            "trigger": "The IO thread calls fail() (for example after a read error) between the netty thread's checkAndGetFirstBufferIndexOrError and loadedBuffers.poll().",
+            "wrong_behavior": "poll returns null (checkNotNull NPE) or the error entry (getIndex NPE 'Is error'). The view records an NPE as failureCause and the real I/O error is lost to the consumer.",
+            "evidence": "consumeBuffer (lines 203-217) is unsynchronized; fail() (lines 167-181) drains the deque and appends the error entry; getIndex at line 327 throws for error entries; line 216 runs before the orElseThrow.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "A stale disk-loaded index at the head blocks all later disk reads",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 266,
+            "reason": "Buffers become disk-readable only if released while NOT_CONSUMED (HsSubpartitionMemoryDataManager.java:428-445), and released buffers are trimmed before memory consumption (385-402). Memory therefore cannot serve an index that disk can load."
+          },
+          {
+            "title": "Memory buffer recycled while the consumer still uses it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionMemoryDataManager.java",
+            "line": 139,
+            "reason": "HsBufferContext.consumed() retains the buffer for the consumer (HsBufferContext.java:130-137), separately from the reference that release() drops."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 15679,
+        "cache_read_input_tokens": 219938,
+        "cache_creation_input_tokens": 77973,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 15679,
+            "cacheReadInputTokens": 219938,
+            "cacheCreationInputTokens": 77973,
+            "webSearchRequests": 0,
+            "costUSD": 0.4906918,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 9026,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 77973,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4906918,
+        "estimated_cost_usd": null,
+        "duration_s": 102.526
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HsDataView (interface)",
+            "checked": "Contract compared with both implementations: thread use, DataType.NONE and empty returns, release semantics."
+          },
+          {
+            "location": "HsFileDataManager.registerNewSubpartition",
+            "checked": "Releaser wiring and HashSet add with subpartitionId-based equals; triggers reading before the view has its data views (safe: only getConsumingOffset and notify are called)."
+          },
+          {
+            "location": "HsFileDataManager.releaseSubpartitionReader",
+            "checked": "Lock order, double removal (requester set and closeQuietly(null) tolerate it), buffer recycling, equality-based removal."
+          },
+          {
+            "location": "HsMemoryDataManager.registerSubpartitionView",
+            "checked": "Returns the per-channel data manager; index used the same way as elsewhere."
+          },
+          {
+            "location": "HsMemoryDataManager.BufferAndNextDataType removal",
+            "checked": "The only replaced use is the consumeBuffer return type."
+          },
+          {
+            "location": "HsSubpartitionFileReader interface / Factory signature",
+            "checked": "Releaser passed through."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl constructor / Factory",
+            "checked": "Field assignment is correct."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.consumeBuffer",
+            "checked": "Traced empty, mismatched index, stale head, error head, race with fail(); backlog and next type."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.peekNextToConsumeDataType",
+            "checked": "Error rethrow path; the view does not call it on the disk side."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.releaseDataView / getBacklog",
+            "checked": "Loaded buffers not recycled on release; backlog counts error entry."
+          },
+          {
+            "location": "HsSubpartitionFileReaderImpl.checkAndGetFirstBufferIndexOrError",
+            "checked": "Index mismatch handling: never discards older entries."
+          },
+          {
+            "location": "HsSubpartitionMemoryDataManager.consumeBuffer",
+            "checked": "Retain on consume, lock order with the view lock, sequence number, next type."
+          },
+          {
+            "location": "HsSubpartitionMemoryDataManager.getBacklog / releaseDataView",
+            "checked": "Unsynchronized size read is approximate; release no-op."
+          },
+          {
+            "location": "HsSubpartitionView fields / constructor",
+            "checked": "Initial values: needNotify=false, lastConsumed=-1."
+          },
+          {
+            "location": "HsSubpartitionView.getNextBuffer",
+            "checked": "Disk then memory fallback, exception path and lock nesting."
+          },
+          {
+            "location": "HsSubpartitionView.notifyDataAvailable",
+            "checked": "needNotify race against updateConsumingStatus is safe under the view lock; listener is called outside it."
+          },
+          {
+            "location": "HsSubpartitionView.getAvailabilityAndBacklog",
+            "checked": "Credit and event conditions, released state, backlog source."
+          },
+          {
+            "location": "HsSubpartitionView.releaseAllResources / isReleased / getConsumingOffset / getFailureCause",
+            "checked": "Simple locked accessors; offset is the last consumed index, matching callers."
+          },
+          {
+            "location": "HsSubpartitionView.setDiskDataView / setMemoryDataView",
+            "checked": "Single-set check."
+          },
+          {
+            "location": "HsSubpartitionView.resumeConsumption / acknowledgeAllDataProcessed / queued-buffer counts / notifyNewBufferSize",
+            "checked": "Compared with SortMerge and BoundedBlocking readers."
+          },
+          {
+            "location": "HsSubpartitionView.tryReadFromDisk / updateConsumingStatus / releaseInternal",
+            "checked": "Next-type fixup, sequence check, release outside and inside the lock."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Deadlock: view lock then memory read lock, against write lock then view lock",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 83,
+            "trigger": "The Netty thread in getNextBuffer() holds the view lock and calls memoryDataView.consumeBuffer (or peekNextToConsumeDataType), which takes the partition read lock. Meanwhile the task thread, in handleDecision, holds the write lock for decideActionWithGlobalInfo, which calls getNextBufferIndexToConsume() and so view.getConsumingOffset().",
+            "wrong_behavior": "The reader waits for the read lock while the writer waits for the view lock. Both the producer task and the Netty thread hang permanently.",
+            "evidence": "HsSubpartitionView.java:74-91 (synchronized(lock) around consumeBuffer), :135-139 getConsumingOffset; HsSubpartitionMemoryDataManager.java:129-143, 486-494 (readLock); HsMemoryDataManager.java:185-193, 248-250 (write lock). HsFullSpillingStrategy.java:154 and HsSelectiveSpillingStrategy.java:93 call getNextBufferIndexToConsume.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Deadlock: error path releases the disk reader while still holding the view lock",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 88,
+            "trigger": "consumeBuffer throws (for example the disk reader has failed), so getNextBuffer calls releaseInternal inside synchronized(lock). Concurrently the IO thread is in prepareAndGetAvailableReaders, or another path holds HsFileDataManager.lock and calls into this view.",
+            "wrong_behavior": "releaseInternal's 'release outside of lock' is defeated by the reentrant outer monitor. This thread holds view lock and wants the file-manager lock. The IO thread holds the file-manager lock and wants the view lock via prepareForScheduling -> getConsumingOffset. Both hang.",
+            "evidence": "HsSubpartitionView.java:74-90, 244-261; HsFileDataManager.java:182 (synchronized(lock)), 313-321; HsSubpartitionFileReaderImpl.prepareForScheduling calls operations.getConsumingOffset().",
+            "confidence": 0.92
+          },
+          {
+            "title": "Stale head in the disk reader's loadedBuffers is never discarded, so the disk path stalls",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 267,
+            "trigger": "Buffer i is consumed from memory while the IO thread also loads i from disk. This happens when i was spilled and released and readBuffers runs between the view's empty disk check and the memory consume, or when the reader's lastConsumed is stale relative to consumption from memory. loadedBuffers then has head index i while the view now expects i+1 or later.",
+            "wrong_behavior": "checkAndGetFirstBufferIndexOrError returns empty on any mismatch and leaves the head in place, so every later disk consume returns empty. Once later buffers exist only on disk, the consumer hangs. The stale read buffers are also never recycled, and getBacklog stays inflated. The data-available notify is suppressed because the queue is non-empty (size > numLoaded).",
+            "evidence": "HsSubpartitionFileReaderImpl.java:256-271 returns Optional.empty without polling; readBuffers :131-177 computes the next index from lastConsumed refreshed only in prepareForScheduling and notifies only if loadedBuffers.size() <= numLoaded. Nothing else removes entries except consumeBuffer and fail.",
+            "confidence": 0.82
+          },
+          {
+            "title": "Releasing the disk view leaks its preloaded read buffers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsFileDataManager.java",
+            "line": 183,
+            "trigger": "The view is released (cancel, failover, early close) while the reader's loadedBuffers holds read-ahead buffers, or while an in-flight readBuffers adds more.",
+            "wrong_behavior": "releaseDataView only removes the reader from allReaders. Its buffers are never recycled to the shared BatchShuffleReadBufferPool and numRequestedBuffers is never decremented. Repeated releases exhaust the TM's batch read memory, causing buffer request timeouts or a stall.",
+            "evidence": "HsSubpartitionFileReaderImpl.releaseDataView calls only fileReaderReleaser.accept(this). HsFileDataManager.java:181-185 and 350-356 do no recycle. The only recycling is in fail(), which is not called on release.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Backlog reports only disk-loaded buffers and ignores data held in memory",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 121,
+            "trigger": "Data for the subpartition is in memory and nothing is preloaded from disk (the common case before spilling).",
+            "wrong_behavior": "getAvailabilityAndBacklog and getNumberOfQueuedBuffers return 0 although buffers are queued, so the receiver gets no backlog with which to request floating credits. This causes poor throughput, or a stall when exclusive buffers are configured as 0.",
+            "evidence": "HsSubpartitionView.java:121, 188, 194 use diskDataView.getBacklog() only; memoryDataView.getBacklog() is never read.",
+            "confidence": 0.65
+          },
+          {
+            "title": "notifyNewBufferSize throws, although the receiver can legitimately send it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 199,
+            "trigger": "Buffer debloating is enabled and the downstream RemoteInputChannel sends a NewBufferSize message for this partition.",
+            "wrong_behavior": "UnsupportedOperationException is raised in the Netty outbound queue and fails the connection. Sibling batch readers forward the size or ignore it. Open step: confirm that debloating messages are sent for batch jobs.",
+            "evidence": "HsSubpartitionView.java:197-200; SortMergeSubpartitionReader.java:255 is a no-op; BoundedBlockingSubpartitionReader.java:191-193 calls parent.bufferSize.",
+            "confidence": 0.7
+          },
+          {
+            "title": "HashSet equality by subpartitionId can drop or remove the wrong reader",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsFileDataManager.java",
+            "line": 183,
+            "trigger": "A second reader is registered for a subpartition before the first is released (reconnect, or a second consumer), then the old view releases.",
+            "wrong_behavior": "allReaders.add ignores the new, equal reader. Releasing the old one removes the only entry, so the new reader is never scheduled. Open step: whether two live readers per subpartition can occur.",
+            "evidence": "HsSubpartitionFileReaderImpl.equals and hashCode use only subpartitionId; HsFileDataManager.java:165 add, 181-185 and 351 removeAll. HsMemoryDataManager.registerSubpartitionView explicitly allows replacing an old view.",
+            "confidence": 0.35
+          },
+          {
+            "title": "Disk consumeBuffer races with fail() and throws a misleading NPE",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 210,
+            "trigger": "fail() (on the IO thread or in release()) drains the deque between the consumer's peek and poll in consumeBuffer, which is not synchronized.",
+            "wrong_behavior": "poll returns null, or returns the error entry so that current.getIndex() hits checkNotNull. An NPE becomes the view's failure cause in place of the real I/O or release exception.",
+            "evidence": "consumeBuffer :203-228 does peek, then poll, then getIndex with no lock; fail() :180-195 pollLasts all entries and adds an error entry.",
+            "confidence": 0.55
+          },
+          {
+            "title": "A failed or released view reports unavailable when it has no credit",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 114,
+            "trigger": "The view is released with a failure cause while numCreditsAvailable is 0 and the cached next type is not an event.",
+            "wrong_behavior": "isAvailable is false, so the error is not pushed downstream until credit arrives. SortMergeSubpartitionReader returns true when released. The condition also checks only EVENT_BUFFER rather than isEvent().",
+            "evidence": "HsSubpartitionView.java:112-122 compared with SortMergeSubpartitionReader.java:228-239.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Memory buffer handed downstream is the same instance the spiller reads",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionMemoryDataManager.java",
+            "line": 152,
+            "trigger": "A buffer is consumed from memory while it is also being spilled, or before it is spilled.",
+            "wrong_behavior": "The network stack and the spiller share one NetworkBuffer (reader index, allocator) rather than a read-only slice, so consumer-side mutation could corrupt what is spilled. Open step: no concrete mutation by the consumer was proven.",
+            "evidence": "HsSubpartitionMemoryDataManager.java:149-152 passes tuple.f0.getBuffer() directly; spillSubpartitionBuffers :236-240 passes the same context.getBuffer(). HsBufferContext.consumed only retains.",
+            "confidence": 0.25
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Memory consumeBuffer returns a buffer without retaining it",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionMemoryDataManager.java",
+            "line": 152,
+            "reason": "HsBufferContext.consumed() (HsBufferContext.java:130-137) calls buffer.retainBuffer(), so release by the spilling strategy does not free the consumer's reference."
+          },
+          {
+            "title": "Double unregisterRequester after a failed reader is later released",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsFileDataManager.java",
+            "line": 181,
+            "reason": "unregisterRequester is bufferRequesters.remove (BatchShuffleReadBufferPool.java:193-195), which is idempotent, and closeQuietly on a null channel is harmless."
+          },
+          {
+            "title": "Lost notification between an empty poll and needNotify being set",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 95,
+            "reason": "getNextBuffer sets needNotify while holding the view lock, and notifyDataAvailable takes the same lock before reading it, so a concurrent notification is ordered after the update."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 19322,
+        "cache_read_input_tokens": 667481,
+        "cache_creation_input_tokens": 86061,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 19322,
+            "cacheReadInputTokens": 667481,
+            "cacheCreationInputTokens": 86061,
+            "webSearchRequests": 0,
+            "costUSD": 0.6042481,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 10383,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 86061,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6042481,
+        "estimated_cost_usd": null,
+        "duration_s": 127.569
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. getNextBuffer holds view.lock while callWithLock takes the partition read lock. handleDecision holds the write lock (HsMemoryDataManager:250) and getNextBufferIndexToConsume (:191) calls getConsumingOffset, which needs view.lock. Both spilling strategies call it."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "The lock inversion is real because releaseInternal runs inside the reentrant outer monitor. The IO-failure trigger in the reports does not hold, since failSubpartitionReaders removes the reader before failing it. HsFileDataManager.release() does deadlock: it holds the manager lock across reader.fail(), which calls view.notifyDataAvailable()."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. releaseDataView only removes the reader from allReaders. fail() is the only code that recycles loadedBuffers, and nothing calls it for a removed reader."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Only the disk backlog is consulted, and PartitionRequestQueue announces only when backlog > 0. With zero initial credit and data only in memory, no credit is ever granted. needNotify starting as false also drops later notifications."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. StreamTask schedules debloating whenever the option is enabled. SingleInputGate.triggerDebloating announces to every channel, and both local and remote paths call view.notifyNewBufferSize. SortMergeSubpartitionReader is a no-op here."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C7",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. consumeBuffer is not synchronized while fail() drains the deque. The consumer gets an NPE instead of the real cause, which HsFileDataManager logs only at debug level. Effect is limited, so MINOR."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C6",
+              "statements-C7"
+            ],
+            "decision": "drop",
+            "reason": "No caller in the repository creates two live views for one subpartition. The memory manager polls unConsumedBuffers, so a second consumer is not supported at this stage anyway. The equality by subpartitionId predates this commit."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "drop",
+            "reason": "The trigger cannot occur. BufferIndexManager.getNextToLoad returns max(lastLoaded, lastConsumed)+1, so the reader loads i+1 only after i was loaded from disk or getConsumingOffset() returned i. If i comes from memory, that is after getNextBuffer set needNotify under the view lock, so the load's notification is delivered."
+          },
+          {
+            "ids": [
+              "statements-C3",
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "Disk loads only indexes marked readable. checkAndMarkBufferReadable (HsSubpartitionMemoryDataManager:430) marks only unconsumed buffers, in the same locked section that releases them from memory. trimHeadingReleasedBuffers then stops memory from serving that index, so no stale head arises."
+          },
+          {
+            "ids": [
+              "statements-C9"
+            ],
+            "decision": "drop",
+            "reason": "When getNextBuffer fails the view, PartitionRequestQueue.writeAndFlushNextMessageIfPossible sends the error immediately. A stored disk error counts in loadedBuffers.size(), so a zero-credit reader announces backlog and receives credit. Events that are the known next type are re-registered through moreAvailable."
+          },
+          {
+            "ids": [
+              "statements-C10",
+              "contracts-D2",
+              "runtime-D2",
+              "statements-D1"
+            ],
+            "decision": "report",
+            "reason": "Reference counting is correct (HsBufferContext.consumed retains), so there is no double recycle. The shared instance is a real defect: Netty advances readerIndex on partial or SSL writes, and the spiller later writes a header from getSize() but data from getNioBufferReadable(), which corrupts the spill file."
+          },
+          {
+            "ids": [
+              "contracts-D1",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "unregisterRequester is an idempotent collection remove, and closeQuietly on a null channel is harmless."
+          },
+          {
+            "ids": [
+              "statements-D3"
+            ],
+            "decision": "drop",
+            "reason": "needNotify is written and read under the same view lock, so a concurrent notification is ordered after the update."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Deadlock between getNextBuffer() and the spilling decision (view lock vs. partition read/write lock)",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 83,
+            "failure": "getNextBuffer() holds the view's `lock` while memoryDataView.consumeBuffer()/peekNextToConsumeDataType() acquires the result partition read lock. Concurrently, the task thread in HsMemoryDataManager.handleDecision() holds the write lock and runs decideActionWithGlobalInfo -> getNextBufferIndexToConsume -> view.getConsumingOffset(), which needs the view's `lock`. Both spilling strategies take this path once the memory threshold is exceeded. The producer task and the consuming (Netty) thread then block each other forever.",
+            "fix": "Do not take the view lock in getConsumingOffset(): make lastConsumedBufferIndex volatile (still written under the lock) and return it directly. Alternatively, collect the consuming offsets before acquiring the write lock."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Consumer and spiller share one Buffer instance, so Netty's reader index changes corrupt the spill file",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionMemoryDataManager.java",
+            "line": 152,
+            "failure": "consumeBuffer() hands the same Buffer object downstream that stays in HsBufferContext and may be spilled later or concurrently; HsFullSpillingStrategy spills consumed buffers too (ConsumeStatus.ALL). Netty writes this object directly and advances its readerIndex on partial socket writes or with SSL. HsMemoryDataSpiller then writes a header with getSize() (the writer index) but only the remaining getNioBufferReadable() bytes. When the file reader skips over that buffer in a region using the header length, it lands at the wrong offset and returns garbage or fails with a corruption error.",
+            "fix": "Return a view with independent indices to the consumer: `tuple.f0.getBuffer().readOnlySlice()` in the BufferAndBacklog. The reference count is shared, so the existing retain in consumed() is still correct."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Error path in getNextBuffer() releases the disk view while still holding the view lock, which can deadlock",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 88,
+            "failure": "The catch block calls releaseInternal() inside synchronized(lock), so the \"release outside of lock\" step still holds the reentrant view lock when it requests HsFileDataManager.lock. HsFileDataManager.release() holds that manager lock while calling reader.fail(), which first enqueues the error and then calls view.notifyDataAvailable(), needing the view lock. If the consumer polls the error between those two steps, both threads hang. Any other exception in getNextBuffer() can deadlock the same way with the IO thread, which calls getConsumingOffset() under the manager lock in prepareAndGetAvailableReaders().",
+            "fix": "Record the throwable inside the synchronized block and call releaseInternal(cause) after leaving it, i.e. put the try/catch around synchronized(lock)."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Releasing the disk view leaks its preloaded read buffers",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 243,
+            "failure": "When a consumer is cancelled or released while loadedBuffers holds read-ahead data, releaseDataView() only removes the reader from HsFileDataManager.allReaders. The buffers are never recycled, because fail() is the only code that drains them and it is no longer called for a removed reader. An in-flight readBuffers() can even add more buffers after the release. The segments of the TaskManager-wide BatchShuffleReadBufferPool are lost and numRequestedBuffers stays elevated, so later batch reads stall or time out.",
+            "fix": "On release, mark the reader as released and, synchronized with readBuffers(), drain loadedBuffers and recycle each buffer. Make readBuffers() return without loading once the reader is released. SortMergeSubpartitionReader.releaseInternal() does the equivalent."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Backlog ignores data in memory, so consumers without exclusive credit hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 121,
+            "failure": "getAvailabilityAndBacklog() returns only diskDataView.getBacklog(), which is 0 while the data is still in memory. With 0 exclusive buffers per channel the reader has no credit, and PartitionRequestQueue announces backlog only if it is > 0, so the consumer never requests floating buffers and never sends credit. Because needNotify starts as false and getNextBuffer() is never called, later data notifications are dropped as well and the job hangs. A final event that arrives in memory at zero credit is stuck the same way.",
+            "fix": "Include memoryDataView.getBacklog() in the reported backlog (e.g. the max or sum of both views), also in the getNumberOfQueuedBuffers methods, and initialize needNotify to true."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "notifyNewBufferSize() throws, so enabling buffer debloating fails the job",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionView.java",
+            "line": 199,
+            "failure": "With taskmanager.network.memory.buffer-debloat.enabled, StreamTask periodically calls triggerDebloating(), and SingleInputGate.announceBufferSize() sends the new size to every channel regardless of partition type. LocalInputChannel calls view.notifyNewBufferSize() directly, and remote channels reach it through PartitionRequestQueue and CreditBasedSequenceNumberingViewReader. This view then throws UnsupportedOperationException and fails the consumer.",
+            "fix": "Make notifyNewBufferSize() a no-op, as SortMergeSubpartitionReader does."
+          },
+          {
+            "severity": "MINOR",
+            "title": "consumeBuffer() races with fail() and replaces the real failure with a NullPointerException",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/hybrid/HsSubpartitionFileReaderImpl.java",
+            "line": 210,
+            "failure": "consumeBuffer() peeks and then polls loadedBuffers without synchronization, while fail() on the IO or releasing thread drains the deque and appends an error entry. If fail() runs between the peek and the poll, poll() returns null or the error entry, and checkNotNull or getIndex() throws an NPE. The view reports that NPE as its failure cause. The actual I/O error is logged only at debug level in HsFileDataManager.readData().",
+            "fix": "Handle the polled element instead of assuming it matches the peek: if poll() returns an error entry, throw its throwable; if it returns null, return Optional.empty() so that the notification from fail() delivers the error."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14613,
+        "cache_read_input_tokens": 373726,
+        "cache_creation_input_tokens": 113175,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14865,
+            "cacheReadInputTokens": 373726,
+            "cacheCreationInputTokens": 113175,
+            "webSearchRequests": 0,
+            "costUSD": 1.2774852,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7942,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 113175,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.2774852,
+        "estimated_cost_usd": null,
+        "duration_s": 299.762
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:16:33.633429+00:00"
+}

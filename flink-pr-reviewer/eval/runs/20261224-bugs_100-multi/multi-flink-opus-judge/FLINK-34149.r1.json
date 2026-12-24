@@ -1,0 +1,861 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-34149",
+  "subsystem": "core",
+  "split": "dev",
+  "introducing_sha": "615e824195d23612d4b008e2cada92709d0a14af",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Setting interval-during-backlog makes batch jobs and jobs without checkpointing fail at submission\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/environment/CheckpointConfig.java:254`\n\n- **Failure:** Set execution.checkpointing.interval-during-backlog to a non-zero value, for example 10min in the cluster configuration, and submit a job without execution.checkpointing.interval. The getter maps the missing interval to Long.MAX_VALUE, so any finite backlog interval is smaller and IllegalArgumentException is thrown. StreamingJobGraphGenerator.configureCheckpointing calls this getter for every job. BATCH jobs fail even when both options are set correctly, because StreamGraphGenerator calls disableCheckpointing(), which removes only the normal interval.\n- **Fix:** In getCheckpointIntervalDuringBacklog(), return DISABLED_CHECKPOINT_INTERVAL when the normal checkpoint interval is unset or disabled, before comparing the two values.\n\n## 2. [MAJOR] A checkpoint is still triggered during backlog when interval-during-backlog is 0\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java:2177`\n\n- **Failure:** With interval-during-backlog=0 and a HybridSource, the source reports backlog=true when its coordinator starts, and startCheckpointScheduler() then still schedules a trigger with a delay based on baseInterval. A trigger that is already pending when a source enters backlog is not cancelled either, because setIsProcessingBacklog does nothing for a disabled interval. When the trigger fires, the disabled branch of ScheduledTrigger.run() only clears its fields and falls through to triggerCheckpoint(). A periodic checkpoint therefore runs during backlog after each start or restart, although the option documents checkpoints as disabled.\n- **Fix:** Return from ScheduledTrigger.run() in the disabled branch instead of falling through to triggerCheckpoint(). Leaving backlog already reschedules a trigger, because the next trigger time is then Long.MAX_VALUE.\n\n## 3. [MAJOR] Backlog status survives a coordinator reset, so checkpoints can stay slowed or disabled after recovery\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java:476`\n\n- **Failure:** A source reports backlog=true, and a global failover then recreates its enumerator from a checkpoint in which the backlog phase is already over. The new enumerator does not report anything, relying on the SplitEnumeratorContext Javadoc that says the status is false by default. The operator ID stays in backlogOperators, because only setIsProcessingBacklog modifies that set. The backlog interval stays in force, and with interval 0 periodic checkpoints silently stop.\n- **Fix:** Remove the operator's ID from backlogOperators when its coordinator is reset, for example in restoreStateToCoordinators() before calling resetToCheckpoint(), so that the recreated enumerator starts from the default of false.\n\n## 4. [MAJOR] End of data never clears the backlog status of sources chained into a multiple-input operator\n`flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/SchedulerBase.java:1090`\n\n- **Failure:** A source chained into a multiple-input operator (HEAD_WITH_SOURCES) reports backlog=true and finishes without reporting false. The new loop clears only the IDs in ExecutionJobVertex.getOperatorIDs(). StreamingJobGraphGenerator.buildChainedInputsAndGetHeadInputs registers the coordinator of such a source but never adds its ID to the vertex's operator IDs, which only addNodeToChain does. The source stays in backlogOperators after its vertex has ended, so the rest of the job keeps the backlog interval, or gets no periodic checkpoints at all with interval 0.\n- **Fix:** Iterate over the vertex's operator coordinators (ExecutionJobVertex.getOperatorCoordinators()) and clear the status by each holder's operatorId(). Make the same change in StateWithExecutionGraph.notifyEndOfData.\n\n## 5. [MAJOR] New abstract method on the @Public SplitEnumeratorContext breaks existing implementations\n`flink-core/src/main/java/org/apache/flink/api/connector/source/SplitEnumeratorContext.java:198`\n\n- **Failure:** A third-party connector that implements SplitEnumeratorContext, for example a delegating context like the proxy in HybridSource, no longer compiles against this version. If it is already compiled and wraps a HybridSource, HybridSourceSplitEnumerator.switchEnumerator() calls setIsProcessingBacklog unconditionally and fails with AbstractMethodError. Earlier additions to this interface, such as registeredReadersOfAttempts() and sendEventToSourceReader with an attempt number, have default bodies.\n- **Fix:** Give setIsProcessingBacklog a default implementation. A no-op fits, because ignoring the hint keeps the previous behavior.\n\n## 6. [MINOR] setIsProcessingBacklog starts the periodic trigger while the checkpoint scheduler is stopped\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java:485`\n\n- **Failure:** While the scheduler is stopped, the next trigger time is Long.MAX_VALUE, so any call to this method with an enabled interval schedules a trigger. This happens when a source vertex reaches end of data during stop-with-savepoint, even if no source ever reported backlog, and when a HybridSource coordinator starts before the job is RUNNING. The trigger reschedules itself every interval, and each run fails with PERIODIC_SCHEDULER_SHUTDOWN. Each failure is counted as a failed checkpoint in the job's statistics until the scheduler is started or stopped again.\n- **Fix:** Always update backlogOperators, but call rescheduleTrigger() only when periodicScheduling is true and the coordinator is not shut down.\n\n## 7. [MINOR] End-of-data marks from earlier attempts clear the backlog status too early after a failover\n`flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/VertexEndOfDataListener.java:54`\n\n- **Failure:** With source parallelism 2, subtask 0 reaches end of data, and a failover then restarts both subtasks from an earlier checkpoint while the source reports backlog=true again. VertexEndOfDataListener never clears its bits and lives as long as SchedulerBase, so subtask 0 still counts as finished. When subtask 1 reaches end of data, areAllTasksOfJobVertexEndOfData() returns true and the backlog status is cleared while subtask 0 is still processing backlog. Checkpoints then run at the normal interval, even if they were configured as disabled during backlog.\n- **Fix:** Clear the subtask's bit in VertexEndOfDataListener when its execution vertex is reset for a restart, and recreate the vertex entry if it was already removed.\n\n## 8. [MINOR] equals, hashCode and toString omit checkpointIntervalDuringBacklog\n`flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java:208`\n\n- **Failure:** Two configurations that differ only in the new checkpointIntervalDuringBacklog field compare as equal and have the same hash code. toString() does not show the value either. All other fields of the class are included in these three methods.\n- **Fix:** Add checkpointIntervalDuringBacklog to equals(), hashCode() and toString().",
+  "review_usage": {
+    "input_tokens": 40,
+    "output_tokens": 58766,
+    "cache_read_input_tokens": 1532930,
+    "cache_creation_input_tokens": 390185,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 30,
+        "outputTokens": 42871,
+        "cacheReadInputTokens": 1088478,
+        "cacheCreationInputTokens": 262522,
+        "webSearchRequests": 0,
+        "costUSD": 1.5877057999999997,
+        "thinkingTokens": 21877,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 262522
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 15895,
+        "cacheReadInputTokens": 444452,
+        "cacheCreationInputTokens": 127663,
+        "webSearchRequests": 0,
+        "costUSD": 1.4281344,
+        "thinkingTokens": 6253,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 127663
+      }
+    },
+    "reported_cost_usd": 3.0158402,
+    "estimated_cost_usd": null,
+    "duration_s": 211.671
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "New abstract method on the @Public SplitEnumeratorContext breaks existing implementations ... Give setIsProcessingBacklog a default implementation.",
+    "reasoning": "Finding 5 names the exact root cause: setIsProcessingBacklog was added as an abstract method to the public SplitEnumeratorContext interface, which breaks source and binary compatibility for existing implementations. It recommends a default implementation, as the real fix does. The review suggests a no-op where the fix throws UnsupportedOperationException, but that difference does not change the identification of the bug.\n\nThe other seven findings are concrete, mechanism-based claims about real behaviour. I could not verify them from the text alone. Only finding 8 (equals, hashCode and toString omitting the new field) is minor enough to count as likely noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 434,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3848,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 434,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3848,
+          "webSearchRequests": 0,
+          "costUSD": 0.0200141,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3848,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0200141,
+      "estimated_cost_usd": null,
+      "duration_s": 3.513
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "35023b4bb121",
+  "scoring_hash": "f712623618cb",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "execution_checkpointing_configuration.html / ExecutionCheckpointingOptions",
+            "checked": "Option key, type and no default; traced to CheckpointConfig, the job graph and the coordinator."
+          },
+          {
+            "location": "HybridSourceSplitEnumerator.switchEnumerator / ContextProxy",
+            "checked": "Status is set before the sub-enumerator starts, on fresh and restored paths; the proxy forwards it."
+          },
+          {
+            "location": "SplitEnumeratorContext.setIsProcessingBacklog",
+            "checked": "Abstract method added to a @Public interface; checked the in-repo implementers."
+          },
+          {
+            "location": "MockSplitEnumeratorContext / TestingSplitEnumeratorContext / test executors",
+            "checked": "Test utilities only. TestingSplitEnumeratorContext now throws if a HybridSource enumerator uses it."
+          },
+          {
+            "location": "CheckpointCoordinator fields and constructor",
+            "checked": "The backlog interval is not clamped to minPause; the request decider still enforces minPause."
+          },
+          {
+            "location": "CheckpointCoordinator.setIsProcessingBacklog",
+            "checked": "No check of periodicScheduling or shutdown; disabled interval leaves the pending trigger; status persists across failover."
+          },
+          {
+            "location": "CheckpointCoordinator.getCurrentCheckpointInterval / isPeriodicCheckpointingConfigured",
+            "checked": "Disabled sentinel is consistent."
+          },
+          {
+            "location": "startCheckpointScheduler / rescheduleTrigger / cancelPeriodicTrigger / scheduleTriggerWithDelay",
+            "checked": "Initial delay ignores the backlog state; cancellation clears all fields."
+          },
+          {
+            "location": "ScheduledTrigger.run",
+            "checked": "Still triggers a checkpoint when the current interval is disabled."
+          },
+          {
+            "location": "CheckpointRequestDecider",
+            "checked": "The BiConsumer argument order (now, delay) matches rescheduleTrigger."
+          },
+          {
+            "location": "CheckpointCoordinatorConfiguration (field, constructors, getter, builder)",
+            "checked": "Argument order is right; equals, hashCode and toString omit the new field; builder default is 10 ms, but the production caller sets it."
+          },
+          {
+            "location": "OperatorCoordinator.Context / Holder / RecreateOnReset / DefaultOperatorCoordinatorHandler",
+            "checked": "Both production Context implementations are updated; the coordinator is passed on both init paths; the duplicate lazyInitialize call is harmless."
+          },
+          {
+            "location": "SchedulerBase / StateWithExecutionGraph end-of-data",
+            "checked": "The generated operator ID is used; clears status even when the scheduler is stopped."
+          },
+          {
+            "location": "VertexEndOfDataListener.areAllTasksOfJobVertexEndOfData",
+            "checked": "Bitsets are never reset on failover."
+          },
+          {
+            "location": "SourceCoordinatorContext.setIsProcessingBacklog",
+            "checked": "Null coordinator is handled; operator ID comes from the coordinator context."
+          },
+          {
+            "location": "CheckpointConfig getter, setter and configure",
+            "checked": "The getter's validation also runs for jobs without checkpointing."
+          },
+          {
+            "location": "StreamingJobGraphGenerator.configureCheckpointing",
+            "checked": "The new getter is called unconditionally."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Interval-during-backlog=0 does not stop the already scheduled trigger, which still takes a checkpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 2165,
+            "trigger": "execution.checkpointing.interval-during-backlog=0 and a HybridSource. The first source reports backlog=true either before startCheckpointScheduler() or while a periodic trigger is pending.",
+            "wrong_behavior": "A checkpoint is taken during backlog although the option says checkpoints are disabled. setIsProcessingBacklog(true) does not cancel the pending trigger. startCheckpointScheduler schedules one with a random delay based on baseInterval, ignoring backlog. When it fires, run() takes the disabled branch and then still calls triggerCheckpoint. A periodic request rejected for min-pause also reschedules such a trigger.",
+            "evidence": "CheckpointCoordinator.java:482-489 does nothing when the interval is disabled; :2038 always schedules; :2177-2186 nulls the fields and falls through to triggerCheckpoint. SchedulerBase.java:623-624 starts coordinators before the job goes RUNNING.",
+            "confidence": 0.9
+          },
+          {
+            "title": "setIsProcessingBacklog restarts the periodic trigger while the scheduler is stopped or shut down",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 487,
+            "trigger": "stopCheckpointScheduler() has run (stop-with-savepoint, or a restart or cancel), so nextCheckpointTriggeringRelativeTime is MAX_VALUE. Then a vertex reaches end of data (SchedulerBase calls setIsProcessingBacklog(false) for every operator, even in jobs that never report backlog) or an enumerator reports a status.",
+            "wrong_behavior": "A self-rescheduling ScheduledTrigger is created although periodicScheduling is false. Each tick fails with PERIODIC_SCHEDULER_SHUTDOWN and is counted as a failed checkpoint in the job's checkpoint stats, until the scheduler is started or stopped again. After shutdown(), this can also schedule onto a timer that is being shut down.",
+            "evidence": "CheckpointCoordinator.java:482-489 has no periodicScheduling or shutdown check; :2094 resets the time to MAX on cancel; :2168-2175 reschedules itself; :2280-2281 throws; CheckpointFailureManager.java:139-145 counts it through reportFailedCheckpointsWithoutInProgress. SchedulerBase.java:1081-1095.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Setting interval-during-backlog fails job submission when periodic checkpointing is disabled",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/environment/CheckpointConfig.java",
+            "line": 254,
+            "trigger": "execution.checkpointing.interval-during-backlog=1min (for example cluster-wide in the configuration) on a job with no execution.checkpointing.interval, including batch jobs.",
+            "wrong_behavior": "getCheckpointInterval() is -1 and is mapped to Long.MAX_VALUE, so 60000 < MAX and IllegalArgumentException is thrown during job graph generation. A job without checkpointing can no longer be submitted.",
+            "evidence": "CheckpointConfig.java:250-258; StreamingJobGraphGenerator.java:2014-2015 calls the getter unconditionally, and configureCheckpointing runs for every job (:283).",
+            "confidence": 0.9
+          },
+          {
+            "title": "New abstract method on the @Public SplitEnumeratorContext breaks external implementers",
+            "file": "flink-core/src/main/java/org/apache/flink/api/connector/source/SplitEnumeratorContext.java",
+            "line": 198,
+            "trigger": "A third-party connector or wrapper source that implements SplitEnumeratorContext (a delegating context like HybridSource's proxy, or a test context) is built against or run with this version.",
+            "wrong_behavior": "Compilation fails, or an already compiled wrapper throws AbstractMethodError when a nested enumerator such as HybridSource calls setIsProcessingBacklog on it. There is no default implementation.",
+            "evidence": "SplitEnumeratorContext.java:197-198 has no default body; the commit had to patch every in-repo implementer.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Backlog status is never cleared on failover or coordinator reset",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 251,
+            "trigger": "A source reports true, then a failover restores it from a checkpoint into an enumerator that no longer reports anything, because by its restored state it is past the backlog and relies on the documented default of false.",
+            "wrong_behavior": "The old operator ID stays in backlogOperators, so the backlog interval (possibly disabled) keeps applying. With 0, periodic checkpoints stop until something reports false. The old quiesced context can also still reach the coordinator, because getCheckpointCoordinator is not gated.",
+            "evidence": "backlogOperators is only modified at CheckpointCoordinator.java:476-480; nothing in the reset or restore path clears it. The Javadoc at SplitEnumeratorContext.java:194-195 promises default false. HybridSource is unaffected because it re-reports on start.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Stale end-of-data bits clear a source's backlog early after failover",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/VertexEndOfDataListener.java",
+            "line": 54,
+            "trigger": "Parallelism above 1: all or some subtasks of a source vertex report end of data, a failover restarts them, the restored source reports backlog=true, and then one subtask reports end of data again.",
+            "wrong_behavior": "areAllTasksOfJobVertexEndOfData returns true using bits from the previous attempt, so the vertex's backlog status is cleared while other subtasks are still processing backlog.",
+            "evidence": "VertexEndOfDataListener only ever sets bits (recordTaskEndOfData) and has no reset. SchedulerBase.java:1081-1094 acts on the result.",
+            "confidence": 0.5
+          },
+          {
+            "title": "equals, hashCode and toString of CheckpointCoordinatorConfiguration omit the new field",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 208,
+            "trigger": "Two configurations that differ only in checkpointIntervalDuringBacklog are compared or logged.",
+            "wrong_behavior": "They compare equal with the same hash, and the logged configuration does not show the backlog interval.",
+            "evidence": "CheckpointCoordinatorConfiguration.java:208-262 lists every sibling field but not checkpointIntervalDuringBacklog.",
+            "confidence": 0.95
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Backlog interval not clamped to minPause as baseInterval is",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 329,
+            "reason": "CheckpointRequestDecider rejects periodic requests inside minPauseBetweenCheckpoints and reschedules (CheckpointRequestDecider.java:167-178), so min pause is still enforced."
+          },
+          {
+            "title": "Operator ID mismatch when clearing backlog at end of data",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/SchedulerBase.java",
+            "line": 1093,
+            "reason": "The coordinator context's operator ID is the generated ID, and the code removes getGeneratedOperatorID(), so the keys match. This relies on the coordinator provider being built with the node's primary hash."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14878,
+        "cache_read_input_tokens": 362051,
+        "cache_creation_input_tokens": 88428,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14878,
+            "cacheReadInputTokens": 362051,
+            "cacheCreationInputTokens": 88428,
+            "webSearchRequests": 0,
+            "costUSD": 0.5387171,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7810,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 88428,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5387171,
+        "estimated_cost_usd": null,
+        "duration_s": 90.632
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HybridSourceSplitEnumerator.switchEnumerator / SplitEnumeratorContextProxy.setIsProcessingBacklog",
+            "checked": "Runs on the source coordinator thread. Restore re-reports the status from currentSourceIndex. The proxy only forwards. Calls take the checkpoint coordinator lock."
+          },
+          {
+            "location": "SplitEnumeratorContext.setIsProcessingBacklog",
+            "checked": "Documented default is false until invoked. Compared that with how long the coordinator keeps the state."
+          },
+          {
+            "location": "CheckpointCoordinator fields / constructor",
+            "checked": "New fields are accessed under lock. backlogOperators is only modified in setIsProcessingBacklog and is never cleared on reset or restore."
+          },
+          {
+            "location": "CheckpointCoordinator.setIsProcessingBacklog",
+            "checked": "Behavior before start, after stop and after shutdown; effect on an already scheduled trigger; failover lifetime."
+          },
+          {
+            "location": "getCurrentCheckpointInterval / isPeriodicCheckpointingConfigured",
+            "checked": "Always called under lock or reads a final field. The disabled constant equals the old Long.MAX_VALUE."
+          },
+          {
+            "location": "startCheckpointScheduler / stopCheckpointScheduler / shutdown",
+            "checked": "start cancels any earlier trigger but ignores backlog state. shutdown does not cancel the trigger, and the timer's shutdownNow drops it."
+          },
+          {
+            "location": "rescheduleTrigger / cancelPeriodicTrigger / scheduleTriggerWithDelay",
+            "checked": "Trigger and future are kept in step under lock. The identity check rejects stale triggers."
+          },
+          {
+            "location": "ScheduledTrigger.run",
+            "checked": "Fixed-rate emulation and catch-up behavior. The disabled branch falls through to triggerCheckpoint."
+          },
+          {
+            "location": "CheckpointRequestDecider min-pause reschedule",
+            "checked": "Uses the same clock reading for delay and next time. Callback is this::rescheduleTrigger."
+          },
+          {
+            "location": "CheckpointCoordinatorConfiguration and builder",
+            "checked": "Immutable serialized fields; a value below the minimum maps to disabled. No runtime concurrency."
+          },
+          {
+            "location": "OperatorCoordinator.Context.getCheckpointCoordinator / OperatorCoordinatorHolder.lazyInitialize and context",
+            "checked": "Set on the main thread before coordinators start, so executor submission publishes it. The duplicated lazyInitialize call is harmless."
+          },
+          {
+            "location": "RecreateOnResetOperatorCoordinator.QuiesceableContext.getCheckpointCoordinator",
+            "checked": "Delegates without a quiesced guard."
+          },
+          {
+            "location": "DefaultOperatorCoordinatorHandler init and addition of coordinators",
+            "checked": "The checkpoint coordinator comes from the same execution graph."
+          },
+          {
+            "location": "SchedulerBase / StateWithExecutionGraph end-of-data handling",
+            "checked": "Main thread takes the checkpoint lock. Calls are made for every chained operator. Listener bits survive failover."
+          },
+          {
+            "location": "VertexEndOfDataListener.areAllTasksOfJobVertexEndOfData",
+            "checked": "BitSet is never cleared on task restart. The null branch covers entries removed by areAllTasksEndOfData."
+          },
+          {
+            "location": "SourceCoordinatorContext.setIsProcessingBacklog",
+            "checked": "Null coordinator handled. Callable from the enumerator thread; synchronization happens in the coordinator."
+          },
+          {
+            "location": "CheckpointConfig and ExecutionCheckpointingOptions, StreamingJobGraphGenerator",
+            "checked": "Configuration only, with no runtime threading or state."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A checkpoint is still triggered during backlog when the backlog interval is 0",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 2177,
+            "trigger": "interval-during-backlog=0. A periodic trigger is already scheduled (by startCheckpointScheduler, or before a source reports backlog=true), and it fires while a source is in backlog. This happens at every job start or failover with HybridSource: it reports true before the scheduler starts, then startCheckpointScheduler schedules a trigger using baseInterval.",
+            "wrong_behavior": "ScheduledTrigger.run takes the disabled branch, clears its fields, then falls through to triggerCheckpoint(..., true). That takes a checkpoint even though checkpoints are configured as disabled during backlog. setIsProcessingBacklog(true) also does not cancel the pending trigger. The initial delay in startCheckpointScheduler comes from baseInterval and ignores the backlog state.",
+            "evidence": "CheckpointCoordinator.java:2165-2188: the else branch at 2177-2180 has no return before triggerCheckpoint. Lines 2038 and 2101-2103 schedule with baseInterval regardless of backlog. Lines 481-488 do nothing when the current interval is disabled. preCheckGlobalState (2273-2283) does not check backlog.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Backlog status survives a coordinator reset, so checkpoints can stay slowed or disabled after recovery",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 476,
+            "trigger": "A source calls setIsProcessingBacklog(true). A global failover then resets its SourceCoordinator from a later state where it is no longer in backlog. The new enumerator relies on the documented default (false) and only calls the method to report true or on a live transition.",
+            "wrong_behavior": "The operator ID stays in backlogOperators on the long-lived CheckpointCoordinator. The longer interval is used indefinitely, or with interval 0 periodic checkpoints never resume, although the new enumerator never reported backlog.",
+            "evidence": "backlogOperators (CheckpointCoordinator.java:251) is modified only at lines 476 and 478. It is not cleared by restoreStateToCoordinators (2111) or on coordinator reset. SplitEnumeratorContext javadoc: with no explicit call, the source is considered isProcessingBacklog=false. HybridSource re-reports on every start, so it is not affected.",
+            "confidence": 0.7
+          },
+          {
+            "title": "setIsProcessingBacklog starts the periodic trigger while the scheduler is stopped, not yet started, or shut down",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 485,
+            "trigger": "setIsProcessingBacklog is called while nextCheckpointTriggeringRelativeTime is Long.MAX_VALUE. Examples: a source reaches end of data during stop-with-savepoint --drain (after stopCheckpointScheduler), coordinator start before the job is RUNNING, or an enumerator thread calling after the job reached a terminal state.",
+            "wrong_behavior": "A ScheduledTrigger is armed with periodicScheduling=false. It reschedules itself every interval, and each firing fails with PERIODIC_SCHEDULER_SHUTDOWN. After DefaultExecutionGraph has called shutdownNow on the checkpoint timer, timer.schedule would instead throw RejectedExecutionException into the enumerator or main thread.",
+            "evidence": "CheckpointCoordinator.java:472-489 checks neither periodicScheduling nor shutdown. cancelPeriodicTrigger leaves the next time at MAX (2093). ScheduledTrigger.run (2157-2176) reschedules without checking periodicScheduling. SchedulerBase.java:1091 calls it for every operator of a finished vertex. DefaultExecutionGraph.java:1343 shuts the timer down.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Stale end-of-data bits from earlier attempts clear the backlog flag too early",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/VertexEndOfDataListener.java",
+            "line": 54,
+            "trigger": "Source parallelism 2. Subtask 0 reports end of data, then a failover restarts both subtasks from an earlier checkpoint and the enumerator reports backlog=true again. Subtask 1 reaches end of data while subtask 0 is still replaying.",
+            "wrong_behavior": "areAllTasksOfJobVertexEndOfData returns true from bits of different attempts. setIsProcessingBacklog(false) is applied to a source that is still processing backlog, so checkpoints run at the normal interval (including when configured off during backlog).",
+            "evidence": "VertexEndOfDataListener.java:49-59: bits are set and never cleared on task reset. The listener is created once per SchedulerBase (SchedulerBase.java:244). The new consumer is at SchedulerBase.java:1081-1094. It requires a source that reports backlog and then finishes without itself reporting false.",
+            "confidence": 0.45
+          },
+          {
+            "title": "A quiesced (replaced) source coordinator can still overwrite its successor's backlog status",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/operators/coordination/RecreateOnResetOperatorCoordinator.java",
+            "line": 275,
+            "trigger": "Global failover where closing the old coordinator exceeds the closing timeout. Its enumerator thread is still running and later calls setIsProcessingBacklog (for example a HybridSource switch) after the new coordinator reported its own value.",
+            "wrong_behavior": "The old instance's value replaces the new one for the same operator ID, so the wrong checkpoint interval is used until the successor reports again.",
+            "evidence": "QuiesceableContext.getCheckpointCoordinator returns the real coordinator regardless of quiesced, unlike failJob, which is suppressed once quiesced. The CheckpointCoordinator keys state only by OperatorID (CheckpointCoordinator.java:472-479). I did not verify that the old thread can outlive the timeout in practice.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "A replaced ScheduledTrigger could run and double the periodic schedule",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 2159,
+            "reason": "run() holds lock and returns if currentPeriodicTrigger != this. All cancel and schedule paths update that field under the same lock."
+          },
+          {
+            "title": "Unsynchronized publication of checkpointCoordinator to the enumerator thread",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/operators/coordination/OperatorCoordinatorHolder.java",
+            "line": 598,
+            "reason": "The field is written in lazyInitialize on the main thread before the coordinator is started. Enumerator work is submitted to its executor afterwards, which gives happens-before."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 13571,
+        "cache_read_input_tokens": 359143,
+        "cache_creation_input_tokens": 87019,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 13571,
+            "cacheReadInputTokens": 359143,
+            "cacheCreationInputTokens": 87019,
+            "webSearchRequests": 0,
+            "costUSD": 0.5197202999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6861,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 87019,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5197202999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 84.789
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HybridSourceSplitEnumerator.switchEnumerator",
+            "checked": "Traced first, middle and last source, restore and nesting. The hybrid's value overwrites any value set by the child's constructor, and a nested inner hybrid can override the outer one."
+          },
+          {
+            "location": "HybridSourceSplitEnumerator.SplitEnumeratorContextProxy.setIsProcessingBacklog",
+            "checked": "Plain delegation to the real context; see the nesting concern."
+          },
+          {
+            "location": "SplitEnumeratorContext.setIsProcessingBacklog",
+            "checked": "New abstract method with no default on a @Public interface; compatibility concern."
+          },
+          {
+            "location": "CheckpointCoordinator fields and constructor",
+            "checked": "Backlog interval is not clamped to min pause, unlike baseInterval. The next-trigger sentinel is initialised to MAX."
+          },
+          {
+            "location": "CheckpointCoordinator.setIsProcessingBacklog",
+            "checked": "Traced true/false transitions with disabled, longer and stopped states. No periodicScheduling or shutdown check, a disabled interval leaves the old trigger in place, and state survives coordinator resets."
+          },
+          {
+            "location": "getCurrentCheckpointInterval / isPeriodicCheckpointingConfigured",
+            "checked": "Selection is correct; the constant matches the old Long.MAX_VALUE comparison."
+          },
+          {
+            "location": "startCheckpointScheduler / rescheduleTrigger / cancelPeriodicTrigger / scheduleTriggerWithDelay",
+            "checked": "Cancel and schedule bookkeeping is consistent. The initial delay ignores backlog state."
+          },
+          {
+            "location": "ScheduledTrigger.run",
+            "checked": "Stale-trigger identity check and fixed-rate catch-up are fine. The disabled branch still falls through to triggerCheckpoint."
+          },
+          {
+            "location": "CheckpointRequestDecider constructors and min-pause reschedule",
+            "checked": "Argument order (now, delay) matches rescheduleTrigger and the delay arithmetic equals the removed helper."
+          },
+          {
+            "location": "CheckpointCoordinatorConfiguration constructors, getter, builder",
+            "checked": "Argument order is correct and values below 10 map to disabled. equals, hashCode and toString omit the new field. The builder default is 10 ms, but the only production builder user sets it."
+          },
+          {
+            "location": "OperatorCoordinator.Context.getCheckpointCoordinator / Holder lazyInitialize, unInitialize, getter",
+            "checked": "Null allowed; context.lazyInitialize is called twice, which is redundant but harmless."
+          },
+          {
+            "location": "RecreateOnReset QuiesceableContext.getCheckpointCoordinator",
+            "checked": "Delegates without a quiesce guard, so an old coordinator can still write backlog state."
+          },
+          {
+            "location": "DefaultOperatorCoordinatorHandler",
+            "checked": "Both call sites pass the execution graph's coordinator, which may be null."
+          },
+          {
+            "location": "SchedulerBase.updateTaskExecutionState end-of-data block",
+            "checked": "Generated operator IDs match the coordinator's ID; null coordinator handled. Calls can happen while the scheduler is stopped."
+          },
+          {
+            "location": "VertexEndOfDataListener.areAllTasksOfJobVertexEndOfData",
+            "checked": "A null entry means already removed as complete, so returning true is right. Cardinality is compared with parallelism."
+          },
+          {
+            "location": "StateWithExecutionGraph end-of-data block",
+            "checked": "Same logic as SchedulerBase."
+          },
+          {
+            "location": "SourceCoordinatorContext.setIsProcessingBacklog",
+            "checked": "Null check for the coordinator is present and it uses the operator ID."
+          },
+          {
+            "location": "CheckpointConfig get/setCheckpointIntervalDuringBacklog and configure",
+            "checked": "Traced unset, 0, small, and checkpointing disabled. The disabled case with a backlog value throws."
+          },
+          {
+            "location": "ExecutionCheckpointingOptions",
+            "checked": "Option definition and description arguments are consistent."
+          },
+          {
+            "location": "StreamingJobGraphGenerator.configureCheckpointing",
+            "checked": "The getter is called unconditionally, including when checkpointing is disabled."
+          },
+          {
+            "location": "TestingSplitEnumeratorContext.setIsProcessingBacklog",
+            "checked": "Throws, but HybridSource now calls it on every start."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A checkpoint is still triggered during backlog when the backlog interval is 0",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 2180,
+            "trigger": "interval=100ms, interval-during-backlog=0, and a source reports backlog=true while a ScheduledTrigger is pending. The same happens at job start: HybridSource reports true and then startCheckpointScheduler schedules a random-delay trigger anyway.",
+            "wrong_behavior": "setIsProcessingBacklog does not cancel the pending trigger when the interval is DISABLED. When it fires, run() takes the else branch (clearing the fields) but then still calls triggerCheckpoint, so a periodic checkpoint runs during backlog although checkpoints should be disabled. A longer finite backlog interval is similarly ignored for the first trigger, because getRandomInitDelay uses baseInterval.",
+            "evidence": "CheckpointCoordinator.java setIsProcessingBacklog only acts when the interval != DISABLED; ScheduledTrigger.run has no return in the else branch before triggerCheckpoint; startCheckpointScheduler uses getRandomInitDelay(), based on baseInterval.",
+            "confidence": 0.95
+          },
+          {
+            "title": "setIsProcessingBacklog schedules a periodic trigger while the scheduler is stopped or shut down",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 486,
+            "trigger": "stopCheckpointScheduler (stop-with-savepoint, job not RUNNING) or shutdown leaves nextCheckpointTriggeringRelativeTime=MAX. Then a source finishes (end-of-data calls setIsProcessingBacklog(false) for each operator) or an enumerator reports status.",
+            "wrong_behavior": "now+interval < MAX, so a trigger is scheduled with no check of periodicScheduling or shutdown. It reschedules itself forever, each firing failing with PERIODIC_SCHEDULER_SHUTDOWN, until startCheckpointScheduler replaces it. After shutdown it keeps running on the timer, or scheduling on a terminated timer can be rejected.",
+            "evidence": "setIsProcessingBacklog has no periodicScheduling/shutdown check; cancelPeriodicTrigger sets MAX; ScheduledTrigger.run reschedules before triggerCheckpoint; preCheckGlobalState rejects when !periodicScheduling (~line 2280). The exact RejectedExecution behaviour after shutdown was not verified.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Configuring interval-during-backlog with checkpointing disabled makes job submission fail",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/environment/CheckpointConfig.java",
+            "line": 254,
+            "trigger": "execution.checkpointing.interval-during-backlog=1min (for example in the cluster-wide config) and no execution.checkpointing.interval (batch job, or a streaming job without checkpointing).",
+            "wrong_behavior": "checkpointInterval becomes Long.MAX_VALUE and 60000 < MAX, so IllegalArgumentException 'Checkpoint interval during backlog must be larger than or equal...' is thrown while building the JobGraph.",
+            "evidence": "getCheckpointInterval returns -1 when unset (CheckpointConfig.java:198-203), mapped to DISABLED in the getter; StreamingJobGraphGenerator.configureCheckpointing calls cfg.getCheckpointIntervalDuringBacklog() unconditionally (line 2015).",
+            "confidence": 0.92
+          },
+          {
+            "title": "Backlog status survives coordinator reset and failover",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 474,
+            "trigger": "A source reports backlog=true, then a global failover resets it to an earlier checkpoint. The recreated enumerator has already passed the backlog phase, or never calls setIsProcessingBacklog(false) again because it assumes the default is false. A quiesced old coordinator thread can also report late.",
+            "wrong_behavior": "backlogOperators keeps the operator, so the backlog interval (possibly disabled) stays in force until end of input, contrary to the documented default of false. With 0, checkpoints stop indefinitely.",
+            "evidence": "backlogOperators is only modified in setIsProcessingBacklog; no reset in restore or RecreateOnReset paths; QuiesceableContext.getCheckpointCoordinator (RecreateOnResetOperatorCoordinator.java:274) has no quiesce guard. HybridSource re-reports on restore, other sources need not.",
+            "confidence": 0.65
+          },
+          {
+            "title": "New abstract method on @Public SplitEnumeratorContext breaks existing implementations",
+            "file": "flink-core/src/main/java/org/apache/flink/api/connector/source/SplitEnumeratorContext.java",
+            "line": 198,
+            "trigger": "A third-party class implements SplitEnumeratorContext (wrapper, proxy or test context), is recompiled, or is passed to HybridSourceSplitEnumerator.",
+            "wrong_behavior": "Compilation fails, or AbstractMethodError occurs at runtime when the new method is called.",
+            "evidence": "The method is declared without a default body; the interface is annotated @Public.",
+            "confidence": 0.6
+          },
+          {
+            "title": "TestingSplitEnumeratorContext now throws for HybridSource",
+            "file": "flink-test-utils-parent/flink-connector-test-utils/src/main/java/org/apache/flink/connector/testutils/source/reader/TestingSplitEnumeratorContext.java",
+            "line": 164,
+            "trigger": "A connector test starts a HybridSourceSplitEnumerator using the published TestingSplitEnumeratorContext.",
+            "wrong_behavior": "start() calls context.setIsProcessingBacklog, which throws UnsupportedOperationException.",
+            "evidence": "HybridSourceSplitEnumerator.switchEnumerator calls context.setIsProcessingBacklog unconditionally; the stub throws.",
+            "confidence": 0.6
+          },
+          {
+            "title": "HybridSource overrides backlog status set by child or outer sources",
+            "file": "flink-connectors/flink-connector-base/src/main/java/org/apache/flink/connector/base/source/hybrid/HybridSourceSplitEnumerator.java",
+            "line": 305,
+            "trigger": "A child enumerator of the last source calls setIsProcessingBacklog(true) in createEnumerator or restore. Or a HybridSource is nested as a non-last source of another and reaches its own last child.",
+            "wrong_behavior": "The child's report is overwritten with false before start(). In the nested case the inner hybrid reports false through the proxy while the outer source is still in backlog.",
+            "evidence": "Line 305 calls setIsProcessingBacklog after createEnumerator; the proxy forwards the inner hybrid's value unchanged to the real context.",
+            "confidence": 0.5
+          },
+          {
+            "title": "equals, hashCode and toString omit checkpointIntervalDuringBacklog",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 200,
+            "trigger": "Two configurations differ only in the backlog interval.",
+            "wrong_behavior": "They compare equal and hash identically, and logs do not show the value. No production caller relying on equality was identified.",
+            "evidence": "A grep of the file shows the new field only at the declaration, constructors, getter and builder, not in equals/hashCode/toString (lines 200-245).",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "SourceCoordinator's operator ID might not match the IDs removed on end of data",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/SchedulerBase.java",
+            "line": 1092,
+            "reason": "The coordinator provider is built with the generated OperatorID, and the removal uses OperatorIDPair.getGeneratedOperatorID()."
+          },
+          {
+            "title": "NPE or false result for a vertex already removed from tasksReachedEndOfData",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/VertexEndOfDataListener.java",
+            "line": 54,
+            "reason": "The new method returns true on a null entry, and entries are only removed once complete."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 14422,
+        "cache_read_input_tokens": 367284,
+        "cache_creation_input_tokens": 87075,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 14422,
+            "cacheReadInputTokens": 367284,
+            "cacheCreationInputTokens": 87075,
+            "webSearchRequests": 0,
+            "costUSD": 0.5292684,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7206,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 87075,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5292684,
+        "estimated_cost_usd": null,
+        "duration_s": 88.77
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. setIsProcessingBacklog does nothing when the interval is disabled (CheckpointCoordinator.java:482-489), startCheckpointScheduler always schedules from baseInterval (:2038, :2101), and the disabled branch in ScheduledTrigger.run (:2177-2181) falls through to triggerCheckpoint (:2185). No later check looks at backlog."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. setIsProcessingBacklog checks neither periodicScheduling nor shutdown, and a stopped scheduler has next time MAX_VALUE, so the condition at :485 holds. Reachable through end of data during stop-with-savepoint (SchedulerBase.java:1006 and 1091) and at coordinator start before the job is RUNNING. The effect is limited to repeatedly failing triggers and inflated failure counts."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The getter maps an unset interval to Long.MAX_VALUE and throws at CheckpointConfig.java:254, and configureCheckpointing calls it for every job. It also hits BATCH jobs with both options set, because StreamGraphGenerator.java:401 calls disableCheckpointing(), which removes only CHECKPOINTING_INTERVAL."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The method is abstract on a @Public interface, while earlier additions there (sendEventToSourceReader with attemptNumber, registeredReadersOfAttempts) have default bodies. HybridSourceSplitEnumerator calls it unconditionally on whatever context it receives."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C2",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. backlogOperators is modified only in setIsProcessingBacklog. restoreStateToCoordinators (:2111-2121) and RecreateOnResetOperatorCoordinator.resetToCheckpoint do not clear it, although the public Javadoc promises false when the source has not reported."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "drop",
+            "reason": "The new coordinator is created only after the closing future completes, and a close timeout goes through cleanAndFailJob (RecreateOnResetOperatorCoordinator.java:367-371, 431-436), which fails the job and triggers another reset. No proof was found that an old enumerator thread outlives this and overwrites the final status."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. VertexEndOfDataListener only sets bits and is created once per SchedulerBase (:244), so bits survive task restarts. This commit adds the per-vertex consumer that clears backlog status from them."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. equals, hashCode and toString (CheckpointCoordinatorConfiguration.java:200-263) list every sibling field but omit the one added here. Limited effect."
+          },
+          {
+            "ids": [
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "This concerns a test utility only. It fails immediately with a clear exception."
+          },
+          {
+            "ids": [
+              "statements-C7"
+            ],
+            "decision": "drop",
+            "reason": "Nested hybrids already conflict because the inner SwitchSourceEvent is forwarded through the proxy to the outer reader. No enumerator in the repository reports backlog from createEnumerator or restoreEnumerator, and reports made in start() come after line 305 and are kept."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. CheckpointRequestDecider rejects periodic requests inside the min pause and reschedules them, so the pause is still enforced."
+          },
+          {
+            "ids": [
+              "contracts-D2",
+              "statements-D1"
+            ],
+            "decision": "report",
+            "reason": "The dismissal holds for ordinary chains but not for sources chained into a multiple-input operator. StreamingJobGraphGenerator.java:608-622 registers their coordinator provider but only calls recordChainedNode. Only addNodeToChain (:2112-2123) fills the hashes that become the vertex's operator IDs, so the end-of-data loop never removes these source IDs."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. run() compares currentPeriodicTrigger with this under the lock (CheckpointCoordinator.java:2158-2163)."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. The field is set in lazyInitialize before the coordinators are started, and enumerator work is submitted to its executor afterwards."
+          },
+          {
+            "ids": [
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal holds. The new method handles a null entry, and entries are removed only once complete."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Setting interval-during-backlog makes batch jobs and jobs without checkpointing fail at submission",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/environment/CheckpointConfig.java",
+            "line": 254,
+            "failure": "Set execution.checkpointing.interval-during-backlog to a non-zero value, for example 10min in the cluster configuration, and submit a job without execution.checkpointing.interval. The getter maps the missing interval to Long.MAX_VALUE, so any finite backlog interval is smaller and IllegalArgumentException is thrown. StreamingJobGraphGenerator.configureCheckpointing calls this getter for every job. BATCH jobs fail even when both options are set correctly, because StreamGraphGenerator calls disableCheckpointing(), which removes only the normal interval.",
+            "fix": "In getCheckpointIntervalDuringBacklog(), return DISABLED_CHECKPOINT_INTERVAL when the normal checkpoint interval is unset or disabled, before comparing the two values."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "A checkpoint is still triggered during backlog when interval-during-backlog is 0",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 2177,
+            "failure": "With interval-during-backlog=0 and a HybridSource, the source reports backlog=true when its coordinator starts, and startCheckpointScheduler() then still schedules a trigger with a delay based on baseInterval. A trigger that is already pending when a source enters backlog is not cancelled either, because setIsProcessingBacklog does nothing for a disabled interval. When the trigger fires, the disabled branch of ScheduledTrigger.run() only clears its fields and falls through to triggerCheckpoint(). A periodic checkpoint therefore runs during backlog after each start or restart, although the option documents checkpoints as disabled.",
+            "fix": "Return from ScheduledTrigger.run() in the disabled branch instead of falling through to triggerCheckpoint(). Leaving backlog already reschedules a trigger, because the next trigger time is then Long.MAX_VALUE."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Backlog status survives a coordinator reset, so checkpoints can stay slowed or disabled after recovery",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 476,
+            "failure": "A source reports backlog=true, and a global failover then recreates its enumerator from a checkpoint in which the backlog phase is already over. The new enumerator does not report anything, relying on the SplitEnumeratorContext Javadoc that says the status is false by default. The operator ID stays in backlogOperators, because only setIsProcessingBacklog modifies that set. The backlog interval stays in force, and with interval 0 periodic checkpoints silently stop.",
+            "fix": "Remove the operator's ID from backlogOperators when its coordinator is reset, for example in restoreStateToCoordinators() before calling resetToCheckpoint(), so that the recreated enumerator starts from the default of false."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "End of data never clears the backlog status of sources chained into a multiple-input operator",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/SchedulerBase.java",
+            "line": 1090,
+            "failure": "A source chained into a multiple-input operator (HEAD_WITH_SOURCES) reports backlog=true and finishes without reporting false. The new loop clears only the IDs in ExecutionJobVertex.getOperatorIDs(). StreamingJobGraphGenerator.buildChainedInputsAndGetHeadInputs registers the coordinator of such a source but never adds its ID to the vertex's operator IDs, which only addNodeToChain does. The source stays in backlogOperators after its vertex has ended, so the rest of the job keeps the backlog interval, or gets no periodic checkpoints at all with interval 0.",
+            "fix": "Iterate over the vertex's operator coordinators (ExecutionJobVertex.getOperatorCoordinators()) and clear the status by each holder's operatorId(). Make the same change in StateWithExecutionGraph.notifyEndOfData."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "New abstract method on the @Public SplitEnumeratorContext breaks existing implementations",
+            "file": "flink-core/src/main/java/org/apache/flink/api/connector/source/SplitEnumeratorContext.java",
+            "line": 198,
+            "failure": "A third-party connector that implements SplitEnumeratorContext, for example a delegating context like the proxy in HybridSource, no longer compiles against this version. If it is already compiled and wraps a HybridSource, HybridSourceSplitEnumerator.switchEnumerator() calls setIsProcessingBacklog unconditionally and fails with AbstractMethodError. Earlier additions to this interface, such as registeredReadersOfAttempts() and sendEventToSourceReader with an attempt number, have default bodies.",
+            "fix": "Give setIsProcessingBacklog a default implementation. A no-op fits, because ignoring the hint keeps the previous behavior."
+          },
+          {
+            "severity": "MINOR",
+            "title": "setIsProcessingBacklog starts the periodic trigger while the checkpoint scheduler is stopped",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 485,
+            "failure": "While the scheduler is stopped, the next trigger time is Long.MAX_VALUE, so any call to this method with an enabled interval schedules a trigger. This happens when a source vertex reaches end of data during stop-with-savepoint, even if no source ever reported backlog, and when a HybridSource coordinator starts before the job is RUNNING. The trigger reschedules itself every interval, and each run fails with PERIODIC_SCHEDULER_SHUTDOWN. Each failure is counted as a failed checkpoint in the job's statistics until the scheduler is started or stopped again.",
+            "fix": "Always update backlogOperators, but call rescheduleTrigger() only when periodicScheduling is true and the coordinator is not shut down."
+          },
+          {
+            "severity": "MINOR",
+            "title": "End-of-data marks from earlier attempts clear the backlog status too early after a failover",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/scheduler/VertexEndOfDataListener.java",
+            "line": 54,
+            "failure": "With source parallelism 2, subtask 0 reaches end of data, and a failover then restarts both subtasks from an earlier checkpoint while the source reports backlog=true again. VertexEndOfDataListener never clears its bits and lives as long as SchedulerBase, so subtask 0 still counts as finished. When subtask 1 reaches end of data, areAllTasksOfJobVertexEndOfData() returns true and the backlog status is cleared while subtask 0 is still processing backlog. Checkpoints then run at the normal interval, even if they were configured as disabled during backlog.",
+            "fix": "Clear the subtask's bit in VertexEndOfDataListener when its execution vertex is reset for a restart, and recreate the vertex entry if it was already removed."
+          },
+          {
+            "severity": "MINOR",
+            "title": "equals, hashCode and toString omit checkpointIntervalDuringBacklog",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 208,
+            "failure": "Two configurations that differ only in the new checkpointIntervalDuringBacklog field compare as equal and have the same hash code. toString() does not show the value either. All other fields of the class are included in these three methods.",
+            "fix": "Add checkpointIntervalDuringBacklog to equals(), hashCode() and toString()."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 15895,
+        "cache_read_input_tokens": 444452,
+        "cache_creation_input_tokens": 127663,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 15895,
+            "cacheReadInputTokens": 444452,
+            "cacheCreationInputTokens": 127663,
+            "webSearchRequests": 0,
+            "costUSD": 1.4281344,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6253,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 127663,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.4281344,
+        "estimated_cost_usd": null,
+        "duration_s": 121.039
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:10:14.821158+00:00"
+}

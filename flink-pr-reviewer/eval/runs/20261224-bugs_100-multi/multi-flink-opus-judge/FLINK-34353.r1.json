@@ -1,0 +1,764 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-34353",
+  "subsystem": "table-planner",
+  "split": "dev",
+  "introducing_sha": "20450485b20cb213b96318b0c3275e42c0300e15",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Mini-batch join drops deletes on upsert inputs by folding +U with a following -D\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/JoinKeyContainsUniqueKeyBundle.java:87`\n\n- **Failure:** When the parent accepts upserts and the input's upsert key contains the join key, the planner lets the join input omit UPDATE_BEFORE (FlinkChangelogModeInferenceProgram:524-541). If k=v1 is already in join state and one bundle receives +U(k,v2) then -D(k,v2), foldRecord removes both records, as if the +U had introduced a new row. The delete reaches neither state nor output, so v1 stays in the sink and keeps joining later rows. InputSideHasUniqueKeyBundle:96-107 has the same fault, and StreamExecJoin now routes these joins to both bundles.\n- **Fix:** In both unique-key bundles, clear both records only when the buffered accumulate is known to be new (+I, or preceded by a retract in the bundle). For a +U without a buffered -U, drop the +U but keep the retract. Alternatively, pass the input's update kind and keep the retract for ONLY_UPDATE_AFTER inputs.\n\n## 2. [BLOCKING] Suppressing null padding for -U/+U pairs corrupts outer joins with non-equi conditions\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java:194`\n\n- **Failure:** Take `L LEFT JOIN R ON L.k=R.k AND L.v<R.v` where R has a unique key, and one bundle updates R from v=10 (the only match of row l) to v=0 (no match). isSuppress is set from the RowKinds alone, so the -U retracts [l,R] and lowers l's association count to 0 but skips +I[l,null] (StreamingJoinOperator:310). The +U does not match l, so l disappears from the result. In the reverse direction -D[l,null] is skipped (lines 234 and 260), leaving a stale null-padded row next to the joined row.\n- **Fix:** Suppress null padding per other-side row, only when both the old and the new record match that row under the join condition. The simplest safe version is to set isSuppress only when the join has no non-equi condition.\n\n## 3. [MAJOR] No-unique-key bundle cancels different rows that share a hash code\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/InputSideHasNoUniqueKeyBundle.java:97`\n\n- **Failure:** For an input without a unique key, records are grouped by the 32-bit record.hashCode(), and foldRecord cancels any accumulate/retract pair in that group without comparing the rows. If a bundle holds +I(a) and -D(b) for the same join key, with a != b but equal hash codes, both are removed. Row a is never joined or stored and row b is never retracted, so the result is silently and permanently wrong. Large bundles on a skewed join key make collisions more likely.\n- **Fix:** In foldRecord, also require that the two rows are equal ignoring RowKind (for example, set both kinds to INSERT, compare with equals, then restore them) before removing the pair.\n\n## 4. [MAJOR] Join buffers without a latency bound when the planner disables mini-batch for the subtree\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java:217`\n\n- **Failure:** With mini-batch enabled, consider a regular join below a legacy group window, e.g. `GROUP BY k, TUMBLE(pt, ...)` with pt = PROCTIME() computed on the join result. MiniBatchIntervalInferRule sets NO_MINIBATCH for GroupWindowAggregate and propagates it down, so no MiniBatchAssigner is added to the sources. StreamExecJoin still picks the mini-batch operator from the config alone, and that operator flushes only on count, watermark, checkpoint or finish. Join rows therefore ignore allow-latency, land in later processing-time windows, and stall indefinitely at low traffic without checkpointing.\n- **Fix:** Decide in StreamPhysicalJoin whether the join is mini-batched, using the config and the node's MiniBatchIntervalTrait not being NO_MINIBATCH. Pass that decision to StreamExecJoin and use StreamingJoinOperator otherwise.\n\n## 5. [MAJOR] StreamExecJoin does not persist the mini-batch options it now reads\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java:71`\n\n- **Failure:** ExecNodeMetadataUtil.newPersistedConfig writes only the annotation's consumedOptions into a compiled plan, and StreamExecJoin declares none although it now reads table.exec.mini-batch.enabled and table.exec.mini-batch.size. If a plan is compiled with mini-batch on and executed in a session with other settings, the join follows the session. It silently switches operator or batch size, or fails on a missing size, while the aggregates in the same plan keep their persisted settings.\n- **Fix:** Add `consumedOptions = {\"table.exec.mini-batch.enabled\", \"table.exec.mini-batch.size\"}` to the @ExecNodeMetadata annotation, as StreamExecGroupAggregate does.\n\n## 6. [MINOR] Missing mini-batch size now breaks join-only jobs with an error that names no option\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/MinibatchUtil.java:70`\n\n- **Failure:** With table.exec.mini-batch.enabled=true, allow-latency set and size left at its default of -1, a query with only a regular inner/outer join used to run, because the join never read the size. Translation now fails in the CountCoBundleTrigger constructor with a generic 'maxCount must be greater than 0'. The commit also removed the AggregateUtil check that named table.exec.mini-batch.size, so aggregate jobs lose the helpful message too.\n- **Fix:** In miniBatchSize, throw an IllegalArgumentException naming TABLE_EXEC_MINIBATCH_SIZE.key() when the value is <= 0, as the removed createMiniBatchTrigger did.\n\n## 7. [MINOR] EXPLAIN shows miniBatch=[true] for SEMI/ANTI joins that are not mini-batched\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalJoin.scala:115`\n\n- **Failure:** With mini-batch enabled, an IN, EXISTS or NOT EXISTS query planned as a semi or anti join prints miniBatch=[true], because explainTerms checks only the config. StreamExecJoin:201-212 always creates the unbuffered StreamingSemiAntiJoinOperator for these types. The plan therefore reports an optimization that is not applied.\n- **Fix:** Add the join type to the itemIf condition so the attribute is printed only when joinType is neither SEMI nor ANTI.",
+  "review_usage": {
+    "input_tokens": 54,
+    "output_tokens": 59408,
+    "cache_read_input_tokens": 1516971,
+    "cache_creation_input_tokens": 329922,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 46,
+        "outputTokens": 45759,
+        "cacheReadInputTokens": 1298071,
+        "cacheCreationInputTokens": 226365,
+        "webSearchRequests": 0,
+        "costUSD": 1.4929491,
+        "thinkingTokens": 22374,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 226365
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 13649,
+        "cacheReadInputTokens": 218900,
+        "cacheCreationInputTokens": 103557,
+        "webSearchRequests": 0,
+        "costUSD": 1.145248,
+        "thinkingTokens": 5228,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 103557
+      }
+    },
+    "reported_cost_usd": 2.6381971,
+    "estimated_cost_usd": null,
+    "duration_s": 204.51
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "Translation now fails in the CountCoBundleTrigger constructor with a generic 'maxCount must be greater than 0'. ... In miniBatchSize, throw an IllegalArgumentException naming TABLE_EXEC_MINIBATCH_SIZE.key() when the value is <= 0",
+    "reasoning": "Finding 6 identifies the same root cause. MinibatchUtil.miniBatchSize returns the configured size without validating it, so enabling mini-batch with the default size of -1 fails with an unclear error that names no option. The proposed fix, throwing an IllegalArgumentException when the value is <= 0, matches the actual fix. The other six findings are concrete claims about correctness, latency, plan persistence or EXPLAIN output. Their validity was not verified, but none is purely stylistic. Finding 7 is cosmetic but describes a specific inaccuracy, so it is not counted as noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 652,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3786,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 652,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3786,
+          "webSearchRequests": 0,
+          "costUSD": 0.0219461,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 175,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3786,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0219461,
+      "estimated_cost_usd": null,
+      "duration_s": 4.984
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "821c632213ce",
+  "scoring_hash": "1776451c0d83",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamExecChangelogNormalize.translateToPlanInternal",
+            "checked": "MinibatchUtil helpers read the same options. The size<=0 check now comes from CountBundleTrigger's precondition, with a less specific message. consumedOptions lists both options."
+          },
+          {
+            "location": "StreamExecGlobalGroupAggregate.translateToPlanInternal",
+            "checked": "Same substitution, same options; consumedOptions lists both."
+          },
+          {
+            "location": "StreamExecGroupAggregate.translateToPlanInternal",
+            "checked": "Same substitution, same options; consumedOptions lists both."
+          },
+          {
+            "location": "StreamExecIncrementalGroupAggregate.translateToPlanInternal",
+            "checked": "Trigger factory substitution only."
+          },
+          {
+            "location": "StreamExecJoin.translateToPlanInternal",
+            "checked": "Argument order to newMiniBatchStreamJoinOperator matches. SEMI/ANTI ignore mini-batch. ExecNodeMetadata consumedOptions, size validation and state names checked."
+          },
+          {
+            "location": "MiniBatchStreamingJoinOperator (newly wired in)",
+            "checked": "Factory, open/close, flush on watermark, checkpoint and finish, and the suppress logic, compared with StreamingJoinOperator."
+          },
+          {
+            "location": "bundle/*Bundle (newly wired in)",
+            "checked": "Folding rules checked against upsert inputs (+U/-D without -U) and hash-keyed folding."
+          },
+          {
+            "location": "StreamExecLocalGroupAggregate.translateToPlanInternal",
+            "checked": "Trigger factory substitution only."
+          },
+          {
+            "location": "MinibatchUtil.isMiniBatchEnabled / createMiniBatchTrigger / createMiniBatchCoTrigger / miniBatchSize",
+            "checked": "Same options as before. The explicit size check is gone and the constructor preconditions replace it. StreamExecDeduplicate keeps its own copy, which behaves equivalently."
+          },
+          {
+            "location": "StreamPhysicalJoin.explainTerms",
+            "checked": "The class covers all join types, including SEMI/ANTI."
+          },
+          {
+            "location": "AggregateUtil.createMiniBatchTrigger removal",
+            "checked": "No remaining callers found in src/main."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Mini-batch folding drops deletes on upsert (no UPDATE_BEFORE) join inputs",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/JoinKeyContainsUniqueKeyBundle.java",
+            "line": 87,
+            "trigger": "Mini-batch on, inner/outer join whose input is in ONLY_UPDATE_AFTER mode (upsert key contains join key, parent needs only-after). Key k=v1 is already in join state. One bundle then receives +U(k,v2) followed by -D(k,v2).",
+            "wrong_behavior": "The bundle treats accumulate then retract as cancelling and removes both. The -D never reaches state or output, so v1 stays in join state and downstream (e.g. the upsert sink) keeps a deleted row.",
+            "evidence": "JoinKeyContainsUniqueKeyBundle.java:87-95 clears both records; InputSideHasUniqueKeyBundle.java:96-106 does the same. FlinkChangelogModeInferenceProgram.scala:524-537 allows only-after join inputs when inputUniqueKeyContainsJoinKey (StreamPhysicalJoin.scala:71-80). StreamingJoinOperator overwrites by key on +U, so without mini-batch the -D is applied. StreamExecJoin.java:217-231 now routes such joins to these bundles.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Suppressed -U/+U pair gives wrong outer-join null padding with non-equi conditions",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 192,
+            "trigger": "LEFT join ON l.k=r.k AND r.v>l.x, with a unique key on the left (the inner side here is the right; the outer side is the left). The right row for a unique key updates -U(v=10), +U(v=1) in one bundle, and l.x=5 had only that match.",
+            "wrong_behavior": "The -U is processed with isSuppress=true: the join row is retracted and l's association count drops to 0, but no +I[l,null] is emitted. The +U does not match l, so l vanishes from the result. In the reverse direction (-U does not match, +U matches a row with count 0) the -D[l,null] is suppressed and a stale null-padded row remains.",
+            "evidence": "processElementWithSuppress (MiniBatchStreamingJoinOperator.java:181-198) pairs records by unique key without checking that both match the same other-side rows. StreamingJoinOperator.processElement skips null padding when isSuppress (outerRecord.numOfAssociations == 1 && !isSuppress; == 0 && !isSuppress) although the condition is evaluated separately for each record.",
+            "confidence": 0.75
+          },
+          {
+            "title": "No-unique-key bundle cancels different rows whose hashCodes collide",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/InputSideHasNoUniqueKeyBundle.java",
+            "line": 97,
+            "trigger": "A join input without a unique key receives, in one bundle, +I(rowA) and -D(rowB) with rowA != rowB, equal hashCode and the same join key.",
+            "wrong_behavior": "Both are removed from the bundle. rowB stays in state and rowA is never added or emitted.",
+            "evidence": "addRecord keys on record.hashCode() (lines 46-49). foldRecord (lines 92-110) matches only on RowKind within that hash list and never compares row contents. Newly reachable through StreamExecJoin.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Enabling mini-batch without a size now fails join-only jobs that used to run",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 231,
+            "trigger": "table.exec.mini-batch.enabled=true, allow-latency>0, size left at its default of -1, and a job with a regular inner/outer join and no mini-batch aggregate or dedup.",
+            "wrong_behavior": "Plan translation now throws IllegalArgumentException 'maxCount must be greater than 0', which names no option. Before this commit the job ran, since the join ignored mini-batch.",
+            "evidence": "createMiniBatchCoTrigger passes the size to CountCoBundleTrigger, whose precondition rejects <=0. The default is -1 (ExecutionConfigOptions.java:419-422). The removed AggregateUtil.createMiniBatchTrigger check named the option.",
+            "confidence": 0.6
+          },
+          {
+            "title": "StreamExecJoin does not declare the mini-batch options it now consumes",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 77,
+            "trigger": "Compile a plan with mini-batch enabled and size set, then execute it in a session with different mini-batch settings (disabled, or enabled with no size).",
+            "wrong_behavior": "The join operator follows the session config instead of the compiled plan. It silently switches between mini-batch and non-mini-batch, or fails on the missing size, while the plan's MiniBatchAssigner and aggregates keep the persisted settings.",
+            "evidence": "Sibling nodes list table.exec.mini-batch.enabled and size in ExecNodeMetadata.consumedOptions (StreamExecGroupAggregate.java:81, StreamExecChangelogNormalize.java:70-72). A grep shows no consumedOptions on StreamExecJoin, yet it reads both at lines 200 and 231.",
+            "confidence": 0.75
+          },
+          {
+            "title": "EXPLAIN reports miniBatch=[true] for SEMI/ANTI joins that are not mini-batched",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalJoin.scala",
+            "line": 115,
+            "trigger": "Mini-batch enabled with a query using IN, EXISTS or NOT EXISTS, planned as a LeftSemiJoin or LeftAntiJoin.",
+            "wrong_behavior": "The plan says the join is mini-batched, but StreamExecJoin builds the unbuffered StreamingSemiAntiJoinOperator.",
+            "evidence": "The explainTerms itemIf depends only on config. StreamExecJoin.java:201-212 ignores isMiniBatchEnabled for ANTI/SEMI.",
+            "confidence": 0.7
+          },
+          {
+            "title": "close() dereferences bundle buffers that may never have been initialised",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 144,
+            "trigger": "open() fails in super.open() (e.g. state restore or generated join condition error), or the task is cancelled before open, and close() is then called.",
+            "wrong_behavior": "close() throws a NullPointerException from leftBuffer.clear(), adding noise to or masking the original failure.",
+            "evidence": "Lines 142-146 call clear() unguarded. The buffers are assigned only after super.open(), while the parent close() guards joinCondition against null (AbstractStreamingJoinOperator.java:103).",
+            "confidence": 0.5
+          },
+          {
+            "title": "Join buffers without a latency bound where no MiniBatchAssigner is inserted",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 217,
+            "trigger": "Mini-batch on, a join feeding a legacy processing-time group window aggregate, so the interval trait is NO_MINIBATCH and no assigner or watermark exists on the inputs.",
+            "wrong_behavior": "Join results are held until the size threshold or a checkpoint. They can land in a later processing-time window, and with no checkpointing and low traffic they stall.",
+            "evidence": "MiniBatchIntervalInferRule.scala:71-73 and 124-145 add no assigner under NO_MINIBATCH. The operator flushes only on count, watermark, checkpoint or finish (MiniBatchStreamingJoinOperator.java:117-139). I did not verify a concrete plan.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Join state incompatibility when the operator class switches to mini-batch",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 44,
+            "reason": "The class extends StreamingJoinOperator and super.open() creates the same 'left-records'/'right-records' state views. Buffers are flushed in prepareSnapshotPreBarrier and hold no checkpointed state."
+          },
+          {
+            "title": "Buffered rows or keys alias reused objects",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 97,
+            "reason": "Records are copied with the type serializer before buffering, and BinaryRowDataKeySelector.getKey returns projection.apply(value).copy() (line 49)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 16372,
+        "cache_read_input_tokens": 470106,
+        "cache_creation_input_tokens": 80112,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 16372,
+            "cacheReadInputTokens": 470106,
+            "cacheCreationInputTokens": 80112,
+            "webSearchRequests": 0,
+            "costUSD": 0.5312106,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6267,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 80112,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5312106,
+        "estimated_cost_usd": null,
+        "duration_s": 101.17
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamExecChangelogNormalize.translateToPlanInternal",
+            "checked": "Only the helper for the enabled flag and trigger changed. The size <= 0 check moved to CountBundleTrigger's Preconditions, so it still fails fast."
+          },
+          {
+            "location": "StreamExecGlobalGroupAggregate / GroupAggregate / IncrementalGroupAggregate / LocalGroupAggregate",
+            "checked": "Same substitution of the trigger factory; no change in lifecycle or state."
+          },
+          {
+            "location": "StreamExecJoin.translateToPlanInternal",
+            "checked": "Non-semi/anti joins now switch to the mini-batch operator when the flag is on. Checked state names (same as StreamingJoinOperator), the size default and which changelog inputs reach it."
+          },
+          {
+            "location": "MinibatchUtil (all methods)",
+            "checked": "Default size is -1; the trigger constructors reject it. Each call makes a new trigger instance."
+          },
+          {
+            "location": "StreamPhysicalJoin.explainTerms",
+            "checked": "Adds a digest item only; no runtime effect over time."
+          },
+          {
+            "location": "AggregateUtil.createMiniBatchTrigger removal",
+            "checked": "Callers moved to MinibatchUtil; the size check is preserved by Preconditions."
+          },
+          {
+            "location": "MiniBatchStreamingJoinOperator constructor/open",
+            "checked": "Buffers, serializers and trigger are initialised on the task thread. All are transient and nothing needs restoring."
+          },
+          {
+            "location": "processElement1/2",
+            "checked": "Record is copied, and join and unique keys are copies (BinaryRowDataKeySelector.copy). A count-triggered flush changes the current key, with no later use of it."
+          },
+          {
+            "location": "processWatermark1/2, prepareSnapshotPreBarrier, finish",
+            "checked": "Flush happens before the watermark, barrier and end of input. The idle-status watermark path does not flush."
+          },
+          {
+            "location": "close",
+            "checked": "Unguarded buffer dereference when open did not complete."
+          },
+          {
+            "location": "finishBundle",
+            "checked": "Empty check, clear and trigger reset; a failure part way fails the task."
+          },
+          {
+            "location": "processElementWithSuppress / processSingleSideBundles",
+            "checked": "Effect of suppression on outer-side association counts and null padding over successive updates; key set before each group."
+          },
+          {
+            "location": "newMiniBatchStreamJoinOperator, parameter class, four subclasses",
+            "checked": "Join type dispatch and processing order of the two sides."
+          },
+          {
+            "location": "BufferBundle, JoinKeyContainsUniqueKeyBundle, InputSideHasUniqueKeyBundle, InputSideHasNoUniqueKeyBundle",
+            "checked": "Folding over time against existing state, for upsert inputs and hash collisions."
+          },
+          {
+            "location": "StreamingJoinOperator.processElement (isSuppress)",
+            "checked": "Which emissions and state writes are skipped when isSuppress is true."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Suppressing a -U/+U pair loses or strands null-padded rows when a non-equi condition changes the match set",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 192,
+            "trigger": "A LEFT JOIN b ON a.k=b.k AND a.v<b.v, b has a unique key. Left row L matches only b's row R(v=10). One bundle holds -U R(v=10) and +U R(v=0).",
+            "wrong_behavior": "The retract emits -D[L,R] and lowers L's count to 0, but skips +I[L,null] because isSuppress is set. The new row does not match L, so L disappears from the result for good. In the reverse direction (old row unmatched, new row matches) -D[L,null] is suppressed, so both [L,null] and [L,R] remain.",
+            "evidence": "MiniBatchStreamingJoinOperator.java:192-205 pairs purely on rowkind within the same unique key, without checking the condition. StreamingJoinOperator.java:234 and 260 skip -D[null+other], and line 310 skips +I[null+other] when suppressed. AssociatedRecords.of applies the join condition separately to the old and new rows.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Folding +U then -D drops the delete of a row already in state (upsert input)",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/JoinKeyContainsUniqueKeyBundle.java",
+            "line": 87,
+            "trigger": "Upsert input into the join (no -U; the sink accepts upsert and the join keys are within the upsert key). State holds k->v1 from an earlier bundle. The next bundle holds +U(k,v2) then -D(k,v2).",
+            "wrong_behavior": "Both records are removed from the buffer and nothing is processed. v1 stays in join state and the downstream result is never deleted; later matches still join the deleted row. InputSideHasUniqueKeyBundle does the same.",
+            "evidence": "JoinKeyContainsUniqueKeyBundle.java:87-95 and InputSideHasUniqueKeyBundle.java:96-107 clear both records when the last is an accumulate and the new one is a retract. FlinkChangelogModeInferenceProgram.scala:529-536 lets join inputs be ONLY_UPDATE_AFTER when inputUniqueKeyContainsJoinKey (StreamPhysicalJoin.scala:71-80).",
+            "confidence": 0.88
+          },
+          {
+            "title": "No-unique-key bundle folds different rows that share a hash code",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/InputSideHasNoUniqueKeyBundle.java",
+            "line": 97,
+            "trigger": "Input without a unique key: one bundle holds +I(rowA) and -D(rowB) with the same join key and hashCode(rowA)==hashCode(rowB), but rowA != rowB.",
+            "wrong_behavior": "Both are removed from the buffer: rowA is never added to state or emitted, and rowB is never retracted.",
+            "evidence": "InputSideHasNoUniqueKeyBundle.java:48 keys the list by record.hashCode() only; foldRecord at lines 93-108 compares only the accumulate/retract kind, never the row contents.",
+            "confidence": 0.8
+          },
+          {
+            "title": "close() throws NPE when open() never ran or failed before the buffers were created",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 151,
+            "trigger": "super.open() fails (e.g. state restore or condition open), or the task is cancelled or fails before this operator is opened; the task then closes all operators.",
+            "wrong_behavior": "close() dereferences the null leftBuffer and throws an NPE during cleanup, adding a spurious failure to the original error.",
+            "evidence": "MiniBatchStreamingJoinOperator.java:79-80 assigns the buffers only after super.open(); lines 149-152 call clear() unguarded. The sibling AbstractStreamingJoinOperator.java:103 null-checks joinCondition.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Join-only jobs with mini-batch enabled but no size now fail at translation",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 232,
+            "trigger": "table.exec.mini-batch.enabled=true with table.exec.mini-batch.size left at its default -1, in a query with a regular join and no mini-batch aggregation or dedup.",
+            "wrong_behavior": "The job previously ran with StreamingJoinOperator; after the upgrade it throws IllegalArgumentException 'maxCount must be greater than 0'.",
+            "evidence": "StreamExecJoin.java calls createMiniBatchCoTrigger when enabled; ExecutionConfigOptions.java:422 defaults the size to -1; CountCoBundleTrigger.java:34 checks maxCount > 0. The option's description says the size must be positive when enabled, so this is partly documented.",
+            "confidence": 0.4
+          },
+          {
+            "title": "A watermark advanced by an idle input is emitted before buffered join records are flushed",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 126,
+            "trigger": "Records are buffered, then one input turns idle, which raises the combined watermark through processWatermarkStatus1/2.",
+            "wrong_behavior": "The watermark is forwarded without calling finishBundle, so join results for earlier records are emitted after it. The impact depends on whether a downstream operator treats them as late, which I did not show.",
+            "evidence": "AbstractStreamOperator.java:636-641 calls the single-argument processWatermark, bypassing the overridden processWatermark1/2 at MiniBatchStreamingJoinOperator.java:126-135.",
+            "confidence": 0.25
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "HashMap iteration reorders output across join keys (a row moving join key emits the new row before the old retract)",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 252,
+            "reason": "Different join keys are already hash-partitioned to different subtasks (hash exchange on the join key), so cross-join-key order was never guaranteed with the unbatched operator when parallelism is above 1."
+          },
+          {
+            "title": "Buffered records are lost on checkpoint",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 138,
+            "reason": "prepareSnapshotPreBarrier calls finishBundle, so the buffers are empty at snapshot time."
+          },
+          {
+            "title": "Buffered keys or records are reused mutable objects",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 103,
+            "reason": "The record is copied with the serializer, and BinaryRowDataKeySelector.getKey returns projection.apply(value).copy()."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 14980,
+        "cache_read_input_tokens": 376374,
+        "cache_creation_input_tokens": 65176,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 14980,
+            "cacheReadInputTokens": 376374,
+            "cacheCreationInputTokens": 65176,
+            "webSearchRequests": 0,
+            "costUSD": 0.4481694,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8412,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 65176,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4481694,
+        "estimated_cost_usd": null,
+        "duration_s": 100.049
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "StreamExecChangelogNormalize.translateToPlanInternal",
+            "checked": "isMiniBatchEnabled reads the same option. The moved trigger keeps the size>0 rejection through the CountBundleTrigger precondition; only the message differs."
+          },
+          {
+            "location": "StreamExecGlobalGroupAggregate / GroupAggregate / IncrementalGroupAggregate / LocalGroupAggregate",
+            "checked": "Mechanical switch to MinibatchUtil. Same flag, size and trigger type; size<=0 still throws IllegalArgumentException."
+          },
+          {
+            "location": "StreamExecJoin.translateToPlanInternal",
+            "checked": "Join type routing and leftIsOuter/rightIsOuter are correct and the argument order matches the factory. SEMI/ANTI ignore mini-batch. The co-trigger is now built for joins and requires a positive size. CoBundleTrigger is Serializable."
+          },
+          {
+            "location": "MiniBatchStreamingJoinOperator (newly wired): open/processElement1/2/watermark/snapshot/finish/close",
+            "checked": "Records are copied; unique and current keys are copies from the selectors; the bundle is flushed on barrier, watermark and finish. close() assumes open() ran."
+          },
+          {
+            "location": "MiniBatchStreamingJoinOperator: finishBundle/processElementWithSuppress/processSingleSideBundles + StreamingJoinOperator.processElement",
+            "checked": "Traced retract/accumulate pairs for inner and outer joins with a non-equi condition. The suppression is wrong when the two rows match different other-side rows."
+          },
+          {
+            "location": "BufferBundle implementations (newly wired)",
+            "checked": "Traced the fold sequences. Upsert input without UPDATE_BEFORE, and hash-only folding with no unique key, are problems."
+          },
+          {
+            "location": "MinibatchUtil.isMiniBatchEnabled/createMiniBatchTrigger/createMiniBatchCoTrigger/miniBatchSize",
+            "checked": "Long size with no truncation. Default -1 is rejected by the Preconditions in both triggers."
+          },
+          {
+            "location": "StreamPhysicalJoin.explainTerms",
+            "checked": "Adds miniBatch=[true] whenever the flag is on, including SEMI/ANTI joins that do not use mini-batch. Explain output only."
+          },
+          {
+            "location": "AggregateUtil.createMiniBatchTrigger removal",
+            "checked": "No remaining callers found in the flink-table sources searched. The size check is preserved by the trigger constructor."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Folding +U followed by -D drops the delete when the input has no UPDATE_BEFORE",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/JoinKeyContainsUniqueKeyBundle.java",
+            "line": 419,
+            "trigger": "A join input in ONLY_UPDATE_AFTER mode (upsert-capable parent, join key within the upsert key, e.g. aggregate joined on its group key into an upsert sink). Key k is already in state from an earlier bundle. In one bundle it gets +U(k,v2) then -D(k,v2).",
+            "wrong_behavior": "Both records cancel in the buffer, so state keeps k=v1 and no delete is emitted. The deleted row stays in the result and keeps joining later rows.",
+            "evidence": "JoinKeyContainsUniqueKeyBundle:419-427 and InputSideHasUniqueKeyBundle:312-323 remove the previous accumulate and drop the retract, assuming the accumulate was new. FlinkChangelogModeInferenceProgram:524-540 lets join children be onlyAfter. The operator is newly instantiated at StreamExecJoin:217-231.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Outer-join suppression of -U/+U corrupts null-padded rows when the join condition result changes",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 194,
+            "trigger": "LEFT/RIGHT/FULL join with a non-equi condition such as L.k=R.k AND L.v>R.x. In one bundle an L row is updated (-U old, +U new, same unique key), and old matches an R row X (on the outer side) but new does not, or the reverse.",
+            "wrong_behavior": "old matches, new does not: the -U takes X's association count from 1 to 0 but +I[null+X] is suppressed, so X disappears from the result. new matches, old does not: -D[null+X] is suppressed, so the stale null-padded X stays next to the joined row.",
+            "evidence": "processElementWithSuppress:192-204 sets isSuppress from RowKind alone. StreamingJoinOperator:670 and 746 then skip the null-padded output, but each call uses its own associatedRecords from joinCondition (line 651-652) and still updates the counts.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Mini-batch join jobs without table.exec.mini-batch.size now fail at translation",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 231,
+            "trigger": "table.exec.mini-batch.enabled=true and allow-latency set, size left at its default -1, query with a regular inner or outer join and no mini-batch aggregate (also a compiled plan restored under that config).",
+            "wrong_behavior": "Translation throws IllegalArgumentException 'maxCount must be greater than 0', although the job ran before this commit. The message does not name the option.",
+            "evidence": "ExecutionConfigOptions:419-429 defaults to -1 and documents that it must be positive. CountCoBundleTrigger:34 checks it. The optimizer only checks latency (StreamCommonSubGraphBasedOptimizer:63). Before this commit StreamExecJoin never read the size.",
+            "confidence": 0.6
+          },
+          {
+            "title": "No-unique-key bundle cancels records by hash code only",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/InputSideHasNoUniqueKeyBundle.java",
+            "line": 201,
+            "trigger": "Input without a unique key; two different rows with the same join key and the same 32-bit hashCode, e.g. +I(a) then -D(b) in one bundle.",
+            "wrong_behavior": "The pair is folded away without comparing row contents: a is never added and b is never retracted, so results are permanently wrong.",
+            "evidence": "addRecord:150-155 keys by record.hashCode(); foldRecord:197-212 matches any opposite-kind record in that hash list without an equality check.",
+            "confidence": 0.7
+          },
+          {
+            "title": "close() dereferences the bundles even if open() never completed",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 151,
+            "trigger": "Task fails or is cancelled during initialization, before this operator's open() assigns leftBuffer and rightBuffer, and close() is then called.",
+            "wrong_behavior": "close() throws NullPointerException during cleanup, adding a secondary error next to the real cause.",
+            "evidence": "leftBuffer and rightBuffer are assigned only in open():79-80; close():149-153 calls clear() without a null check.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Removed size<=0 check in the trigger factory allows invalid bundle sizes",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/MinibatchUtil.java",
+            "line": 46,
+            "reason": "CountBundleTrigger:36 and CountCoBundleTrigger:34 both run Preconditions.checkArgument(maxCount > 0), which throws the same exception type."
+          },
+          {
+            "title": "Unique-key or join-key objects reused by the key selector could corrupt the bundle maps",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 107,
+            "reason": "BinaryRowDataKeySelector:49 returns projection.apply(value).copy() and GenericRowDataKeySelector:58 copies via the serializer. The record itself is copied at lines 103 and 115."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 14407,
+        "cache_read_input_tokens": 451591,
+        "cache_creation_input_tokens": 81077,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 14407,
+            "cacheReadInputTokens": 451591,
+            "cacheCreationInputTokens": 81077,
+            "webSearchRequests": 0,
+            "costUSD": 0.5135691,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7695,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 81077,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5135691,
+        "estimated_cost_usd": null,
+        "duration_s": 96.63
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C2",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Both unique-key bundles clear the pair on accumulate-then-retract. FlinkChangelogModeInferenceProgram:524-541 lets join inputs be ONLY_UPDATE_AFTER when the upsert key contains the join key, so a buffered +U may replace a row already in state."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. isSuppress is derived from RowKind only, while StreamingJoinOperator evaluates the condition separately for the old and the new row, and skips null-padding output at lines 234, 260 and 310 while still updating the association counts."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The list is keyed by the 32-bit record.hashCode() and foldRecord compares only RowKind, never the row contents. The result is silently wrong."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C5",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Join-only jobs never read the size before this commit and now fail at translation. The commit also removed the check that named the option, so the message is only the generic trigger precondition. Limited to MINOR because the option docs require a positive size."
+          },
+          {
+            "ids": [
+              "contracts-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. newPersistedConfig stores only consumedOptions. StreamExecJoin declares none but now reads both mini-batch options, unlike the sibling mini-batch nodes."
+          },
+          {
+            "ids": [
+              "contracts-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. explainTerms checks only the config, while StreamExecJoin:201-212 always builds the unbuffered StreamingSemiAntiJoinOperator for SEMI/ANTI."
+          },
+          {
+            "ids": [
+              "contracts-C8"
+            ],
+            "decision": "report",
+            "reason": "Confirmed by reading the rule. GroupWindowAggregate sets NO_MINIBATCH, mergeMiniBatchInterval propagates it to the whole subtree, and no assigner is added to the scans. StreamExecJoin still buffers based on the config alone, and the operator has no timer."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C4",
+              "statements-C5"
+            ],
+            "decision": "drop",
+            "reason": "The NPE is real, but super.close() runs first, so nothing leaks. It only adds a secondary error during cleanup of a task that already failed or was cancelled."
+          },
+          {
+            "ids": [
+              "runtime-C6"
+            ],
+            "decision": "drop",
+            "reason": "The bypass via processWatermarkStatus exists, but no wrong result was shown. Regular join outputs carry no rowtime attribute, so I found no downstream event-time operator that would treat the later rows as late. The buffer is still flushed by the next watermark, count or checkpoint."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: super.open() creates the same left-records/right-records state, and buffers are flushed in prepareSnapshotPreBarrier (MiniBatchStreamingJoinOperator:138-140)."
+          },
+          {
+            "ids": [
+              "contracts-D2",
+              "runtime-D3",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: records are copied by the serializer at MiniBatchStreamingJoinOperator:103 and 115 before buffering, and the specialists cite the key selectors copying their result."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: order across different join keys was never guaranteed after the hash exchange on the join key."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "Dismissal holds: prepareSnapshotPreBarrier calls finishBundle at MiniBatchStreamingJoinOperator:138-140."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "Invalid sizes are still rejected by the trigger constructors. The lost option name in the message is covered by the missing-size finding."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Mini-batch join drops deletes on upsert inputs by folding +U with a following -D",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/JoinKeyContainsUniqueKeyBundle.java",
+            "line": 87,
+            "failure": "When the parent accepts upserts and the input's upsert key contains the join key, the planner lets the join input omit UPDATE_BEFORE (FlinkChangelogModeInferenceProgram:524-541). If k=v1 is already in join state and one bundle receives +U(k,v2) then -D(k,v2), foldRecord removes both records, as if the +U had introduced a new row. The delete reaches neither state nor output, so v1 stays in the sink and keeps joining later rows. InputSideHasUniqueKeyBundle:96-107 has the same fault, and StreamExecJoin now routes these joins to both bundles.",
+            "fix": "In both unique-key bundles, clear both records only when the buffered accumulate is known to be new (+I, or preceded by a retract in the bundle). For a +U without a buffered -U, drop the +U but keep the retract. Alternatively, pass the input's update kind and keep the retract for ONLY_UPDATE_AFTER inputs."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Suppressing null padding for -U/+U pairs corrupts outer joins with non-equi conditions",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+            "line": 194,
+            "failure": "Take `L LEFT JOIN R ON L.k=R.k AND L.v<R.v` where R has a unique key, and one bundle updates R from v=10 (the only match of row l) to v=0 (no match). isSuppress is set from the RowKinds alone, so the -U retracts [l,R] and lowers l's association count to 0 but skips +I[l,null] (StreamingJoinOperator:310). The +U does not match l, so l disappears from the result. In the reverse direction -D[l,null] is skipped (lines 234 and 260), leaving a stale null-padded row next to the joined row.",
+            "fix": "Suppress null padding per other-side row, only when both the old and the new record match that row under the join condition. The simplest safe version is to set isSuppress only when the join has no non-equi condition."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "No-unique-key bundle cancels different rows that share a hash code",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/InputSideHasNoUniqueKeyBundle.java",
+            "line": 97,
+            "failure": "For an input without a unique key, records are grouped by the 32-bit record.hashCode(), and foldRecord cancels any accumulate/retract pair in that group without comparing the rows. If a bundle holds +I(a) and -D(b) for the same join key, with a != b but equal hash codes, both are removed. Row a is never joined or stored and row b is never retracted, so the result is silently and permanently wrong. Large bundles on a skewed join key make collisions more likely.",
+            "fix": "In foldRecord, also require that the two rows are equal ignoring RowKind (for example, set both kinds to INSERT, compare with equals, then restore them) before removing the pair."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Join buffers without a latency bound when the planner disables mini-batch for the subtree",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 217,
+            "failure": "With mini-batch enabled, consider a regular join below a legacy group window, e.g. `GROUP BY k, TUMBLE(pt, ...)` with pt = PROCTIME() computed on the join result. MiniBatchIntervalInferRule sets NO_MINIBATCH for GroupWindowAggregate and propagates it down, so no MiniBatchAssigner is added to the sources. StreamExecJoin still picks the mini-batch operator from the config alone, and that operator flushes only on count, watermark, checkpoint or finish. Join rows therefore ignore allow-latency, land in later processing-time windows, and stall indefinitely at low traffic without checkpointing.",
+            "fix": "Decide in StreamPhysicalJoin whether the join is mini-batched, using the config and the node's MiniBatchIntervalTrait not being NO_MINIBATCH. Pass that decision to StreamExecJoin and use StreamingJoinOperator otherwise."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "StreamExecJoin does not persist the mini-batch options it now reads",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecJoin.java",
+            "line": 71,
+            "failure": "ExecNodeMetadataUtil.newPersistedConfig writes only the annotation's consumedOptions into a compiled plan, and StreamExecJoin declares none although it now reads table.exec.mini-batch.enabled and table.exec.mini-batch.size. If a plan is compiled with mini-batch on and executed in a session with other settings, the join follows the session. It silently switches operator or batch size, or fails on a missing size, while the aggregates in the same plan keep their persisted settings.",
+            "fix": "Add `consumedOptions = {\"table.exec.mini-batch.enabled\", \"table.exec.mini-batch.size\"}` to the @ExecNodeMetadata annotation, as StreamExecGroupAggregate does."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Missing mini-batch size now breaks join-only jobs with an error that names no option",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/MinibatchUtil.java",
+            "line": 70,
+            "failure": "With table.exec.mini-batch.enabled=true, allow-latency set and size left at its default of -1, a query with only a regular inner/outer join used to run, because the join never read the size. Translation now fails in the CountCoBundleTrigger constructor with a generic 'maxCount must be greater than 0'. The commit also removed the AggregateUtil check that named table.exec.mini-batch.size, so aggregate jobs lose the helpful message too.",
+            "fix": "In miniBatchSize, throw an IllegalArgumentException naming TABLE_EXEC_MINIBATCH_SIZE.key() when the value is <= 0, as the removed createMiniBatchTrigger did."
+          },
+          {
+            "severity": "MINOR",
+            "title": "EXPLAIN shows miniBatch=[true] for SEMI/ANTI joins that are not mini-batched",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalJoin.scala",
+            "line": 115,
+            "failure": "With mini-batch enabled, an IN, EXISTS or NOT EXISTS query planned as a semi or anti join prints miniBatch=[true], because explainTerms checks only the config. StreamExecJoin:201-212 always creates the unbuffered StreamingSemiAntiJoinOperator for these types. The plan therefore reports an optimization that is not applied.",
+            "fix": "Add the join type to the itemIf condition so the attribute is printed only when joinType is neither SEMI nor ANTI."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 13649,
+        "cache_read_input_tokens": 218900,
+        "cache_creation_input_tokens": 103557,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 13649,
+            "cacheReadInputTokens": 218900,
+            "cacheCreationInputTokens": 103557,
+            "webSearchRequests": 0,
+            "costUSD": 1.145248,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5228,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 103557,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.145248,
+        "estimated_cost_usd": null,
+        "duration_s": 103.34
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:08:01.917911+00:00"
+}

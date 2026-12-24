@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-26015",
+  "subsystem": "runtime",
+  "split": "holdout",
+  "introducing_sha": "2770acee1bc4a82a2f4223d4a4cd6073181dc840",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found no blocking issues, but there are two major ones in the new `FileSystemJobResultStore` and a few smaller ones. Bash was denied in this session, so I worked from the diff you supplied and by reading the source. I didn't run any tests.\n\n## MAJOR\n\n**1. A partly written dirty entry can stop the JobManager from recovering**\n`FileSystemJobResultStore.java`, `createDirtyResultInternal` (l.121) and `getDirtyResultsInternal` (l.156)\n\n- **Mechanism:** JSON is written straight to the final `<jobId>_DIRTY.json` path. A JobManager crash or write error part-way through can leave an empty or truncated file, for example on local, NFS or HDFS storage.\n- **Effect on recovery:** `getDirtyResults()` then fails to parse it and throws. `SessionDispatcherLeaderProcess` and `JobDispatcherLeaderProcessFactoryFactory` call it during startup, so every new leader is likely to fail the same way until someone deletes the file.\n- **No self-repair:** `hasDirtyJobResultEntry` only checks that the file exists, so the broken entry also counts as valid.\n- **Fix:** write to a temporary file, close it, then rename it to the `_DIRTY.json` name. The temporary name must not match the `_DIRTY` filter. Object stores need care here, since rename isn't atomic on them.\n\n**2. Startup may fail on S3 with the Presto filesystem**\n`FileSystemJobResultStore.java`, constructor and `getDirtyResultsInternal`\n\n- **Mechanism:** the code assumes `mkdirs(basePath)` makes a directory that `getFileStatus(basePath)` can then find. As I understand `PrestoS3FileSystem`, `mkdirs` does nothing and `getFileStatus` on an empty prefix throws `FileNotFoundException`.\n- **Effect:** a new cluster with no entries would fail in `getDirtyResults()`.\n- **Confidence:** this relies on library behaviour that I couldn't check in this checkout, so please confirm it against `flink-s3-fs-presto`.\n- **Fix:** treat `FileNotFoundException` as an empty result.\n\n## MINOR\n\n**3. Marking a job clean twice throws under the default setting**\n`AbstractThreadsafeJobResultStore.markResultAsClean` with `delete-on-commit=true`\n\n- After the first call both files are gone, so `hasCleanJobResultEntry` is false and the second call throws `NoSuchElementException`.\n- The `JobResultStore` Javadoc says an already-clean job should cause no action.\n- The contract test only uses `deleteOnCommit=false`, so it misses this.\n- **Fix:** settle what the contract means when entries are deleted, and run the contract tests with both settings.\n\n**4. Failed delete or rename is ignored**\n`FileSystemJobResultStore.markResultAsCleanInternal` (l.138-142)\n\n- `delete` and `rename` can return `false` without throwing.\n- `Dispatcher.markJobAsClean` then logs that the job was marked clean while the dirty file remains, and cleanup runs again after the next failover.\n- **Fix:** throw an `IOException` when either returns `false`.\n\n**5. A missing `high-availability.storageDir` is not rejected**\n`FileSystemJobResultStore.fromConfiguration` (l.81-84)\n\n- The path becomes `null/job-result-store//default`, and a relative `null/` directory is created in the working directory.\n- The production factories fail earlier when creating the blob store. Tests that pass `VoidBlobStore` without a storage directory, such as `KubernetesHaServicesTest` and `ZooKeeperHaServicesTest`, would reach this.\n- **Fix:** fail with `IllegalConfigurationException`, as `getClusterHighAvailableStoragePath` does, and update those tests.\n\n**6. Standalone Kubernetes clusters can share one result store**\n`FileSystemJobResultStore.fromConfiguration`\n\n- The default path uses `high-availability.cluster-id`, but the Kubernetes HA services identify the cluster by `kubernetes.cluster-id`.\n- `KubernetesClusterDescriptor` copies one into the other, but a manually deployed cluster may set only `kubernetes.cluster-id`.\n- Clusters sharing a `storageDir` would then all use `.../job-result-store//default` and could pick up each other's dirty results.\n- **Fix:** fall back to the Kubernetes cluster ID, or document that `high-availability.cluster-id` must be set.\n\n**7. Remote file I/O now runs on the Dispatcher main thread**\n`Dispatcher.isInGloballyTerminalState`, `jobReachedTerminalState` and `markJobAsClean`\n\n- These calls were in-memory lookups for the ZooKeeper and Kubernetes HA services, and are now filesystem round trips.\n- Slow or throttled storage would stall job submission and other Dispatcher RPCs.\n- **Fix:** move the calls to the I/O executor, in this change or a tracked follow-up.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 10518,
+    "cache_read_input_tokens": 484286,
+    "cache_creation_input_tokens": 80651,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 10518,
+        "cacheReadInputTokens": 484286,
+        "cacheCreationInputTokens": 80651,
+        "webSearchRequests": 0,
+        "costUSD": 0.4762406,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 4696,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 80651,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.4762406,
+    "estimated_cost_usd": null,
+    "duration_s": 66.822
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.9,
+    "matched_excerpt": "the code assumes `mkdirs(basePath)` makes a directory that `getFileStatus(basePath)` can then find. As I understand `PrestoS3FileSystem`, `mkdirs` does nothing and `getFileStatus` on an empty prefix throws `FileNotFoundException`.",
+    "reasoning": "Finding 2 identifies the same root cause as the ground truth. `getDirtyResultsInternal` relies on `getFileStatus(basePath)` succeeding after `mkdirs`, but on S3 directories are not real objects, so an empty store fails when dirty results are retrieved. The review hedges that the library behaviour should be confirmed, and limits it to the Presto filesystem, but the mechanism, trigger (empty store) and effect are all correct.\n\nOf the seven findings, I count two as likely noise:\n- Finding 5 (missing storageDir) is largely unreachable in production, as the review itself admits.\n- Finding 7 (I/O on the main thread) is a design and performance concern rather than a demonstrated defect.\n\nThe remaining findings are plausible real issues.",
+    "total_findings": 7,
+    "likely_noise_findings": 2,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 533,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2896,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 533,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2896,
+          "webSearchRequests": 0,
+          "costUSD": 0.0171961,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2896,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0171961,
+      "estimated_cost_usd": null,
+      "duration_s": 3.614
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "3c0718a47846",
+  "scoring_hash": "6aaf983117be",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T15:29:12.706652+00:00"
+}

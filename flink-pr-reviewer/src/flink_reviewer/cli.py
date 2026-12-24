@@ -567,6 +567,88 @@ def eval_run(
     typer.echo(f"Completed {len(results)} result(s). Report: {out_dir / 'report.md'}")
 
 
+@eval_app.command("audit")
+def eval_audit(
+    run_dir: Annotated[
+        Path, typer.Argument(help="Path to an eval run directory.", exists=True, file_okay=False)
+    ],
+    eval_set: Annotated[str, typer.Option("--set", help="Eval set the run used.")],
+    repo: Annotated[Path, typer.Option("--repo", envvar="FLINK_REPO", help="Flink checkout.")],
+    model: Annotated[str, typer.Option("--model", help="Auditor model.")] = "claude-opus-5-6",
+    sample: Annotated[
+        list[str] | None, typer.Option("--sample", help="Optional sample ID filter (repeatable).")
+    ] = None,
+    concurrency: Annotated[int, typer.Option("--concurrency", min=1)] = 1,
+    config: ConfigOption = None,
+) -> None:
+    """Check each finding of a run against the code and add the result to the report."""
+    from flink_reviewer.eval.backends import ClaudeCodeEvalBackend
+    from flink_reviewer.eval.models import load_eval_set
+    from flink_reviewer.eval.runner import audit_run
+
+    root = project_root()
+    cfg = load_config(config, root=root)
+    audit_run(
+        repo=repo,
+        eval_set=load_eval_set(eval_set, root=root),
+        run_dir=run_dir,
+        backend=ClaudeCodeEvalBackend(binary=cfg.backend.claude_code_bin),
+        model=model,
+        sample_ids=set(sample) if sample else None,
+        concurrency=concurrency,
+    )
+
+
+@eval_app.command("mine")
+def eval_mine(
+    name: Annotated[str, typer.Argument(help="Name of the eval set to write.")],
+    repo: Annotated[Path, typer.Option("--repo", envvar="FLINK_REPO", help="Flink checkout.")],
+    holdout_from: Annotated[
+        str, typer.Option("--holdout-from", help="Bugs introduced from this date are holdout.")
+    ],
+    since: Annotated[str, typer.Option("--since", help="Oldest fix commit.")] = "2020-03-01",
+    model: Annotated[str, typer.Option("--model")] = "claude-sonnet-5-6",
+    concurrency: Annotated[int, typer.Option("--concurrency", min=1)] = 4,
+    config: ConfigOption = None,
+) -> None:
+    """Mine bug/fix pairs that are in no other eval set, validate them and write a set."""
+    from flink_reviewer.eval.backends import ClaudeCodeEvalBackend
+    from flink_reviewer.eval.mining import mine_pairs
+    from flink_reviewer.eval.models import list_eval_sets, load_eval_set
+    from flink_reviewer.eval.validate import validate_pairs, write_eval_set
+
+    root = project_root()
+    cfg = load_config(config, root=root)
+    existing = [
+        s
+        for other in list_eval_sets(root=root)
+        if other != name
+        for s in load_eval_set(other, root=root).samples
+    ]
+    pairs = mine_pairs(
+        repo,
+        since=since,
+        exclude_jiras={s.id for s in existing},
+        exclude_shas={s.introducing_sha for s in existing},
+    )
+    validated = validate_pairs(
+        ClaudeCodeEvalBackend(binary=cfg.backend.claude_code_bin),
+        model,
+        repo,
+        pairs,
+        cache_dir=root / ".cache" / "eval-pairs",
+        concurrency=concurrency,
+    )
+    count = write_eval_set(
+        validated,
+        root=root,
+        name=name,
+        description="Mined Flink bug-introducing commits, each checked by an LLM",
+        holdout_from=holdout_from,
+    )
+    typer.echo(f"{count} of {len(pairs)} pairs accepted -> eval/sets/{name}.toml")
+
+
 @eval_app.command("report")
 def eval_report(
     run_dir: Annotated[

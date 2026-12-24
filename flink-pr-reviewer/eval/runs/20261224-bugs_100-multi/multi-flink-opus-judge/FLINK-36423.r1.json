@@ -1,0 +1,815 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-36423",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "cfbd41ecaa16edad5e460572eea6b5cf660af99d",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] An exception in the user's mapPartition kills the whole TaskManager instead of failing the task\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java:88`\n\n- **Failure:** When a non-keyed MapPartitionFunction throws (e.g. a parse error on one record), MapPartitionOperator rethrows it on the TaskUDFExecutor thread. The work is submitted with execute(), and `new ExecutorThreadFactory(\"TaskUDFExecutor\")` installs FatalExitExceptionHandler, so the JVM exits and takes down every task on that TaskManager. The exception never reaches the task thread. udfFinished is also never set, so without the process exit addRecord() or close() would wait forever.\n- **Fix:** Catch Throwable around udf.accept(this) and store it. In a finally block set udfFinished and signal the conditions, then rethrow the stored error from addRecord() and close() on the task thread.\n\n## 2. [BLOCKING] The UDF thread and the task thread write to the same output without synchronization\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java:54`\n\n- **Failure:** A UDF that calls out.collect() while iterating emits from the TaskUDFExecutor thread. Meanwhile the task thread runs the inherited processWatermark, processWatermarkStatus, processLatencyMarker and processRecordAttributes, which emit on the same `output`. For bounded sources the final MAX_WATERMARK arrives before endInput(), while up to 100 records may still be queued for the UDF. RecordWriterOutput's serializationDelegate, RecordWriter's serializer and SortMergeResultPartition.emit are all unsynchronized, so records can be overwritten, lost or corrupted; ChainingStrategy.NEVER does not prevent this.\n- **Fix:** Make sure only one thread touches `output` at a time. For example, override the watermark, status, latency marker and attribute handlers so they do not emit while the UDF is running, and forward what is needed from endInput() after iterator.close() returns.\n\n## 3. [BLOCKING] next() can drain a full queue without signalling cacheNotFull, which deadlocks the task\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java:131`\n\n- **Failure:** A UDF calls next() without hasNext() on an empty queue (e.g. to read the first element) and waits. The task thread adds a record and signals, but because the lock is not fair it can fill the queue to 100 and block on cacheNotFull before the UDF thread reacquires the lock. The UDF then polls at line 131 without signalling, and every later next() sees a size other than 100, so line 121 never signals either. The UDF drains the queue and waits on cacheNotEmpty while the task thread still waits on cacheNotFull, so the job hangs.\n- **Fix:** In next(), loop on `while (cacheQueue.isEmpty() && !closed) waitCacheNotEmpty();` and then use one shared poll path that signals cacheNotFull whenever the queue was full before the poll (or after every poll).\n\n## 4. [BLOCKING] Keyed mapPartition never opens, closes or sets the runtime context of a RichMapPartitionFunction\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java:62`\n\n- **Failure:** With keyBy(..).fullWindowPartition().mapPartition(richFunction), the function is captured inside a plain anonymous WindowFunction. The window operator's lifecycle calls only see that non-rich wrapper. open() and close() are therefore never called and getRuntimeContext() throws IllegalStateException, so fields initialised in open() are null and flushes in close() are skipped. The non-keyed variant supports all of this through AbstractUdfStreamOperator.\n- **Fix:** Replace the anonymous class with a wrapper that forwards the lifecycle, e.g. a static class extending WrappingFunction<MapPartitionFunction<T, R>> and implementing WindowFunction.\n\n## 5. [MAJOR] The UDF thread and executor leak when the task ends without endInput()\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java:69`\n\n- **Failure:** On cancellation or failover before the end of input, endInput() is not called, and the operator has no close() override. MapPartitionIterator.close() is the only place that sets `closed` or shuts down the executor, so a UDF waiting in hasNext() or next() stays parked forever. Each restart leaks a thread, its buffered records and the user classloader. AbstractUdfStreamOperator.close() can also close the user function while mapPartition is still running on the other thread.\n- **Fix:** Override close() to abort the iterator before super.close(): mark it aborted, interrupt the UDF thread with udfExecutor.shutdownNow(), wait for it to end, and do not treat the resulting interruption as a fatal error.\n\n## 6. [MAJOR] MAX_WATERMARK is forwarded before the mapPartition results, so downstream event-time windows drop them\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java:69`\n\n- **Failure:** In streaming mode a bounded source sends MAX_WATERMARK before the end of data, and the inherited processWatermark forwards it immediately. A UDF that emits after consuming its input can only do so once endInput() closes the iterator, so its results follow the final watermark. With mapPartition(..).assignTimestampsAndWatermarks(..).keyBy(..).window(event-time window), TimestampsAndWatermarksOperator passes MAX_WATERMARK on. WindowOperator.isWindowLate then treats every result as late and silently drops it.\n- **Fix:** Override processWatermark to hold watermarks back, and emit the last one from endInput() after iterator.close() has returned.\n\n## 7. [MAJOR] Records consumed by a terminal mapPartition are lost after recovery from a checkpoint\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java:64`\n\n- **Failure:** Checkpoints are suppressed only when a job vertex has a BLOCKING output, and outputOnlyAfterEndOfStream creates one only on out-edges. If the non-keyed mapPartition is the last operator (a UDF that writes to an external system, with no sink attached), checkpoints complete while it is still consuming. Records in the in-memory queue and in the UDF's locals are not in any state. After failover the source resumes past them and the restarted UDF silently processes only the rest of the partition.\n- **Fix:** Make checkpoints fail or be declined while this operator is still consuming input, e.g. by throwing from snapshotState() until endInput() has completed, or persist the partition's records in operator state and replay them on restore.\n\n## 8. [MAJOR] A second pass over the non-keyed Iterable silently sees no records\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java:56`\n\n- **Failure:** The UDF receives `() -> iterator`, which returns the same MapPartitionIterator on every iterator() call. A function that loops over `values` twice, e.g. to compute a total and then normalise, gets an already exhausted iterator on the second pass. It produces wrong or empty results with no error. Flink's other single-pass iterables throw TraversableOnceException in this case.\n- **Fix:** Pass an Iterable that returns the iterator on the first iterator() call and throws org.apache.flink.util.TraversableOnceException on later calls.\n\n## 9. [MAJOR] next() and close() do not re-check their condition after await()\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java:161`\n\n- **Failure:** Condition.await() may return spuriously, but close() waits for udfFinish only once under an `if`, and next() polls right after a single await at lines 130-131. A spurious wake-up in close() lets endInput() return while the UDF is still running, so the task can finish its output before the UDF has emitted everything. A spurious wake-up in next() hands the UDF a null record while input is still arriving.\n- **Fix:** Use loops: `while (!udfFinished) waitUDFFinished();` in close() and `while (cacheQueue.isEmpty() && !closed) waitCacheNotEmpty();` in next().\n\n## 10. [MINOR] next() returns null at the end of input instead of throwing NoSuchElementException\n`flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java:128`\n\n- **Failure:** If a UDF calls next() after the last record, e.g. reading a first element from an empty partition or reading records in pairs, line 128 returns null. A next() that is already waiting when close() is called also returns null, through the poll at line 131. This breaks the Iterator contract, and the UDF treats the null as a real record, giving wrong output or a later NullPointerException.\n- **Fix:** Throw NoSuchElementException when the queue is empty and the iterator is closed, including after waking from the wait, and update testNext, which currently expects null.",
+  "review_usage": {
+    "input_tokens": 54,
+    "output_tokens": 53714,
+    "cache_read_input_tokens": 1456964,
+    "cache_creation_input_tokens": 256919,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 44,
+        "outputTokens": 38298,
+        "cacheReadInputTokens": 1157251,
+        "cacheCreationInputTokens": 165681,
+        "webSearchRequests": 0,
+        "costUSD": 1.1615171,
+        "thinkingTokens": 15627,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 165681
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 15416,
+        "cacheReadInputTokens": 299713,
+        "cacheCreationInputTokens": 91238,
+        "webSearchRequests": 0,
+        "costUSD": 1.0982066,
+        "thinkingTokens": 4660,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 91238
+      }
+    },
+    "reported_cost_usd": 2.2597237,
+    "estimated_cost_usd": null,
+    "duration_s": 205.5
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "With keyBy(..).fullWindowPartition().mapPartition(richFunction), the function is captured inside a plain anonymous WindowFunction... open() and close() are therefore never called and getRuntimeContext() throws IllegalStateException",
+    "reasoning": "Finding 4 names the ground-truth bug exactly. It points to KeyedPartitionWindowedStream.java and explains that the RichMapPartitionFunction is wrapped in a non-rich anonymous WindowFunction, so lifecycle calls, including open(), never reach it. It also proposes the right fix, a WrappingFunction-based wrapper.\n\nThe other nine findings concern the non-keyed MapPartitionOperator and MapPartitionIterator. Most describe concrete, plausible failure mechanisms: exception handling on the UDF thread, output thread safety, a deadlock, thread leaks, watermark ordering, checkpoint loss, repeated iteration and spurious wakeups. I have not verified them against the code. The one I count as likely noise is finding 10, a minor Iterator contract nit about returning null versus throwing NoSuchElementException.",
+    "total_findings": 10,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 546,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4394,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 546,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4394,
+          "webSearchRequests": 0,
+          "costUSD": 0.0233181,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4394,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0233181,
+      "estimated_cost_usd": null,
+      "duration_s": 3.986
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "bf8f0359eac8",
+  "scoring_hash": "9ea331f0bf29",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "KeyedPartitionWindowedStream.mapPartition",
+            "checked": "Compared with the non-keyed path and WindowedStream/WindowOperator: rich-function lifecycle, closure cleaning, type extraction, end-of-stream trigger and batch sorting."
+          },
+          {
+            "location": "KeyedPartitionWindowedStream anonymous WindowFunction.apply",
+            "checked": "Not a rich or wrapping function, and it captures the enclosing non-serializable instance."
+          },
+          {
+            "location": "NonKeyedPartitionWindowedStream.mapPartition",
+            "checked": "Null check, type extraction against TypeExtractor.getMapPartitionReturnTypes, transform and parallelism; no defect found."
+          },
+          {
+            "location": "PartitionWindowedStream.mapPartition",
+            "checked": "Only the two implementations; DataStream and KeyedStream return them, and IterativeStream throws."
+          },
+          {
+            "location": "MapPartitionIterator constructor",
+            "checked": "Checked ExecutorThreadFactory's default uncaught handler and what happens when the UDF throws."
+          },
+          {
+            "location": "MapPartitionIterator.hasNext/next",
+            "checked": "Checked the Iterator contract on an exhausted or closed iterator and re-iteration against the keyed path."
+          },
+          {
+            "location": "MapPartitionIterator.addRecord",
+            "checked": "Full-queue wait and udfFinished signalling; records are held only in memory."
+          },
+          {
+            "location": "MapPartitionIterator.close and wait helpers",
+            "checked": "Shutdown is reachable only through endInput."
+          },
+          {
+            "location": "MapPartitionIterator.runWithLock/supplyWithLock",
+            "checked": "Plain lock wrappers; no integration concern."
+          },
+          {
+            "location": "MapPartitionOperator constructor",
+            "checked": "ChainingStrategy.NEVER against areOperatorsChainable prevents chaining on both sides."
+          },
+          {
+            "location": "MapPartitionOperator.open",
+            "checked": "Output is used from a second thread, compared with what AbstractStreamOperator emits from the task thread; close() is not overridden."
+          },
+          {
+            "location": "MapPartitionOperator.processElement/endInput",
+            "checked": "Compared with StreamOperatorWrapper finish order and checkpoint state; no snapshot of buffered records."
+          },
+          {
+            "location": "MapPartitionOperator.getOperatorAttributes",
+            "checked": "Traced to StreamingJobGraphGenerator BLOCKING partitions and OneInputTransformationTranslator batch settings."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Keyed mapPartition never opens, closes or sets the runtime context of a RichMapPartitionFunction",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java",
+            "line": 62,
+            "trigger": "keyBy(..).fullWindowPartition().mapPartition(new RichMapPartitionFunction(){ open() initializes a field; mapPartition uses it or getRuntimeContext() })",
+            "wrong_behavior": "open() and close() are never called and getRuntimeContext() throws IllegalStateException. The job fails with an NPE or ISE, or resources and flushes in close() are skipped. The non-keyed path does all of these.",
+            "evidence": "KeyedPartitionWindowedStream.java:62-72 wraps the function in a plain `new WindowFunction`, not a RichWindowFunction or WrappingFunction, so the runtime only sees the wrapper. MapPartitionOperator extends AbstractUdfStreamOperator, which forwards setRuntimeContext, open and close (AbstractUdfStreamOperator.java:77-117).",
+            "confidence": 0.98
+          },
+          {
+            "title": "An exception thrown by the user function on the non-keyed path kills the whole TaskManager",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 94,
+            "trigger": "The non-keyed MapPartitionFunction throws, for example a parse error on one record.",
+            "wrong_behavior": "The exception escapes the TaskUDFExecutor thread into FatalExitExceptionHandler, which exits the JVM and takes down every task on that TaskManager instead of failing this one task. udfFinished is also never set, so the task thread has no other way to learn of the failure.",
+            "evidence": "MapPartitionIterator.java:92-103 uses `execute` with `new ExecutorThreadFactory(\"TaskUDFExecutor\")`. ExecutorThreadFactory.java:77-78 defaults to FatalExitExceptionHandler.INSTANCE. MapPartitionOperator.java:61 rethrows user exceptions on that thread.",
+            "confidence": 0.95
+          },
+          {
+            "title": "The UDF thread writes to the output while the task thread also emits on it",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 56,
+            "trigger": "The user function collects while consuming input, and the task thread receives a watermark (including the final MAX_WATERMARK before endInput), a latency marker, a watermark status or a record attribute.",
+            "wrong_behavior": "Two threads use the same RecordWriter serializer and result partition without synchronization, which can corrupt serialized records or buffers. Downstream then fails to deserialize or reads wrong data.",
+            "evidence": "MapPartitionOperator.java:55-62 collects from the executor thread. The operator does not override AbstractStreamOperator.processWatermark, processLatencyMarker or processWatermarkStatus, which emit on `output` (AbstractStreamOperator.java:552-633). RecordWriter.java:64,108 uses one shared `serializer`.",
+            "confidence": 0.8
+          },
+          {
+            "title": "UDF thread and executor are never released when the task is cancelled, fails, or stops without endInput",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 70,
+            "trigger": "Job cancel, failover or stop-with-savepoint without drain while the UDF waits in hasNext() or next().",
+            "wrong_behavior": "The non-daemon thread stays blocked on cacheNotEmpty.await() forever, keeping the user function, buffered records and user classloader alive. Threads accumulate with each restart, and the user function may be closed underneath the thread.",
+            "evidence": "MapPartitionOperator overrides only open, processElement, endInput and getOperatorAttributes, with no close(). The only shutdown is MapPartitionIterator.close() (lines 165-175), called only from endInput (line 71). Nothing calls udfExecutor.shutdownNow().",
+            "confidence": 0.92
+          },
+          {
+            "title": "Keyed mapPartition fails at graph construction when the closure cleaner is disabled",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java",
+            "line": 62,
+            "trigger": "env.getConfig().disableClosureCleaner(); then keyed fullWindowPartition().mapPartition(serializableFunction)",
+            "wrong_behavior": "InvalidProgramException (not serializable): the anonymous WindowFunction holds this$0 referencing KeyedPartitionWindowedStream, which is not Serializable.",
+            "evidence": "KeyedPartitionWindowedStream.java:62 creates an anonymous class in an instance method, and the class at line 38 is not Serializable. StreamExecutionEnvironment.java:2562-2565 nulls unused outer references only when the cleaner is enabled, but always calls ensureSerializable. WindowFunction is Serializable, so javac keeps this$0.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Records buffered in MapPartitionIterator are not checkpointed",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 66,
+            "trigger": "Checkpointing enabled with the non-keyed mapPartition as the terminal operator (side-effect UDF, no downstream consumer, so all tasks can be running), a checkpoint completes mid-input, then failover.",
+            "wrong_behavior": "Source offsets are restored past records that the UDF had not finished processing, since its accumulated input and the queue are not in state. The data is silently lost. The keyed path keeps its window contents in state.",
+            "evidence": "MapPartitionOperator.java:65-67 only enqueues in memory and has no snapshotState or initializeState handling. Open step: whether a checkpoint can complete in common topologies, since BLOCKING outputs (StreamingJobGraphGenerator.java:1504-1506) delay downstream deployment when there is a downstream operator.",
+            "confidence": 0.4
+          },
+          {
+            "title": "Non-keyed iterator returns null past the end instead of throwing NoSuchElementException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 134,
+            "trigger": "A UDF calls next() after the input is exhausted, without first calling hasNext().",
+            "wrong_behavior": "null is returned as if it were a record, violating the Iterator contract, so the UDF may emit wrong results or loop on nulls.",
+            "evidence": "MapPartitionIterator.java:134-138 returns null when closed, and line 138 polls an empty queue after being woken by close().",
+            "confidence": 0.7
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Downstream operators chained to MapPartitionOperator would be called from the UDF thread",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 49,
+            "reason": "areOperatorsChainable returns false when either the upstream or downstream strategy is NEVER (StreamingJobGraphGenerator.java:1607-1624)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 13670,
+        "cache_read_input_tokens": 437552,
+        "cache_creation_input_tokens": 63437,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 13670,
+            "cacheReadInputTokens": 437552,
+            "cacheCreationInputTokens": 63437,
+            "webSearchRequests": 0,
+            "costUSD": 0.43423520000000004,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5330,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 63437,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.43423520000000004,
+        "estimated_cost_usd": null,
+        "duration_s": 86.056
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "KeyedPartitionWindowedStream.mapPartition",
+            "checked": "Lifecycle of the user function, state/checkpoint of the window path, key context, thread model (runs on task thread in WindowOperator)."
+          },
+          {
+            "location": "KeyedPartitionWindowedStream anonymous WindowFunction.apply",
+            "checked": "Not a RichFunction, so the wrapped function gets no open, close or runtime context."
+          },
+          {
+            "location": "NonKeyedPartitionWindowedStream.mapPartition",
+            "checked": "Operator factory propagates the output-only-after-end attribute; NEVER chaining and parallelism."
+          },
+          {
+            "location": "PartitionWindowedStream.mapPartition (interface)",
+            "checked": "Declaration only; no runtime behavior."
+          },
+          {
+            "location": "MapPartitionIterator fields and constructor",
+            "checked": "Guarded state, executor thread factory's uncaught handler, udfFinished set only on normal return, this-escape (all used fields are assigned before execute)."
+          },
+          {
+            "location": "MapPartitionIterator.hasNext",
+            "checked": "Waits and recursive recheck, wake-up on add and close."
+          },
+          {
+            "location": "MapPartitionIterator.next",
+            "checked": "Signal on the full-to-not-full transition; single await without a loop."
+          },
+          {
+            "location": "MapPartitionIterator.addRecord",
+            "checked": "Full-queue blocking, wake on UDF finish, checkState, recursion, record retention with network deserialization."
+          },
+          {
+            "location": "MapPartitionIterator.close",
+            "checked": "Await without a loop, hang on UDF failure, executor shutdown, only reached from endInput."
+          },
+          {
+            "location": "MapPartitionIterator wait and lock helpers",
+            "checked": "Interrupt handling and lock release (await releases the lock)."
+          },
+          {
+            "location": "MapPartitionOperator constructor",
+            "checked": "Chaining NEVER, so network input uses non-reusing deserialization."
+          },
+          {
+            "location": "MapPartitionOperator.open and UDF lambda",
+            "checked": "Thread that emits output, exception propagation, concurrency with task-thread emissions."
+          },
+          {
+            "location": "MapPartitionOperator.processElement / endInput",
+            "checked": "Blocking of the task thread, end-of-input, checkpoints disallowed due to blocking output."
+          },
+          {
+            "location": "MapPartitionOperator (no close override)",
+            "checked": "Cancel and failure cleanup: iterator and thread are not released."
+          },
+          {
+            "location": "MapPartitionOperator.getOperatorAttributes",
+            "checked": "Leads to BLOCKING output edges (StreamingJobGraphGenerator:1504), and the scheduler rejects checkpoints while such tasks run."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Exception in the user's mapPartition kills the whole TaskManager process",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 91,
+            "trigger": "Non-keyed fullWindowPartition().mapPartition(f) where f throws, for example an NPE or a parse error on one record.",
+            "wrong_behavior": "The exception is rethrown on the TaskUDFExecutor thread. The task was started with execute(), and the factory's default uncaught handler is FatalExitExceptionHandler, so the JVM exits and takes down every task of every job on that TaskManager, instead of just failing this task. udfFinished is also never set, so without the exit the task thread would hang in addRecord or close().",
+            "evidence": "MapPartitionIterator.java:90-101 uses new ExecutorThreadFactory(\"TaskUDFExecutor\") with execute() and no try/finally. ExecutorThreadFactory's one-arg constructor passes FatalExitExceptionHandler.INSTANCE. MapPartitionOperator.java:56-60 rethrows.",
+            "confidence": 0.97
+          },
+          {
+            "title": "UDF thread and executor leak when the task is canceled or fails before endInput",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 49,
+            "trigger": "The job is canceled, or an upstream failure triggers a region restart, while the operator is still consuming input. endInput() is never called.",
+            "wrong_behavior": "The operator does not override close(), so iterator.close() never runs. The UDF thread stays parked forever in cacheNotEmpty.await() (cancellation interrupts only the task thread) and the executor is never shut down. Each restart leaks a thread, its buffered records and the user classloader. The function's close() (AbstractUdfStreamOperator.close) can also run while mapPartition is still executing on the other thread.",
+            "evidence": "MapPartitionOperator.java has open, processElement, endInput and getOperatorAttributes only. MapPartitionIterator.close(), at lines 148-158, is the only place that sets closed or calls udfExecutor.shutdown(), and its only production caller is endInput (MapPartitionOperator.java:69-70).",
+            "confidence": 0.97
+          },
+          {
+            "title": "UDF thread writes to the network output concurrently with the task thread",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 56,
+            "trigger": "A UDF that collects while consuming input (for example one output per record) while the task thread handles a watermark, watermark status, latency marker or record attributes. The final MAX_WATERMARK arrives before endInput(), when up to 100 records may still be queued and being mapped.",
+            "wrong_behavior": "Two threads use the same Output, RecordWriter, serializer and result partition buffers without any lock or mailbox handoff. This can corrupt serialized records, or lose or garble data downstream, or throw in the writer.",
+            "evidence": "The lambda at MapPartitionOperator.java:52-60 calls output.collect from the executor thread. The task thread's AbstractStreamOperator.processWatermark, processLatencyMarker, processWatermarkStatus and processRecordAttributes (lines 552-668) forward to the same output, and none of them is overridden. The NEVER-chaining comment (lines 43-45) covers only chained operators, not the writer. RecordWriter thread safety was not re-read here.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Keyed mapPartition never opens or closes a RichMapPartitionFunction",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java",
+            "line": 62,
+            "trigger": "keyBy(..).fullWindowPartition().mapPartition(new RichMapPartitionFunction<>(){ open(), getRuntimeContext() })",
+            "wrong_behavior": "open() and close() are never called and no RuntimeContext is set. getRuntimeContext() throws IllegalStateException and fields initialised in open() are null. The non-keyed path handles all of these through AbstractUdfStreamOperator.",
+            "evidence": "Lines 60-72 wrap the function in a plain anonymous WindowFunction, not a RichWindowFunction or WrappingFunction, so WindowOperator's lifecycle calls only reach the wrapper.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Condition awaits are not re-checked, so a spurious wake-up breaks next() and close()",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 155,
+            "trigger": "A spurious return from udfFinish.await() in close(), or from cacheNotEmpty.await() in next().",
+            "wrong_behavior": "close() returns while the UDF is still running, so the operator finishes input while the UDF thread keeps emitting, and output can be lost. next() returns null to user code although the stream has not ended.",
+            "evidence": "Lines 150-156 call waitUDFFinished() once under an if, not a while. Lines 126-127 call waitCacheNotEmpty() and then return cacheQueue.poll() with no recheck. Condition.await permits spurious wake-ups.",
+            "confidence": 0.55
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Records buffered in the iterator or consumed by the UDF are lost on checkpoint recovery",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 74,
+            "reason": "outputOnlyAfterEndOfStream makes the output edges BLOCKING (StreamingJobGraphGenerator.java:685-711 and 1504), and SchedulerBase (about lines 895 and 1027) and AdaptiveScheduler reject checkpoints and savepoints with BLOCKING_OUTPUT_EXIST while such tasks run. This assumes the operator has an output edge, as with a sink or collect."
+          },
+          {
+            "title": "Object reuse overwrites records queued for the UDF thread",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 65,
+            "reason": "ChainingStrategy.NEVER means input always comes from the network, and AbstractStreamTaskNetworkInput.java:79 uses NonReusingDeserializationDelegate, so each record is a fresh instance."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 10891,
+        "cache_read_input_tokens": 366649,
+        "cache_creation_input_tokens": 52482,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 10891,
+            "cacheReadInputTokens": 366649,
+            "cacheCreationInputTokens": 52482,
+            "webSearchRequests": 0,
+            "costUSD": 0.3555309,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4451,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 52482,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3555309,
+        "estimated_cost_usd": null,
+        "duration_s": 73.235
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "KeyedPartitionWindowedStream.mapPartition",
+            "checked": "Traced null check, clean, type extraction, window/apply wrapping: RichFunction lifecycle is lost, and the anonymous class captures the outer instance."
+          },
+          {
+            "location": "NonKeyedPartitionWindowedStream.mapPartition",
+            "checked": "Null check, clean, type extraction, transform and parallelism copy: no defect found."
+          },
+          {
+            "location": "PartitionWindowedStream.mapPartition",
+            "checked": "Interface signature only; both implementers found."
+          },
+          {
+            "location": "MapPartitionIterator constructor / UDF thread",
+            "checked": "Exception path of udf.accept, uncaught handler, finish signalling and `this` escape."
+          },
+          {
+            "location": "MapPartitionIterator.hasNext",
+            "checked": "Empty, closed and nonempty paths; it loops by recursion and handles spurious wakeups."
+          },
+          {
+            "location": "MapPartitionIterator.next",
+            "checked": "Empty, full and closed paths: missed cacheNotFull signal, and null returned instead of NoSuchElementException."
+          },
+          {
+            "location": "MapPartitionIterator.addRecord",
+            "checked": "Full queue, finished UDF and recursion: correct apart from dependence on the signals sent by next() and the UDF thread."
+          },
+          {
+            "location": "MapPartitionIterator.close and wait helpers",
+            "checked": "Single-shot udfFinish await, interrupt handling, executor shutdown."
+          },
+          {
+            "location": "runWithLock / supplyWithLock",
+            "checked": "lock() is inside try; this is style only, with no realistic failure."
+          },
+          {
+            "location": "MapPartitionOperator constructor / open",
+            "checked": "Function setup, Iterable lambda, collector, exception rethrow, output thread."
+          },
+          {
+            "location": "MapPartitionOperator.processElement / endInput",
+            "checked": "Record hand-off, empty input, interaction with watermarks and checkpoints."
+          },
+          {
+            "location": "MapPartitionOperator close/cancel (not overridden)",
+            "checked": "UDF thread lifetime when endInput is never reached."
+          },
+          {
+            "location": "MapPartitionOperator.getOperatorAttributes",
+            "checked": "Read the effect on BLOCKING output and checkpoint scheduler deactivation."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Exception in the user's mapPartition kills the whole TaskManager and never reaches the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 91,
+            "trigger": "Non-keyed mapPartition whose UDF throws (e.g. NumberFormatException on a bad record), or output.collect failing during cancellation.",
+            "wrong_behavior": "The operator rethrows on the UDF thread. The task is submitted with execute() on an ExecutorThreadFactory thread, whose default handler is FatalExitExceptionHandler, so the JVM exits (-17) and takes down every task on that TaskManager. The exception is never propagated to the task thread. udfFinished is never set, so a waiting addRecord()/close() would hang if the process exit were intercepted.",
+            "evidence": "MapPartitionIterator.java:88-101 (no try/finally, execute()); MapPartitionOperator.java:53-57 ExceptionUtils.rethrow; ExecutorThreadFactory(String) uses FatalExitExceptionHandler.INSTANCE; FatalExitExceptionHandler.java:41-50 forceProcessExit.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Keyed mapPartition never opens or closes a RichMapPartitionFunction and gives it no RuntimeContext",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java",
+            "line": 62,
+            "trigger": "keyBy(..).fullWindowPartition().mapPartition(new RichMapPartitionFunction(){ open(..){...} ... getRuntimeContext() ... })",
+            "wrong_behavior": "open() and close() are never called, so fields initialised in open are null (NPE), and getRuntimeContext() throws IllegalStateException. The non-keyed variant supports all of these.",
+            "evidence": "KeyedPartitionWindowedStream.java:60-72 wraps the function in a plain anonymous WindowFunction, not a RichWindowFunction/WrappingFunction. The window operator's FunctionUtils lifecycle calls only reach RichFunction instances, so the captured `function` is never seen.",
+            "confidence": 0.97
+          },
+          {
+            "title": "UDF thread emits records concurrently with the task thread's watermarks and latency markers",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 50,
+            "trigger": "Non-keyed mapPartition whose UDF calls out.collect while consuming input (e.g. emits per element) and the input carries watermarks or latency markers, including the final MAX_WATERMARK.",
+            "wrong_behavior": "The UDF thread calls output.collect while the mailbox thread calls output.emitWatermark/emitLatencyMarker on the same Output and RecordWriter, which is not thread-safe. This can corrupt the serialized stream or buffers. ChainingStrategy.NEVER does not prevent it.",
+            "evidence": "MapPartitionOperator.java:50-55 builds TimestampedCollector over `output` on the executor thread; AbstractStreamOperator.java:611-616 processWatermark does output.emitWatermark on the task thread, and MapPartitionOperator does not override it.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Watermarks, including MAX_WATERMARK, are forwarded ahead of the mapPartition results",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 68,
+            "trigger": "Bounded source with watermarks -> non-keyed mapPartition (UDF emits after consuming all input) -> assign no new timestamps -> event-time operator downstream.",
+            "wrong_behavior": "The base processWatermark forwards MAX_WATERMARK before endInput triggers the results, so records emitted afterwards (without timestamps) arrive behind the final watermark. An operator that declares output only after end of stream should hold watermarks back. Downstream event-time logic can treat the results as late or fail on the missing timestamp.",
+            "evidence": "MapPartitionOperator has no processWatermark override; AbstractStreamOperator.java:611-616; results are emitted only as the UDF proceeds or at endInput (MapPartitionOperator.java:63-70), with no timestamp set.",
+            "confidence": 0.5
+          },
+          {
+            "title": "next() consumes from a full queue without signalling cacheNotFull, deadlocking task and UDF threads",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 133,
+            "trigger": "UDF calls next() without a preceding hasNext(), on an empty queue. It awaits; the task thread adds a record and signals, then barges back on the non-fair lock, fills the queue to 100 and awaits cacheNotFull. The UDF then wakes and runs `return cacheQueue.poll()`.",
+            "wrong_behavior": "The queue drops to 99 with no signal. Later next() calls see size != 100 and never signal; the UDF drains the queue and awaits cacheNotEmpty while the task thread still awaits cacheNotFull. The job hangs.",
+            "evidence": "MapPartitionIterator.java:123-135: the signal exists only in the size()>0 branch with size()==MAX; the post-await path at 133-134 polls without signalling. addRecord at 154-155 awaits cacheNotFull.",
+            "confidence": 0.8
+          },
+          {
+            "title": "UDF thread is never stopped when the task fails or is cancelled before endInput",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 44,
+            "trigger": "Job cancel, failover or an upstream failure while the UDF is waiting in hasNext()/next().",
+            "wrong_behavior": "The operator has no close() override, so iterator.close() and executor shutdown never happen. The UDF thread waits on cacheNotEmpty forever, leaking a thread, the user classloader and buffered records on every restart, while AbstractUdfStreamOperator.close() closes the user function underneath it.",
+            "evidence": "MapPartitionOperator.java has only open/processElement/endInput/getOperatorAttributes; MapPartitionIterator.java:165-175 shutdown is reachable only through close(), which is called only from endInput.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Records consumed by the UDF are not checkpointed",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 63,
+            "trigger": "A checkpoint completes while mapPartition is collecting input, in a topology with no blocking output vertex (the mapPartition result has no downstream consumer and the UDF writes side effects itself), followed by failover.",
+            "wrong_behavior": "Sources restore past records that existed only in the in-memory queue or UDF locals, so they are lost. With a downstream consumer the BLOCKING edge disables the checkpoint scheduler, so only this narrow topology is exposed.",
+            "evidence": "MapPartitionOperator has no snapshotState. CheckpointCoordinatorDeActivator.java:44 starts the scheduler when no vertex has a blocking output; StreamingJobGraphGenerator.java:1504 makes only out-edges BLOCKING.",
+            "confidence": 0.3
+          },
+          {
+            "title": "The Iterable handed to the non-keyed UDF can only be traversed once, and silently",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 54,
+            "trigger": "UDF iterates `values` twice, e.g. to count and then to normalise.",
+            "wrong_behavior": "The second iterator() call returns the same exhausted iterator, so the second pass sees no records and gives wrong results with no error. The keyed variant's window contents can be re-iterated.",
+            "evidence": "MapPartitionOperator.java:54 `function.mapPartition(() -> iterator, outputCollector)`.",
+            "confidence": 0.6
+          },
+          {
+            "title": "next() returns null instead of throwing at end of input, and does not loop after await",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 130,
+            "trigger": "UDF calls next() past the last record, or a spurious wakeup happens while next() waits.",
+            "wrong_behavior": "null is returned as if it were a record (no NoSuchElementException); on a spurious wakeup this happens even though input is still coming.",
+            "evidence": "MapPartitionIterator.java:130-134: `if (closed) return null; waitCacheNotEmpty(); return cacheQueue.poll();`",
+            "confidence": 0.75
+          },
+          {
+            "title": "Keyed mapPartition fails when the closure cleaner is disabled",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java",
+            "line": 62,
+            "trigger": "env.getConfig().disableClosureCleaner() on JDK 8/11/17, then keyed mapPartition.",
+            "wrong_behavior": "The anonymous WindowFunction keeps this$0, pointing to the non-serializable KeyedPartitionWindowedStream, so the serializability check throws at graph construction.",
+            "evidence": "KeyedPartitionWindowedStream.java:38 (not Serializable) and 62; StreamExecutionEnvironment.java:2561-2566 runs ensureSerializable even when cleaning is disabled. Open step: that WindowedStream.apply calls clean on the wrapper (not re-read).",
+            "confidence": 0.65
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Queued input records could be mutated by object reuse",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 64,
+            "reason": "The operator sets ChainingStrategy.NEVER (MapPartitionOperator.java:44), so input arrives from the network, where I understand deserialization to create new instances. This rests on recall of the network input, not re-read in this pass."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 13737,
+        "cache_read_input_tokens": 353050,
+        "cache_creation_input_tokens": 49762,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 13737,
+            "cacheReadInputTokens": 353050,
+            "cacheCreationInputTokens": 49762,
+            "webSearchRequests": 0,
+            "costUSD": 0.37175099999999994,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5846,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 49762,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.37175099999999994,
+        "estimated_cost_usd": null,
+        "duration_s": 89.823
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "KeyedPartitionWindowedStream.java:62 captures the function in a plain WindowFunction. InternalIterableWindowFunction (a WrappingFunction) wraps only that non-rich wrapper, so lifecycle calls never reach the user function."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "ExecutorThreadFactory(String) installs FatalExitExceptionHandler. The UDF runs via execute() with no catch, and MapPartitionOperator:58 rethrows."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "RecordWriterOutput shares one serializationDelegate, RecordWriter shares one serializer, and SortMergeResultPartition.emit is unsynchronized. MapPartitionOperator overrides none of the watermark, status or latency handlers, and MAX_WATERMARK always precedes endInput for bounded sources."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C2",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "The operator has no close() override. iterator.close(), the only place that sets closed or shuts down the executor, is called only from endInput()."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C10"
+            ],
+            "decision": "drop",
+            "reason": "The mechanism is real, but it needs the non-default disableClosureCleaner() setting. It fails immediately at graph construction with a clear not-serializable error, and re-enabling the cleaner is an easy workaround."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C7",
+              "runtime-D1"
+            ],
+            "decision": "report",
+            "reason": "The BLOCKING_OUTPUT_EXIST guard depends on JobVertex.anyOutputBlocking, which is set only when a result dataset is created for an out-edge (JobVertex:501, StreamingJobGraphGenerator:1504). A terminal mapPartition has no out-edge, so checkpoints run and the consumed records are in no state."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C9"
+            ],
+            "decision": "report",
+            "reason": "next() returns null at lines 127-131 once the input is exhausted, which user code cannot tell apart from a record. The missing re-check after await is reported separately."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "report",
+            "reason": "next() (line 130) and close() (line 161) await once with no loop. Condition.await permits spurious wake-ups, and hasNext() and addRecord() in the same class do re-check."
+          },
+          {
+            "ids": [
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "The inherited processWatermark forwards MAX_WATERMARK before endInput() releases the results. TimestampsAndWatermarksOperator:124 passes MAX_WATERMARK on, and WindowOperator.isWindowLate then drops every record from a downstream event-time window in streaming mode."
+          },
+          {
+            "ids": [
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Line 131 polls after the await without signalling cacheNotFull, and line 121 signals only at exactly size 100. With the non-fair lock the producer can fill the queue before the consumer reacquires it, and then both threads wait forever."
+          },
+          {
+            "ids": [
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "MapPartitionOperator:56 returns the same exhausted iterator on every iterator() call, so a second pass silently sees no data. Other single-pass iterables in Flink throw TraversableOnceException."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "ChainingStrategy.NEVER is set at MapPartitionOperator:44, so downstream operators are not chained to it."
+          },
+          {
+            "ids": [
+              "runtime-D2",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The operator is never chained, so its input comes from the network. AbstractStreamTaskNetworkInput:79 uses NonReusingDeserializationDelegate, so each queued record is a fresh instance."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "An exception in the user's mapPartition kills the whole TaskManager instead of failing the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 88,
+            "failure": "When a non-keyed MapPartitionFunction throws (e.g. a parse error on one record), MapPartitionOperator rethrows it on the TaskUDFExecutor thread. The work is submitted with execute(), and `new ExecutorThreadFactory(\"TaskUDFExecutor\")` installs FatalExitExceptionHandler, so the JVM exits and takes down every task on that TaskManager. The exception never reaches the task thread. udfFinished is also never set, so without the process exit addRecord() or close() would wait forever.",
+            "fix": "Catch Throwable around udf.accept(this) and store it. In a finally block set udfFinished and signal the conditions, then rethrow the stored error from addRecord() and close() on the task thread."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "The UDF thread and the task thread write to the same output without synchronization",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 54,
+            "failure": "A UDF that calls out.collect() while iterating emits from the TaskUDFExecutor thread. Meanwhile the task thread runs the inherited processWatermark, processWatermarkStatus, processLatencyMarker and processRecordAttributes, which emit on the same `output`. For bounded sources the final MAX_WATERMARK arrives before endInput(), while up to 100 records may still be queued for the UDF. RecordWriterOutput's serializationDelegate, RecordWriter's serializer and SortMergeResultPartition.emit are all unsynchronized, so records can be overwritten, lost or corrupted; ChainingStrategy.NEVER does not prevent this.",
+            "fix": "Make sure only one thread touches `output` at a time. For example, override the watermark, status, latency marker and attribute handlers so they do not emit while the UDF is running, and forward what is needed from endInput() after iterator.close() returns."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "next() can drain a full queue without signalling cacheNotFull, which deadlocks the task",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 131,
+            "failure": "A UDF calls next() without hasNext() on an empty queue (e.g. to read the first element) and waits. The task thread adds a record and signals, but because the lock is not fair it can fill the queue to 100 and block on cacheNotFull before the UDF thread reacquires the lock. The UDF then polls at line 131 without signalling, and every later next() sees a size other than 100, so line 121 never signals either. The UDF drains the queue and waits on cacheNotEmpty while the task thread still waits on cacheNotFull, so the job hangs.",
+            "fix": "In next(), loop on `while (cacheQueue.isEmpty() && !closed) waitCacheNotEmpty();` and then use one shared poll path that signals cacheNotFull whenever the queue was full before the poll (or after every poll)."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Keyed mapPartition never opens, closes or sets the runtime context of a RichMapPartitionFunction",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/datastream/KeyedPartitionWindowedStream.java",
+            "line": 62,
+            "failure": "With keyBy(..).fullWindowPartition().mapPartition(richFunction), the function is captured inside a plain anonymous WindowFunction. The window operator's lifecycle calls only see that non-rich wrapper. open() and close() are therefore never called and getRuntimeContext() throws IllegalStateException, so fields initialised in open() are null and flushes in close() are skipped. The non-keyed variant supports all of this through AbstractUdfStreamOperator.",
+            "fix": "Replace the anonymous class with a wrapper that forwards the lifecycle, e.g. a static class extending WrappingFunction<MapPartitionFunction<T, R>> and implementing WindowFunction."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "The UDF thread and executor leak when the task ends without endInput()",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 69,
+            "failure": "On cancellation or failover before the end of input, endInput() is not called, and the operator has no close() override. MapPartitionIterator.close() is the only place that sets `closed` or shuts down the executor, so a UDF waiting in hasNext() or next() stays parked forever. Each restart leaks a thread, its buffered records and the user classloader. AbstractUdfStreamOperator.close() can also close the user function while mapPartition is still running on the other thread.",
+            "fix": "Override close() to abort the iterator before super.close(): mark it aborted, interrupt the UDF thread with udfExecutor.shutdownNow(), wait for it to end, and do not treat the resulting interruption as a fatal error."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "MAX_WATERMARK is forwarded before the mapPartition results, so downstream event-time windows drop them",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 69,
+            "failure": "In streaming mode a bounded source sends MAX_WATERMARK before the end of data, and the inherited processWatermark forwards it immediately. A UDF that emits after consuming its input can only do so once endInput() closes the iterator, so its results follow the final watermark. With mapPartition(..).assignTimestampsAndWatermarks(..).keyBy(..).window(event-time window), TimestampsAndWatermarksOperator passes MAX_WATERMARK on. WindowOperator.isWindowLate then treats every result as late and silently drops it.",
+            "fix": "Override processWatermark to hold watermarks back, and emit the last one from endInput() after iterator.close() has returned."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Records consumed by a terminal mapPartition are lost after recovery from a checkpoint",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 64,
+            "failure": "Checkpoints are suppressed only when a job vertex has a BLOCKING output, and outputOnlyAfterEndOfStream creates one only on out-edges. If the non-keyed mapPartition is the last operator (a UDF that writes to an external system, with no sink attached), checkpoints complete while it is still consuming. Records in the in-memory queue and in the UDF's locals are not in any state. After failover the source resumes past them and the restarted UDF silently processes only the rest of the partition.",
+            "fix": "Make checkpoints fail or be declined while this operator is still consuming input, e.g. by throwing from snapshotState() until endInput() has completed, or persist the partition's records in operator state and replay them on restore."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "A second pass over the non-keyed Iterable silently sees no records",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionOperator.java",
+            "line": 56,
+            "failure": "The UDF receives `() -> iterator`, which returns the same MapPartitionIterator on every iterator() call. A function that loops over `values` twice, e.g. to compute a total and then normalise, gets an already exhausted iterator on the second pass. It produces wrong or empty results with no error. Flink's other single-pass iterables throw TraversableOnceException in this case.",
+            "fix": "Pass an Iterable that returns the iterator on the first iterator() call and throws org.apache.flink.util.TraversableOnceException on later calls."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "next() and close() do not re-check their condition after await()",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 161,
+            "failure": "Condition.await() may return spuriously, but close() waits for udfFinish only once under an `if`, and next() polls right after a single await at lines 130-131. A spurious wake-up in close() lets endInput() return while the UDF is still running, so the task can finish its output before the UDF has emitted everything. A spurious wake-up in next() hands the UDF a null record while input is still arriving.",
+            "fix": "Use loops: `while (!udfFinished) waitUDFFinished();` in close() and `while (cacheQueue.isEmpty() && !closed) waitCacheNotEmpty();` in next()."
+          },
+          {
+            "severity": "MINOR",
+            "title": "next() returns null at the end of input instead of throwing NoSuchElementException",
+            "file": "flink-streaming-java/src/main/java/org/apache/flink/streaming/api/operators/MapPartitionIterator.java",
+            "line": 128,
+            "failure": "If a UDF calls next() after the last record, e.g. reading a first element from an empty partition or reading records in pairs, line 128 returns null. A next() that is already waiting when close() is called also returns null, through the poll at line 131. This breaks the Iterator contract, and the UDF treats the null as a real record, giving wrong output or a later NullPointerException.",
+            "fix": "Throw NoSuchElementException when the queue is empty and the iterator is closed, including after waking from the wait, and update testNext, which currently expects null."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 15416,
+        "cache_read_input_tokens": 299713,
+        "cache_creation_input_tokens": 91238,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 15416,
+            "cacheReadInputTokens": 299713,
+            "cacheCreationInputTokens": 91238,
+            "webSearchRequests": 0,
+            "costUSD": 1.0982066,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4660,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 91238,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0982066,
+        "estimated_cost_usd": null,
+        "duration_s": 115.677
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:06:17.946009+00:00"
+}

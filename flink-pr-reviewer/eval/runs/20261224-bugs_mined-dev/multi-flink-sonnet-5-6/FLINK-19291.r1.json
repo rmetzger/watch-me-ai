@@ -1,0 +1,880 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-19291",
+  "subsystem": "formats",
+  "split": "dev",
+  "introducing_sha": "6bc61db4eccec92f01031ad4c6d26b70ccfef1a1",
+  "variant_name": "multi-flink-sonnet-5-6",
+  "variant_hash": "2b1475f00f08",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] AvroRowDataSerializationSchema is not Java-serializable\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java:155`\n\n- **Failure:** The lambda returned by createRowConverter captures a local Avro `Schema` and is stored in the non-transient field `runtimeConverter`. Avro 1.8.2's `Schema` is not Serializable, so shipping this schema in any job fails with NotSerializableException, for every RowType. The tests never serialize the object.\n- **Fix:** Don't capture a Schema in the converter. For example, build the schema in open() and pass it into the converters at runtime (nested rows, arrays and maps included), and add a Java-serialization round-trip test.\n\n## 2. [BLOCKING] Serializer crashes on any null object-typed value\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java:165`\n\n- **Failure:** RowData.get and ArrayData.get return null for null fields, elements and map values, and the converters dereference it (`object.toString()`, `((TimestampData) object).toTimestamp()`, `ByteBuffer.wrap(null)` and so on). A null in a nullable STRING, BYTES, TIMESTAMP, DECIMAL, ARRAY, ROW or MAP makes serialize() throw and fails the job.\n- **Fix:** Wrap every field, element and map value converter in a null check, like the deserializer's createNullableConverter.\n\n## 3. [BLOCKING] Generated schema ignores nullability for several types\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java:213`\n\n- **Failure:** TIMESTAMP, DATE, TIME, DECIMAL and ROW never consult isNullable(), so nulls in such columns cannot be written, and data written as a [null, T] union is decoded against the wrong schema. MAP and ARRAY are conversely always unions, even when NOT NULL, which changes the binary encoding.\n- **Fix:** Apply nullability from isNullable() consistently to all of these types. Keep the top-level record a non-union, and make sure the serializer's nested record schemas match the writer schema once rows are inside unions.\n\n## 4. [BLOCKING] Compact decimals require exactly 8 bytes on read\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java:283`\n\n- **Failure:** For precision <= 18, DecimalData.fromUnscaledBytes asserts an 8-byte input and reads 8 bytes. Standard Avro producers, including AvroRowSerializationSchema, write minimal-length two's-complement bytes. So DECIMAL(10,2) data from them fails with ArrayIndexOutOfBoundsException (or AssertionError with -ea).\n- **Fix:** Build the value with `DecimalData.fromBigDecimal(new BigDecimal(new BigInteger(bytes), scale), precision, scale)`.\n\n## 5. [BLOCKING] Null map values crash deserialization\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java:305`\n\n- **Failure:** createMapConverter builds the value converter with createConverter, which assumes non-null input. A valid null entry in, for example, MAP<STRING, STRING> (value schema [string, null]) throws NPE and the record fails with IOException.\n- **Fix:** Use createNullableConverter for map values.\n\n## 6. [MAJOR] Timestamps shift with the JVM time zone\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java:343`\n\n- **Failure:** Reading uses TimestampData.fromTimestamp(new Timestamp(millis)) and writing uses toTimestamp().getTime(), both in the default zone. In a non-UTC JVM, timestamp-millis values are shifted by the zone offset relative to AvroRow(De)SerializationSchema, which keeps the UTC wall clock. Results differ between hosts in different zones, and DST-gap values do not round-trip.\n- **Fix:** Use TimestampData.fromEpochMillis(millis) on read and getMillisecond() on write. Adjust the Joda DateTime branch to match.\n\n## 7. [MAJOR] TINYINT, SMALLINT and INTERVAL types are rejected\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java:182`\n\n- **Failure:** convertToSchema has no case for these types, so the serializer constructor and the deserializer's open() throw UnsupportedOperationException, although the runtime converters list them. The serializer also lacks TINYINT and SMALLINT converters, and the deserializer would return Integer where Byte or Short is required.\n- **Fix:** Map TINYINT and SMALLINT to Avro int with explicit Byte/Short conversions in both directions. Add schema cases for the interval types (year-month is an Integer internally, day-time a Long).\n\n## 8. [MAJOR] Sibling nested rows get duplicate Avro record names\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java:238`\n\n- **Failure:** rowTypeCounter is passed by value, so in ROW<a ROW<x INT>, b ROW<y STRING>> both children are named row_1 with different fields. The public convertToSchema then returns an invalid schema: toString() or re-parsing it fails with \"Can't redefine: row_1\".\n- **Fix:** Derive record names from the field path, or use a counter shared across the whole recursion, and keep the serializer's nested schemas consistent with those names.\n\n## 9. [MAJOR] Row-format users now need flink-table-common on the classpath\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java:281`\n\n- **Failure:** AvroRowDeserializationSchema calls AvroSchemaConverter.convertToTypeInfo, but flink-table-common is only a `provided` dependency. Assigning `new IntType()` to a LogicalType local makes the JVM verifier load the table type classes when AvroSchemaConverter is linked. A DataStream program without table-common on its classpath, such as an IDE run, would then get NoClassDefFoundError (inferred from the bytecode rules, not run).\n- **Fix:** Move the LogicalType conversion into a separate class, so the legacy TypeInformation path has no table-type references.\n\n## 10. [MINOR] Buffered decoder carries leftover bytes into the next message\n`flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java:147`\n\n- **Failure:** binaryDecoder buffers ahead from the input stream, and setBuffer replaces only the stream's array. After a message with trailing bytes (for example, extra appended writer fields), or a failed decode that a wrapper catches and skips, the next record is decoded from the stale bytes and can be silently wrong. The older Avro schemas share this pattern.\n- **Fix:** Reconfigure the decoder for each message, for example `decoder = DecoderFactory.get().binaryDecoder(inputStream, (BinaryDecoder) decoder)` after setBuffer.",
+  "review_usage": {
+    "input_tokens": 54,
+    "output_tokens": 58574,
+    "cache_read_input_tokens": 1384096,
+    "cache_creation_input_tokens": 289036,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 54,
+        "outputTokens": 58574,
+        "cacheReadInputTokens": 1384096,
+        "cacheCreationInputTokens": 289036,
+        "webSearchRequests": 0,
+        "costUSD": 1.8804016,
+        "thinkingTokens": 28026,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 289036
+      }
+    },
+    "reported_cost_usd": 1.8804016,
+    "estimated_cost_usd": null,
+    "duration_s": 166.543
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "rowTypeCounter is passed by value, so in ROW<a ROW<x INT>, b ROW<y STRING>> both children are named row_1 with different fields.",
+    "reasoning": "Finding #8 names the same root cause as the ground truth: the counter is passed by value, so sibling nested rows get the same record name with different structures. It also gives the same symptom, Avro's \"Can't redefine\" error, and suggests a fix (a shared counter or path-based names).\n\nOf the 10 findings, I count one as likely noise: #9, the classpath concern about flink-table-common, which the review itself says was inferred and not run. The others describe concrete defects or plausible behaviour problems. This judgment rests only on the review text, as none of those findings were checked against the code.",
+    "total_findings": 10,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 418,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3814,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 418,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3814,
+          "webSearchRequests": 0,
+          "costUSD": 0.019718100000000002,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3814,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.019718100000000002,
+      "estimated_cost_usd": null,
+      "duration_s": 3.27
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "8622a99f18b2",
+  "scoring_hash": "3d07c9ab8327",
+  "stages": [
+    {
+      "name": "concurrency",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Serialization schema captures a non-serializable Avro Schema in its runtime converter",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 163,
+            "trigger": "Pass `new AvroRowDataSerializationSchema(rowType)` to any sink or function that Flink Java-serializes when the job is submitted.",
+            "wrong_behavior": "Java serialization fails with NotSerializableException (org.apache.avro.Schema$RecordSchema), so the schema cannot be used in a job.",
+            "evidence": "createRowConverter builds `final Schema schema` in the constructor (lines 155, 163), and the returned Serializable lambda captures it. That lambda is stored in the non-transient field `runtimeConverter` (line 97). avro.version is 1.8.2 (root pom.xml:127), where Schema is not Serializable as far as I know; I could not inspect the 1.8.2 jar (only 1.11.4 is in ~/.m2). The sibling AvroRowSerializationSchema keeps the schema as a string and rebuilds it. The tests never Java-serialize the object.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Serializer converters are not null-safe",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 165,
+            "trigger": "A RowData with a null nullable field, array element or map value of type STRING, BYTES, TIMESTAMP, DECIMAL, ARRAY, ROW or MAP.",
+            "wrong_behavior": "A NullPointerException is wrapped in RuntimeException('Failed to serialize row.') and the job fails, even though the generated schema declares strings, bytes, arrays and maps as nullable.",
+            "evidence": "RowData.get and ArrayData.get return null when isNullAt (RowData.java:243-244, ArrayData.java:179-180). The converters do `object.toString()` (line 187), ByteBuffer.wrap((byte[]) null) and ((TimestampData) null).toTimestamp(), and no null wrapper exists (createRowConverter line 153, array line 209, map line 224). The deserializer has createNullableConverter; the serializer has no equivalent.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Deserializer map value converter is not null-safe",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 305,
+            "trigger": "MAP<STRING, STRING> (or a value type of ROW, ARRAY, BYTES, DECIMAL, etc.) where an Avro map entry holds null; the generated value schema is a nullable union.",
+            "wrong_behavior": "A NullPointerException surfaces as IOException 'Failed to deserialize Avro record', failing the job on valid data.",
+            "evidence": "createMapConverter uses createConverter(extractValueTypeToAvroMap(type)) instead of createNullableConverter. Array elements (createArrayConverter) and row fields use the nullable wrapper.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Nullable TIMESTAMP, DATE, TIME, DECIMAL and ROW get non-nullable Avro schemas",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 214,
+            "trigger": "A nullable column of one of these types holding null on serialization, or reading Avro data whose writer encoded it as a [null, T] union.",
+            "wrong_behavior": "Null values cannot be written. Data written with a nullable union is decoded against the wrong schema, giving garbage or an exception.",
+            "evidence": "In convertToSchema, these cases use SchemaBuilder.builder() directly (lines 201-245) and ignore logicalType.isNullable(). Other scalar types use getNullableBuilder.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Timestamps are converted using the JVM default time zone",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 343,
+            "trigger": "JVM in a non-UTC zone reading a timestamp-millis long written by another producer, or writing one for an external consumer.",
+            "wrong_behavior": "The SQL wall-clock value is shifted by the zone offset compared with the sibling Row format, and values in DST gaps do not round-trip.",
+            "evidence": "toTimestampData uses TimestampData.fromTimestamp(new Timestamp(millis)), which takes local wall-clock time, and the serializer uses toTimestamp().getTime() (line 192). The sibling AvroRowDeserializationSchema.convertToTimestamp returns new Timestamp(millis - LOCAL_TZ.getOffset(millis)), whose local wall-clock equals the UTC wall-clock. The round-trip test cannot detect this.",
+            "confidence": 0.75
+          },
+          {
+            "title": "TINYINT and SMALLINT are unsupported despite the deserializer listing them",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 182,
+            "trigger": "A row with a TINYINT or SMALLINT column.",
+            "wrong_behavior": "UnsupportedOperationException is thrown from the serializer constructor and from the deserializer's open().",
+            "evidence": "convertToSchema has no TINYINT or SMALLINT case, so they reach the default branch. The serializer's createConverter (line 171 onwards) also lacks them. The deserializer's createConverter passes avroObject through, which would give Integer where RowData expects Byte or Short.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Sibling nested rows are given the same Avro record name",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 232,
+            "trigger": "ROW<a ROW<x INT>, b ROW<y STRING>>.",
+            "wrong_behavior": "Both nested records are named row_1 with different fields. The schema cannot be printed or parsed ('Can't redefine: row_1') and is invalid for external consumers. I did not verify whether runtime encoding and decoding also fail.",
+            "evidence": "rowTypeCounter is an int passed by value: it is incremented locally before the loop, and every sibling field recursion receives the same value.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Buffered decoder keeps leftover bytes between messages",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 147,
+            "trigger": "A message with trailing bytes, or one that fails partway through decoding while the caller catches the error and continues with the same instance.",
+            "wrong_behavior": "The next message is decoded starting from the previous message's leftover buffered bytes, giving silently wrong rows.",
+            "evidence": "DecoderFactory.binaryDecoder (line 140) is the buffering decoder, and setBuffer only swaps the stream's array without resetting the decoder. The siblings AvroRowDeserializationSchema and AvroDeserializationSchema have the same pattern. In this commit a failure propagates as IOException, and no ignore-errors path exists.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Reusing the Avro record leaks mutable buffers into emitted RowData",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 147,
+            "reason": "Converters copy what they emit: StringData.fromString(toString()), a new byte[] from the ByteBuffer, a new Object[] for arrays, a new HashMap for maps and a new GenericRowData. GenericFixed.bytes() could be shared only for FIXED schemas, which convertToSchema never produces."
+          },
+          {
+            "title": "Lambdas capturing `this` break deserializer serialization",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 131,
+            "reason": "The enclosing class is Serializable through DeserializationSchema. Its record, reader, stream and decoder fields are transient, and the other captured values (converters, Class, ints) are serializable."
+          },
+          {
+            "title": "Reused output stream, encoder or record shared across threads or calls",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 111,
+            "reason": "The stream is reset before each write, the encoder is flushed, toByteArray returns a copy, and a new GenericData.Record is created per row. This matches AvroRowSerializationSchema's per-instance, single-threaded use."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 8997,
+        "cache_read_input_tokens": 291528,
+        "cache_creation_input_tokens": 49892,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 8997,
+            "cacheReadInputTokens": 291528,
+            "cacheCreationInputTokens": 49892,
+            "webSearchRequests": 0,
+            "costUSD": 0.3187148,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3791,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 49892,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3187148,
+        "estimated_cost_usd": null,
+        "duration_s": 58.298
+      }
+    },
+    {
+      "name": "data",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Serialization schema is not Java-serializable: converter lambda captures an Avro Schema",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 155,
+            "trigger": "Use AvroRowDataSerializationSchema in any sink of a job, so the instance is Java-serialized for distribution. This happens for every RowType.",
+            "wrong_behavior": "NotSerializableException (org.apache.avro.Schema$RecordSchema), so the job cannot be submitted.",
+            "evidence": "createRowConverter computes `final Schema schema` (line 155) and the returned lambda (line 161) captures it through `new GenericData.Record(schema)`. SerializationRuntimeConverter extends Serializable and is held in the non-transient field runtimeConverter. Avro is 1.8.2 (pom.xml:127), where Schema is not Serializable; the module keeps Schema fields transient and has a SerializableAvroSchema wrapper for this reason. The test never serializes the object.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Serialization converters are not null-safe",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 171,
+            "trigger": "A nullable STRING, BYTES, DECIMAL, TIMESTAMP, ARRAY, ROW or MAP field, array element or map value is NULL.",
+            "wrong_behavior": "serialize() throws RuntimeException(NullPointerException) instead of writing Avro null, and the job fails. Primitive types pass through; strings and the other object types crash.",
+            "evidence": "RowData.get (RowData.java:243) and ArrayData.get (ArrayData.java:179) return null for null positions. The converters call object.toString(), ByteBuffer.wrap((byte[]) object) and ((TimestampData) object).toTimestamp() without a check (lines 187-194), and the row, array and map converters dereference too. The deserializer has createNullableConverter; this side has no equivalent.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Nullable DATE, TIME, TIMESTAMP, DECIMAL and ROW get non-nullable Avro schemas",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 213,
+            "trigger": "A nullable column of one of these types holds NULL, or data written with a [type, null] union for it is read.",
+            "wrong_behavior": "Serialization cannot encode the null and fails. Deserialization of union-encoded data reads the union branch index as part of the value, giving garbage or a decode error. Conversely, ARRAY and MAP are always nullable unions even when declared NOT NULL, so the wire format differs from a plain array or map.",
+            "evidence": "Lines 213, 216, 219, 223-225 and 230-241 build the types with SchemaBuilder.builder() and never consult isNullable(), unlike getNullableBuilder used for primitives and strings (lines 186-200). Lines 244-255 call .nullable() unconditionally.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Decimals with precision <= 18 assume exactly 8 bytes",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 283,
+            "trigger": "DECIMAL(10,2) written by a standard Avro producer or by Flink's AvroRowSerializationSchema, which use minimal-length BigInteger.toByteArray(). For example, value 1.00 is the single byte 0x64.",
+            "wrong_behavior": "ArrayIndexOutOfBoundsException, wrapped in IOException (or AssertionError with -ea), for every such record. A FIXED or byte array longer than 8 bytes is silently truncated to its first 8 bytes, giving a wrong value.",
+            "evidence": "DecimalData.fromUnscaledBytes (DecimalData.java:233-244): for compact precision it has `assert unscaledBytes.length == 8` and loops i<8. The deserializer passes the raw Avro bytes. The test uses DECIMAL(19,6), which takes the non-compact path.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Timestamp conversion depends on the JVM time zone and is inconsistent with the existing Avro Row format",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 343,
+            "trigger": "A JVM in a non-UTC zone (e.g. Europe/Berlin) reads epoch millis 0 from a timestamp-millis field, or writes TIMESTAMP '1970-01-01 00:00:00'. It is also triggered when producer and consumer run in different zones, or for wall-clock values in a DST gap.",
+            "wrong_behavior": "Epoch 0 is read as 01:00 instead of 00:00, and 00:00 is written as -3600000. Data is shifted by the zone offset relative to AvroRowDeserializationSchema and AvroRowSerializationSchema, differs between machines, and DST-gap values are altered.",
+            "evidence": "Read: TimestampData.fromTimestamp(new Timestamp(millis)) goes through toLocalDateTime() in the default zone (TimestampData.java:187-188). Write (AvroRowDataSerializationSchema.java:192): toTimestamp() is Timestamp.valueOf(LocalDateTime), also the default zone. The legacy schemas use `millis - LOCAL_TZ.getOffset(millis)` and `time + LOCAL_TZ.getOffset(time)`, which keeps the UTC wall clock.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Null map values crash deserialization",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 305,
+            "trigger": "MAP<STRING, STRING> (or a nullable ROW, ARRAY or TIMESTAMP value type) with an entry whose Avro value is null. The derived value schema is a nullable union for strings and primitives.",
+            "wrong_behavior": "For strings, avroObject.toString() throws NPE and the record fails with IOException. Other value converters also dereference null.",
+            "evidence": "createMapConverter uses createConverter for valueConverter (lines 305-306), while createArrayConverter and createRowConverter use createNullableConverter. createConverter is documented as assuming non-null input.",
+            "confidence": 0.95
+          },
+          {
+            "title": "TINYINT and SMALLINT are unsupported or produce the wrong internal class",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 182,
+            "trigger": "A RowType containing a TINYINT or SMALLINT column.",
+            "wrong_behavior": "The serialization schema constructor, and open() on the deserialization side, throw UnsupportedOperationException. The deserializer's TINYINT/SMALLINT branch passes the Integer through, so adding schema support alone would cause ClassCastException in getByte/getShort.",
+            "evidence": "convertToSchema has no TINYINT or SMALLINT case and hits default (lines 265-267). AvroRowDataSerializationSchema.createConverter (lines 171-205) has no such case either. AvroRowDataDeserializationSchema lines 233-242 return avroObject unchanged, though the internal class is Byte or Short. INTERVAL types are likewise listed in the converters but rejected by convertToSchema.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Derived schema repeats record names for sibling or cousin ROW fields",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 238,
+            "trigger": "ROW<a ROW<x INT>, b ROW<y STRING>>: both children are named row_1.",
+            "wrong_behavior": "convertToSchema returns an invalid Avro schema with two different records of the same full name. toString() or re-parsing fails with SchemaParseException \"Can't redefine: row_1\", so the schema cannot be shared with other tools. Whether in-process binary encode/decode also fails was not verified; it appears to work by object identity.",
+            "evidence": "rowTypeCounter is an int passed by value. It is incremented once at line 234 and every sibling receives the same value at line 238, so the uniqueness promised by the comment at line 229 does not hold.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Reused Avro record or ByteBuffer aliases emitted RowData",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 148,
+            "reason": "The converters build a new GenericRowData, array and map each time. Strings are converted through toString, and bytes and decimals are copied out of the ByteBuffer (lines 357-369). GenericFixed.bytes() is returned without a copy, but the derived schema uses no FIXED type, so a new record from this schema never holds one."
+          },
+          {
+            "title": "Stale buffered decoder or encoder state after a failed record",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 146,
+            "reason": "Failures are rethrown and fail the task, and this commit has no ignore-errors path. The existing AvroRow schemas use the same pattern."
+          },
+          {
+            "title": "Array element class mismatch in Array.newInstance",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 290,
+            "reason": "toInternalConversionClass returns ArrayData, MapData, RowData, StringData, byte[], Integer and so on, all of which match the converter outputs. TINYINT and SMALLINT are covered in a separate concern."
+          },
+          {
+            "title": "Deserialization schema fails Java serialization",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 190,
+            "reason": "Its lambdas capture only converter arrays, arity, Class objects, ints, LogicalTypes and this (Serializable). The Schema is created in open(), and the reader, record and decoder fields are transient."
+          },
+          {
+            "title": "CSV change alters behavior",
+            "file": "flink-formats/flink-csv/src/main/java/org/apache/flink/formats/csv/CsvRowDataDeserializationSchema.java",
+            "line": 221,
+            "reason": "It only removes a duplicated comment block."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 11464,
+        "cache_read_input_tokens": 337527,
+        "cache_creation_input_tokens": 66563,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 11464,
+            "cacheReadInputTokens": 337527,
+            "cacheCreationInputTokens": 66563,
+            "webSearchRequests": 0,
+            "costUSD": 0.4146687,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 4739,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 66563,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.4146687,
+        "estimated_cost_usd": null,
+        "duration_s": 71.785
+      }
+    },
+    {
+      "name": "intent",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "AvroRowDataSerializationSchema is not Java-serializable: converter lambda captures an Avro Schema",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 148,
+            "trigger": "Pass `new AvroRowDataSerializationSchema(rowType)` to any sink and submit the job, or call InstantiationUtil.serializeObject on it. This applies to every RowType.",
+            "wrong_behavior": "Java serialization throws NotSerializableException for org.apache.avro.Schema$RecordSchema, so the schema cannot be shipped to the cluster and the new serializer is unusable in a job.",
+            "evidence": "createRowConverter computes a local `Schema schema = AvroSchemaConverter.convertToSchema(rowType)` (line 148), and the returned Serializable lambda uses it in `new GenericData.Record(schema)` (line 156). The lambda is stored in the non-transient field runtimeConverter. avro.version is 1.8.2 (pom.xml:127), where Schema is not Serializable; this is why typeutils/SerializableAvroSchema exists and AvroRowSerializationSchema keeps its schema transient. The tests never serialize the object.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Serializer converters are not null-safe: any null field, element or map value fails",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 158,
+            "trigger": "A row with a null in a nullable STRING, BYTES, TIMESTAMP(3), DECIMAL, ARRAY, MAP or ROW column, or a null array element or map value of those types.",
+            "wrong_behavior": "serialize() throws a NullPointerException wrapped in 'Failed to serialize row.' and the job fails, although the generated string and bytes schemas are nullable unions.",
+            "evidence": "RowData.get (RowData.java:242-245) and ArrayData.get (ArrayData.java:178-181) return null for null positions. Lines 158, 217 and 235 pass that straight to the converter. createConverter does `object.toString()`, `ByteBuffer.wrap((byte[]) object)`, `((TimestampData) object).toTimestamp()` and so on with no null check. The deserializer has createNullableConverter; the serializer has no counterpart.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Generated schema ignores or inverts nullability for TIMESTAMP, DATE, TIME, DECIMAL, ROW, ARRAY and MAP",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 213,
+            "trigger": "A nullable DATE, TIME, TIMESTAMP(3), DECIMAL or nested ROW column holding null; or reading data written with a ['null', T] union for such a column; or an ARRAY/MAP declared NOT NULL.",
+            "wrong_behavior": "Nullable columns of these types get a non-union schema, so null cannot be encoded (writing fails) and union-encoded input is misread. NOT NULL arrays and maps still get a union, adding a branch index that a reader with the plain schema misreads.",
+            "evidence": "Lines 213, 216, 219 and 223-225 build the logical types on SchemaBuilder.builder() without getNullableBuilder. The ROW case (lines 231-242) never calls nullable(). The MAP and ARRAY cases (lines 245-257) call .nullable() unconditionally.",
+            "confidence": 0.92
+          },
+          {
+            "title": "TINYINT, SMALLINT and INTERVAL types are handled by the converters but rejected by the schema converter",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 182,
+            "trigger": "A RowType containing TINYINT, SMALLINT, INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND.",
+            "wrong_behavior": "convertToSchema throws UnsupportedOperationException, so the serializer constructor and the deserializer's open() fail for types the runtime converters claim to support. The serializer's createConverter also lacks TINYINT and SMALLINT, and the deserializer would return Integer where Byte or Short is required.",
+            "evidence": "The switch at lines 182-275 has no TINYINT, SMALLINT or INTERVAL_* cases and falls to default. AvroRowDataDeserializationSchema.createConverter lists TINYINT, SMALLINT and INTERVAL_* as identity conversions, and the serializer lists INTERVAL_* (lines 169-182).",
+            "confidence": 0.93
+          },
+          {
+            "title": "Deserializer map values are converted without null handling",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 303,
+            "trigger": "A MAP<STRING, STRING> (or bytes, array, nested map) record containing a null value. The generated value schema is a nullable union, so such data is valid.",
+            "wrong_behavior": "The converter calls null.toString() or similar, and deserialize throws IOException 'Failed to deserialize Avro record.'",
+            "evidence": "createMapConverter uses createConverter(extractValueTypeToAvroMap(type)) for values, which assumes non-null input. createArrayConverter uses createNullableConverter.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Timestamps are shifted by the JVM time zone, unlike the sibling Row schema",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 337,
+            "trigger": "A JVM in a non-UTC zone, e.g. Asia/Shanghai, reading timestamp-millis 0; or values falling in a DST gap; or writer and reader TaskManagers in different zones.",
+            "wrong_behavior": "Epoch 0 is read as 1970-01-01T08:00 rather than 00:00, so SQL results depend on the host zone and differ from AvroRowDeserializationSchema. Writing applies the inverse local-zone shift, and DST-gap values do not round-trip.",
+            "evidence": "toTimestampData does TimestampData.fromTimestamp(new Timestamp(millis)), which takes the local wall clock. The serializer does toTimestamp().getTime() (AvroRowDataSerializationSchema line ~190). The sibling AvroRowDeserializationSchema.convertToTimestamp (line 334) returns new Timestamp(millis - LOCAL_TZ.getOffset(millis)), which keeps the UTC wall clock.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Sibling nested ROWs get the same Avro record name, producing an invalid schema",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 237,
+            "trigger": "ROW<a ROW<x INT>, b ROW<y STRING>>, or two differently shaped ROWs used as array or map values in sibling columns.",
+            "wrong_behavior": "Both nested records are named row_1 with different fields. Schema.toString() throws SchemaParseException 'Can't redefine: row_1', so the schema cannot be printed, published to consumers or re-parsed.",
+            "evidence": "rowTypeCounter is an int passed by value. It is incremented once per ROW (line 237) and every sibling recursive call receives the same value (line 241). Each nested schema is built with its own SchemaBuilder, so the clash is not detected at build time. Whether the binary read/write path itself fails in Avro 1.8.2 was not shown; it appears not to.",
+            "confidence": 0.85
+          },
+          {
+            "title": "AvroSchemaConverter now needs flink-table-common at runtime for DataStream users",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 278,
+            "trigger": "A DataStream program using AvroRowDeserializationSchema or convertToTypeInfo with flink-avro but without flink-table-common on the classpath (the dependency is 'provided').",
+            "wrong_behavior": "Verifying AvroSchemaConverter may have to load table type classes (IntType assigned to a LogicalType local in extractValueTypeToAvroMap), giving NoClassDefFoundError in a path that previously needed only flink-core.",
+            "evidence": "pom.xml declares flink-table-common as provided. Before this commit AvroSchemaConverter imported no table classes. Lines 278-295 assign `new IntType()` to a LogicalType local that merges with another branch. Open step: not reproduced that the verifier eagerly loads these classes here.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Nested converter record schema names differ from the writer schema names",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 148,
+            "reason": "Nested records are built with row_0 names, but the ROW schemas are never placed in unions (AvroSchemaConverter lines 231-242), so GenericDatumWriter writes them by the writer schema without matching names."
+          },
+          {
+            "title": "Decoder reuse keeps buffered bytes across messages",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 148,
+            "reason": "Same pattern as the existing AvroRowDeserializationSchema (lines 166-167), and a failed deserialize throws IOException out of the schema."
+          },
+          {
+            "title": "Record reuse aliases bytes or strings in emitted rows",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 363,
+            "reason": "convertToBytes copies from the ByteBuffer into a new array, and arrays, maps and rows are built as new objects."
+          },
+          {
+            "title": "Extra blink planner test dependency and CSV comment removal",
+            "file": "flink-formats/flink-avro/pom.xml",
+            "line": 96,
+            "reason": "Test scope only; the CSV change removes a duplicated comment block. Neither affects production code."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 12747,
+        "cache_read_input_tokens": 247391,
+        "cache_creation_input_tokens": 58974,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 12747,
+            "cacheReadInputTokens": 247391,
+            "cacheCreationInputTokens": 58974,
+            "webSearchRequests": 0,
+            "costUSD": 0.3881251,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6677,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 58974,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.3881251,
+        "estimated_cost_usd": null,
+        "duration_s": 81.764
+      }
+    },
+    {
+      "name": "logic",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "Serialization schema captures a non-serializable Avro Schema in its converter",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 143,
+            "trigger": "Any job that uses new AvroRowDataSerializationSchema(rowType) in a sink. Flink Java-serializes the SerializationSchema when it builds or ships the job graph.",
+            "wrong_behavior": "NotSerializableException for org.apache.avro.Schema$RecordSchema, so the job cannot be submitted. This holds for every row type.",
+            "evidence": "createRowConverter computes `final Schema schema = AvroSchemaConverter.convertToSchema(rowType)` (line 143), and the returned SerializationRuntimeConverter lambda uses it in `new GenericData.Record(schema)`. That lambda is Serializable and is stored in the non-transient final field runtimeConverter, set in the constructor. The root pom sets avro.version 1.8.2 (pom.xml:127), where Schema does not implement Serializable (added in 1.9). The tests never Java-serialize the schema object.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Serializer has no null handling; null fields, elements or map values crash",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 154,
+            "trigger": "A row with a null nullable column, e.g. STRING, TIMESTAMP(3), DECIMAL, BYTES, ARRAY, MAP or ROW, or a null array element or map value of those types.",
+            "wrong_behavior": "RowData.get/ArrayData.get return null, and the converter dereferences it (object.toString(), ((TimestampData) object).toTimestamp(), ByteBuffer.wrap(null), etc.). serialize() throws RuntimeException and the job fails, although the Avro schema declares a null union for many of these types.",
+            "evidence": "createRowConverter (line 154), createArrayConverter and createMapConverter call createConverter results directly with no null wrapper. createConverter has no null check. RowData.get returns null when isNullAt. The deserializer, by contrast, wraps with createNullableConverter.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Nullable TIMESTAMP, DATE, TIME, DECIMAL and ROW get non-nullable Avro schemas",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 220,
+            "trigger": "A nullable column of type TIMESTAMP(3), DATE, TIME, DECIMAL or nested ROW holding null. Also reading data written with a [null, T] union for these fields.",
+            "wrong_behavior": "A null cannot be encoded: the datum writer throws even after the serializer's null handling is fixed. The deserializer's derived reader schema also mismatches nullable writer data. MAP and ARRAY are conversely always made nullable, even when declared NOT NULL, which changes the binary encoding (extra union index).",
+            "evidence": "Only BOOLEAN through VARBINARY use getNullableBuilder. The TIMESTAMP, DATE, TIME, DECIMAL and ROW cases use SchemaBuilder.builder() without nullable(). MAP and ARRAY call .nullable() unconditionally.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Decimal with precision <= 18 fails or corrupts unless encoded as exactly 8 bytes",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 278,
+            "trigger": "DECIMAL(10,2) data from a standard Avro producer, which writes the minimal two's-complement bytes (e.g. unscaled 12345 as 2 bytes).",
+            "wrong_behavior": "DecimalData.fromUnscaledBytes loops over 8 bytes, giving ArrayIndexOutOfBoundsException (wrapped as IOException) for shorter arrays. Longer arrays (fixed size > 8) are silently truncated to the first 8 bytes, giving a wrong value.",
+            "evidence": "createDecimalConverter passes the raw bytes to fromUnscaledBytes. DecimalData.java:233-245 does `assert unscaledBytes.length == 8` (disabled by default) and then `for i<8` when precision <= MAX_COMPACT_PRECISION. The test only uses DECIMAL(19,6).",
+            "confidence": 0.98
+          },
+          {
+            "title": "Sibling nested ROWs get the same Avro record name",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 235,
+            "trigger": "ROW<a ROW<x INT>, b ROW<y STRING>>, or any two sibling subtrees containing different rows (including via ARRAY or MAP).",
+            "wrong_behavior": "Both nested records are named row_1 with different fields. The schema is invalid: Schema.toString() throws SchemaParseException \"Can't redefine: row_1\", so it cannot be printed, registered or parsed by other consumers. Whether binary read/write also fails was not proven.",
+            "evidence": "rowTypeCounter is a by-value int. It is incremented once in the parent, and each child gets the same value; increments made inside a child are lost to later siblings.",
+            "confidence": 0.85
+          },
+          {
+            "title": "TINYINT, SMALLINT and interval types are claimed by the converters but rejected",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 182,
+            "trigger": "A row type with a TINYINT, SMALLINT, INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND column.",
+            "wrong_behavior": "convertToSchema throws UnsupportedOperationException, so the deserializer fails in open() and the serializer fails in its constructor. Once the schema is fixed, the deserializer would still return Integer for TINYINT/SMALLINT where Byte/Short is required (ClassCastException), and the serializer's createConverter lacks TINYINT/SMALLINT cases.",
+            "evidence": "convertToSchema(LogicalType,int) has no case for these roots and falls to default. AvroRowDataDeserializationSchema.createConverter lists TINYINT, SMALLINT and both intervals as identity conversions.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Null string, bytes, decimal or row map values crash deserialization",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 300,
+            "trigger": "MAP<STRING, STRING> (nullable values, encoded as a [string, null] union) with an entry whose value is null.",
+            "wrong_behavior": "avroObject.toString() throws NPE, and the record fails with IOException. Other non-identity value types fail the same way.",
+            "evidence": "createMapConverter builds valueConverter with createConverter rather than createNullableConverter (line 300), while createArrayConverter uses the nullable version.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Timestamp encoding uses the JVM local time zone, unlike the existing Avro Row format",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 184,
+            "trigger": "A JVM not in UTC, e.g. UTC+8, exchanging timestamp-millis with the existing AvroRow(De)SerializationSchema or any standard Avro producer or consumer.",
+            "wrong_behavior": "Values are shifted by the zone offset: the serializer writes wall time minus 8h, and the deserializer reads epoch millis as local wall time. Wall times in a DST gap do not round-trip, and producer and consumer in different zones disagree.",
+            "evidence": "Serializer: toTimestamp().getTime(), where toTimestamp is Timestamp.valueOf(localDateTime). Deserializer: fromTimestamp(new Timestamp(millis)).toLocalDateTime. The sibling AvroRowSerializationSchema:305-306 writes time + LOCAL_TZ.getOffset(time), and AvroRowDeserializationSchema:334 subtracts it, so the Avro value there is the UTC wall clock.",
+            "confidence": 0.85
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Reused Avro record or ByteBuffer leaks into emitted RowData",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 160,
+            "reason": "The converters copy: StringData.fromString(toString()), new byte[] from the ByteBuffer, new Object[] for arrays, a new HashMap for maps and a new GenericRowData for rows. GenericFixed.bytes() would only be shared for fixed types, which the derived schema never produces."
+          },
+          {
+            "title": "Buffered decoder or encoder keeps leftover bytes after a failure",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 148,
+            "reason": "This is the same binaryDecoder-over-reused-stream pattern as the existing Avro schemas, and errors propagate and fail the task."
+          },
+          {
+            "title": "Java deserialization cycle from this::convertToDate method references",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 252,
+            "reason": "The back-reference is to the schema object, which has no readResolve, so it resolves to the real instance. The deserializer lambdas capture only converters, arity and classes."
+          },
+          {
+            "title": "MapData keyArray and valueArray ordering mismatch",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 226,
+            "reason": "GenericMapData derives both from keySet() and values() of the same unmodified map, which iterate in the same order. BinaryMapData stores parallel arrays."
+          },
+          {
+            "title": "CSV change alters behavior",
+            "file": "flink-formats/flink-csv/src/main/java/org/apache/flink/formats/csv/CsvRowDataDeserializationSchema.java",
+            "line": 221,
+            "reason": "It only removes a duplicated comment block."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 11872,
+        "cache_read_input_tokens": 226709,
+        "cache_creation_input_tokens": 51582,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 11872,
+            "cacheReadInputTokens": 226709,
+            "cacheCreationInputTokens": 51582,
+            "webSearchRequests": 0,
+            "costUSD": 0.34773889999999996,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6104,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 51582,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.34773889999999996,
+        "estimated_cost_usd": null,
+        "duration_s": 76.196
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "concurrency-C1",
+              "data-C1",
+              "intent-C1",
+              "logic-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the lambda at lines 161-168 captures the Schema and is stored in a non-transient field. avro.version is 1.8.2, and the module's SerializableAvroSchema wrapper shows Schema is not Java-serializable there."
+          },
+          {
+            "ids": [
+              "concurrency-C2",
+              "data-C2",
+              "intent-C2",
+              "logic-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the serializer converters receive null from RowData.get/ArrayData.get and dereference it without a wrapper."
+          },
+          {
+            "ids": [
+              "concurrency-C3",
+              "data-C6",
+              "intent-C5",
+              "logic-C7"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: createMapConverter uses createConverter, not createNullableConverter, for values."
+          },
+          {
+            "ids": [
+              "concurrency-C4",
+              "data-C3",
+              "intent-C3",
+              "logic-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed in convertToSchema: TIMESTAMP, DATE, TIME, DECIMAL and ROW ignore isNullable, while MAP and ARRAY are always nullable."
+          },
+          {
+            "ids": [
+              "data-C4",
+              "logic-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: fromUnscaledBytes assumes exactly 8 bytes for precision <= 18. The truncation case is not realistic with the derived bytes schema and is left out."
+          },
+          {
+            "ids": [
+              "concurrency-C5",
+              "data-C5",
+              "intent-C6",
+              "logic-C8"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: fromTimestamp and toTimestamp use the default time zone, while the sibling Row schemas preserve the UTC wall clock."
+          },
+          {
+            "ids": [
+              "concurrency-C6",
+              "data-C7",
+              "intent-C4",
+              "logic-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: there are no TINYINT, SMALLINT or INTERVAL cases in convertToSchema, although the converters list them."
+          },
+          {
+            "ids": [
+              "concurrency-C7",
+              "data-C8",
+              "intent-C7",
+              "logic-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed: the counter is passed by value, so sibling rows share a record name. convertToSchema is public and returns an invalid schema."
+          },
+          {
+            "ids": [
+              "concurrency-C8",
+              "concurrency-D3",
+              "data-D2",
+              "intent-D2",
+              "logic-D2"
+            ],
+            "decision": "report",
+            "reason": "The buffering decoder is never reset between messages. A message with trailing bytes succeeds and then corrupts later records without any error, so the dismissal based on failures propagating does not cover it. The output-side reuse in concurrency-D3 is safe."
+          },
+          {
+            "ids": [
+              "intent-C8"
+            ],
+            "decision": "report",
+            "reason": "AvroSchemaConverter is used by AvroRowDeserializationSchema, and table-common is only 'provided'. Assigning new IntType() to a LogicalType local at a merge point makes the JVM verifier load LogicalType. This rests on verifier semantics and was not run."
+          },
+          {
+            "ids": [
+              "concurrency-D1",
+              "data-D1",
+              "intent-D3",
+              "logic-D1"
+            ],
+            "decision": "drop",
+            "reason": "The converters copy the data, and the derived schema never uses FIXED types."
+          },
+          {
+            "ids": [
+              "concurrency-D2",
+              "data-D4",
+              "logic-D3"
+            ],
+            "decision": "drop",
+            "reason": "The deserializer captures only serializable state and `this`, and its Avro objects are transient."
+          },
+          {
+            "ids": [
+              "data-D3"
+            ],
+            "decision": "drop",
+            "reason": "Element classes match the converter outputs; TINYINT and SMALLINT are covered separately."
+          },
+          {
+            "ids": [
+              "intent-D1"
+            ],
+            "decision": "drop",
+            "reason": "Nested records are not in unions today, so the name difference has no effect. The nullability fix must keep names consistent."
+          },
+          {
+            "ids": [
+              "logic-D4"
+            ],
+            "decision": "drop",
+            "reason": "The key and value arrays of the same map iterate in matching order."
+          },
+          {
+            "ids": [
+              "data-D5",
+              "intent-D4",
+              "logic-D5"
+            ],
+            "decision": "drop",
+            "reason": "Comment-only CSV change and a test-scoped dependency."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "AvroRowDataSerializationSchema is not Java-serializable",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 155,
+            "failure": "The lambda returned by createRowConverter captures a local Avro `Schema` and is stored in the non-transient field `runtimeConverter`. Avro 1.8.2's `Schema` is not Serializable, so shipping this schema in any job fails with NotSerializableException, for every RowType. The tests never serialize the object.",
+            "fix": "Don't capture a Schema in the converter. For example, build the schema in open() and pass it into the converters at runtime (nested rows, arrays and maps included), and add a Java-serialization round-trip test."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Serializer crashes on any null object-typed value",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataSerializationSchema.java",
+            "line": 165,
+            "failure": "RowData.get and ArrayData.get return null for null fields, elements and map values, and the converters dereference it (`object.toString()`, `((TimestampData) object).toTimestamp()`, `ByteBuffer.wrap(null)` and so on). A null in a nullable STRING, BYTES, TIMESTAMP, DECIMAL, ARRAY, ROW or MAP makes serialize() throw and fails the job.",
+            "fix": "Wrap every field, element and map value converter in a null check, like the deserializer's createNullableConverter."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Generated schema ignores nullability for several types",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 213,
+            "failure": "TIMESTAMP, DATE, TIME, DECIMAL and ROW never consult isNullable(), so nulls in such columns cannot be written, and data written as a [null, T] union is decoded against the wrong schema. MAP and ARRAY are conversely always unions, even when NOT NULL, which changes the binary encoding.",
+            "fix": "Apply nullability from isNullable() consistently to all of these types. Keep the top-level record a non-union, and make sure the serializer's nested record schemas match the writer schema once rows are inside unions."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Compact decimals require exactly 8 bytes on read",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 283,
+            "failure": "For precision <= 18, DecimalData.fromUnscaledBytes asserts an 8-byte input and reads 8 bytes. Standard Avro producers, including AvroRowSerializationSchema, write minimal-length two's-complement bytes. So DECIMAL(10,2) data from them fails with ArrayIndexOutOfBoundsException (or AssertionError with -ea).",
+            "fix": "Build the value with `DecimalData.fromBigDecimal(new BigDecimal(new BigInteger(bytes), scale), precision, scale)`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Null map values crash deserialization",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 305,
+            "failure": "createMapConverter builds the value converter with createConverter, which assumes non-null input. A valid null entry in, for example, MAP<STRING, STRING> (value schema [string, null]) throws NPE and the record fails with IOException.",
+            "fix": "Use createNullableConverter for map values."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Timestamps shift with the JVM time zone",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 343,
+            "failure": "Reading uses TimestampData.fromTimestamp(new Timestamp(millis)) and writing uses toTimestamp().getTime(), both in the default zone. In a non-UTC JVM, timestamp-millis values are shifted by the zone offset relative to AvroRow(De)SerializationSchema, which keeps the UTC wall clock. Results differ between hosts in different zones, and DST-gap values do not round-trip.",
+            "fix": "Use TimestampData.fromEpochMillis(millis) on read and getMillisecond() on write. Adjust the Joda DateTime branch to match."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "TINYINT, SMALLINT and INTERVAL types are rejected",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 182,
+            "failure": "convertToSchema has no case for these types, so the serializer constructor and the deserializer's open() throw UnsupportedOperationException, although the runtime converters list them. The serializer also lacks TINYINT and SMALLINT converters, and the deserializer would return Integer where Byte or Short is required.",
+            "fix": "Map TINYINT and SMALLINT to Avro int with explicit Byte/Short conversions in both directions. Add schema cases for the interval types (year-month is an Integer internally, day-time a Long)."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Sibling nested rows get duplicate Avro record names",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 238,
+            "failure": "rowTypeCounter is passed by value, so in ROW<a ROW<x INT>, b ROW<y STRING>> both children are named row_1 with different fields. The public convertToSchema then returns an invalid schema: toString() or re-parsing it fails with \"Can't redefine: row_1\".",
+            "fix": "Derive record names from the field path, or use a counter shared across the whole recursion, and keep the serializer's nested schemas consistent with those names."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Row-format users now need flink-table-common on the classpath",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/typeutils/AvroSchemaConverter.java",
+            "line": 281,
+            "failure": "AvroRowDeserializationSchema calls AvroSchemaConverter.convertToTypeInfo, but flink-table-common is only a `provided` dependency. Assigning `new IntType()` to a LogicalType local makes the JVM verifier load the table type classes when AvroSchemaConverter is linked. A DataStream program without table-common on its classpath, such as an IDE run, would then get NoClassDefFoundError (inferred from the bytecode rules, not run).",
+            "fix": "Move the LogicalType conversion into a separate class, so the legacy TypeInformation path has no table-type references."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Buffered decoder carries leftover bytes into the next message",
+            "file": "flink-formats/flink-avro/src/main/java/org/apache/flink/formats/avro/AvroRowDataDeserializationSchema.java",
+            "line": 147,
+            "failure": "binaryDecoder buffers ahead from the input stream, and setBuffer replaces only the stream's array. After a message with trailing bytes (for example, extra appended writer fields), or a failed decode that a wrapper catches and skips, the next record is decoded from the stale bytes and can be silently wrong. The older Avro schemas share this pattern.",
+            "fix": "Reconfigure the decoder for each message, for example `decoder = DecoderFactory.get().binaryDecoder(inputStream, (BinaryDecoder) decoder)` after setBuffer."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 13494,
+        "cache_read_input_tokens": 280941,
+        "cache_creation_input_tokens": 62025,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 13494,
+            "cacheReadInputTokens": 280941,
+            "cacheCreationInputTokens": 62025,
+            "webSearchRequests": 0,
+            "costUSD": 0.41115409999999997,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6715,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 62025,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.41115409999999997,
+        "estimated_cost_usd": null,
+        "duration_s": 84.779
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T13:33:26.136648+00:00"
+}

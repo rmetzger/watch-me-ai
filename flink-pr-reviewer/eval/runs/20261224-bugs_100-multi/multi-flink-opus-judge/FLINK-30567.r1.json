@@ -1,0 +1,951 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-30567",
+  "subsystem": "hive",
+  "split": "dev",
+  "introducing_sha": "3387fffb05e3973a508726771e6ae48bc5f7c303",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] INSERT OVERWRITE silently appends when the qualified table name contains an uppercase letter\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java:319`\n\n- **Failure:** Run `INSERT OVERWRITE TABLE Dest SELECT ...`, or any INSERT OVERWRITE while the current catalog is named e.g. `myHive`. The keys of getInsertOverwriteTables() are lowercased, but `tableName` is ObjectIdentifier.asSummaryString(), which keeps the case as typed. `contains` returns false and the sink is created with overwrite=false. The old rows stay and the new rows are appended, with no error; the old code compared against lowercase metastore names.\n- **Fix:** Compare with `.contains(tableName.toLowerCase())`.\n\n## 2. [BLOCKING] Lowercasing the catalog name breaks every table read in a catalog with uppercase letters\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java:480`\n\n- **Failure:** Register the HiveCatalog as `myHive` and run `SELECT * FROM t` in Hive dialect. processTable lowercases the whole `catalog.db.table` string, so getMetaData looks up catalog `myhive`. CatalogManager finds catalogs by exact name, so the query fails with an invalid table error, although it worked before this commit. Mixed-case databases or tables in case-sensitive catalogs such as GenericInMemoryCatalog cannot be read either.\n- **Fix:** Do not lowercase the qualified name. Keep the case of catalog, database and table for the catalog lookup (HiveCatalog is case-insensitive itself), and lowercase only the keys used for alias and CTE matching.\n\n## 3. [BLOCKING] DDL on a three-part name drops the catalog and acts on the current catalog\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/parse/HiveParserDDLSemanticAnalyzer.java:434`\n\n- **Failure:** With current catalog A, run `ALTER TABLE B.db.t DROP PARTITION (...)`, which the grammar now accepts. convertAlterTable keeps only {database, object} and parseObjectIdentifier qualifies it with A, so partitions of A.db.t are dropped. SHOW CREATE TABLE, ALTER VIEW, CREATE VIEW, CREATE TABLE and RENAME TO have the same pattern. CTAS into B.db.t creates the table in A but points the insert at B.db.t.\n- **Fix:** Pass the resolved ObjectIdentifier through these converters instead of the two-element array. Until that is done, throw a ValidationException when the catalog differs from the current one, as DESCRIBE does for three-part names.\n\n## 4. [BLOCKING] CTE references in a view definition are stored as catalog.db.cte, so the view cannot be read\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java:574`\n\n- **Failure:** Run `CREATE VIEW v AS WITH c AS (SELECT * FROM src) SELECT * FROM c` in Hive dialect. aliasToCTEs is keyed by the bare name `c`, but the check now passes `catalog.db.c`, so it never matches and the reference is rewritten to `catalog`.`db`.`c` in the stored expanded query. Reading `v` then looks for a CTE named `catalog.db.c`, finds none and fails with an invalid table error. If a real table `c` exists, the view silently reads that table instead.\n- **Fix:** Check the name as written: `aliasToCTEs.containsKey(originTableName.toLowerCase())`.\n\n## 5. [MAJOR] Static partition values go into the wrong columns when partition columns are not declared last\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java:866`\n\n- **Failure:** Take a non-Hive table `t(p STRING, a STRING) PARTITIONED BY (p)` and run `INSERT INTO t PARTITION (p='x') SELECT a FROM s`. addExtraRexNodeForStaticPart appends the static value after the query columns, which assumes Hive's layout, and produces (a, 'x'). The target types and the sink schema use the declaration order (p, a) and are matched by position. The values are silently swapped, or conversion fails when the types differ.\n- **Fix:** Insert each static partition value at the index of its column in the destination table schema instead of at `size - numDynmPart`.\n\n## 6. [MAJOR] Column types come from the unresolved schema: computed columns become TIMESTAMP(3) and string-typed columns throw ClassCastException\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserUtils.java:1706`\n\n- **Failure:** Query a non-Hive table with a computed column such as `b AS a + 1` in Hive dialect. fromUnresolvedSchema types `b` as TIMESTAMP(3), and genTableLogicalPlan puts that type in the row resolver while the Calcite scan returns INT, so expressions on `b` are resolved against the wrong type. Tables defined through the Table API with `column(\"a\", \"STRING\")` or with non-SQL expressions for computed columns or watermarks fail with a ClassCastException, because the method casts to DataType and SqlCallExpression.\n- **Fix:** Use the ResolvedSchema that CatalogManager.getTable() already provides (ContextResolvedTable.getResolvedSchema()) for column names and types, instead of rebuilding a TableSchema from the unresolved schema.\n\n## 7. [MAJOR] INSERT into a table with computed or virtual metadata columns always fails\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java:160`\n\n- **Failure:** Run a Hive dialect INSERT into a non-Hive table `t(a INT, b AS a + 1)`. createInsertOperationInfo adds every schema column to the target columns, including `b`. `INSERT INTO t SELECT x FROM s` then fails the bare `checkState(fields.size() == targetCalcTypes.size())` in isTypeConversionNeeded. Supplying a value for `b` fails later in DynamicSinkUtils, which expects only persisted columns, so no form of the statement works.\n- **Fix:** Build the target columns here, and `naturalSchema` in handleDestSchema, only from persisted columns (skip computed and virtual metadata columns).\n\n## 8. [MAJOR] Views in another catalog resolve their tables against the session's current catalog\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java:1774`\n\n- **Failure:** Create `v` in catalog B in Hive dialect as `SELECT * FROM db.t`; the stored text is `db`.`t` because addTableNameTranslation adds no catalog to two-part names. With current catalog A, run `SELECT * FROM B.db.v`, which this commit newly allows. replaceViewReferenceWithDefinition reparses the text without the view's catalog, and processTable qualifies it with A. The query silently reads A.db.t, or fails if that table does not exist.\n- **Fix:** While expanding a view, qualify incomplete table names with the view's own catalog and database, and also add the catalog to two-part names in addTableNameTranslation.\n\n## 9. [MAJOR] Static partition insert fails for partition columns with uppercase letters\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java:2018`\n\n- **Failure:** Take a table in a case-sensitive catalog partitioned by `P1` and run `INSERT INTO cat.db.t PARTITION (P1=1) SELECT ...`. The key from the statement is lowercased to `p1`, but partColsTypes uses the declared name `P1`. The lookup returns null and the valid statement fails with a NullPointerException. With hive.typecheck.on.insert=false, TableSpec reads `tmpPartSpec.get(\"P1\")` and gets a null partition value instead.\n- **Fix:** Map each spec key case-insensitively to the declared partition key name before validating types and building partSpec.\n\n## 10. [MINOR] Unknown partition column names are no longer rejected\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java:2173`\n\n- **Failure:** The commit removed the validatePartColumnNames call that ran before the type check. For a table partitioned by p1 and p2, `INSERT OVERWRITE TABLE t PARTITION (p1='a', typo) SELECT ...` now ignores `typo`, because partSpec is rebuilt from the table's own keys and the later errorPartSpec checks cannot see it. The write proceeds as if `p2` had been given. A static typo such as `PARTITION (typo='1')` ends in a NullPointerException instead of a semantic error.\n- **Fix:** Before validatePartColumnType, check that every key in tmpPartSpec is a partition key of the table and call errorPartSpec otherwise.\n\n## 11. [MINOR] Functions called with `*` now also receive the partition columns\n`flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserCalcitePlanner.java:842`\n\n- **Failure:** Run `SELECT hash(*) FROM t` on a partitioned Hive table. The old code created the ColumnInfo of partition columns with isVirtualCol=true, and the new loop passes false for every column. HiveParserTypeCheckProcFactory skips only virtual columns when it expands `f(*)`, so partition columns are now passed as arguments. The function returns a different result than before, without any error.\n- **Fix:** Pass `catalogTable.getPartitionKeys().contains(fieldName)` as the isVirtualCol argument of ColumnInfo.",
+  "review_usage": {
+    "input_tokens": 74,
+    "output_tokens": 71453,
+    "cache_read_input_tokens": 3772999,
+    "cache_creation_input_tokens": 525321,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 60,
+        "outputTokens": 55848,
+        "cacheReadInputTokens": 2993987,
+        "cacheCreationInputTokens": 377243,
+        "webSearchRequests": 0,
+        "costUSD": 2.3669707,
+        "thinkingTokens": 27582,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 377243
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 16048,
+        "cacheReadInputTokens": 779012,
+        "cacheCreationInputTokens": 148078,
+        "webSearchRequests": 0,
+        "costUSD": 1.6614424,
+        "thinkingTokens": 6346,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 148078
+      }
+    },
+    "reported_cost_usd": 4.0284131,
+    "estimated_cost_usd": null,
+    "duration_s": 446.333
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The keys of getInsertOverwriteTables() are lowercased, but `tableName` is ObjectIdentifier.asSummaryString(), which keeps the case as typed. `contains` returns false and the sink is created with overwrite=false.",
+    "reasoning": "Finding 1 names the exact root cause in HiveParserDMLHelper.java: a case-sensitive `contains(tableName)` check against lowercased insert-overwrite keys, so INSERT OVERWRITE silently appends when the name has uppercase characters. Its proposed fix, `.contains(tableName.toLowerCase())`, matches the ground-truth fix.\n\nThe other 10 findings are distinct, concrete claims with specific failure scenarios, mostly about catalog qualification, schema handling and partition specs. None can be verified from this text alone. They are not stylistic or pedantic, so only finding 11 is counted as possible noise, being a minor and somewhat niche behaviour claim about `hash(*)`.",
+    "total_findings": 11,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 497,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 4890,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 497,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 4890,
+          "webSearchRequests": 0,
+          "costUSD": 0.0248121,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 4890,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0248121,
+      "estimated_cost_usd": null,
+      "duration_s": 3.686
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "31453115e977",
+  "scoring_hash": "7571ba89ebe9",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveParser.processCmd / createCalcitePlanner / analyzeCreateView / analyzeQuery",
+            "checked": "catalogManager threaded to Load and Calcite analyzers; hiveShim parameter removal."
+          },
+          {
+            "location": "HiveParserCalcitePlanner constructor",
+            "checked": "Semantic analyzer gets catalogManager."
+          },
+          {
+            "location": "HiveParserCalcitePlanner.genTableLogicalPlan",
+            "checked": "VALUES lookup now on qb; schema conversion, partition virtual-column flag, identifier casing."
+          },
+          {
+            "location": "HiveParserCalcitePlanner subquery getMetaData(subQB,false)",
+            "checked": "Same behaviour as removed overload."
+          },
+          {
+            "location": "HiveParserDMLHelper.createInsertOperationInfo / createInsertOperation",
+            "checked": "Overwrite detection casing, partition column position assumptions, schema source."
+          },
+          {
+            "location": "HiveParserDMLHelper directory insert / static-part helpers / handleDestSchema",
+            "checked": "Partition-last layout assumption against non-Hive tables."
+          },
+          {
+            "location": "HiveParserQBMetaData (new)",
+            "checked": "Key casing of set and get pairs is consistent for current callers."
+          },
+          {
+            "location": "HiveParserUtils.fromUnresolvedSchema",
+            "checked": "Compared with resolved schema: casts and placeholder types."
+          },
+          {
+            "location": "HiveParserBaseSemanticAnalyzer constraints/getDotName/getObjectIdentifier/getQualifiedTableName/getUnescaped*",
+            "checked": "3-part handling and callers that drop the catalog."
+          },
+          {
+            "location": "HiveParserBaseSemanticAnalyzer genValues/validatePartColumnType/TableSpec",
+            "checked": "Catalog-API replacements for metastore calls."
+          },
+          {
+            "location": "HiveParserQB setTabAlias/rewriteViewToSubq/getSkewedColumnNames",
+            "checked": "Origin-name map is maintained on view rewrite."
+          },
+          {
+            "location": "HiveParserQBParseInfo.isInsertIntoTable",
+            "checked": "Lowercases both sides."
+          },
+          {
+            "location": "HiveParserSemanticAnalyzer constructor/reset",
+            "checked": "Removed fields have no remaining needs; db is now unassigned and is still used in the CTAS TOK_DIR branch (left to the statement reviewer, listed as concern)."
+          },
+          {
+            "location": "HiveParserSemanticAnalyzer.processTable",
+            "checked": "Lowercasing of the qualified name; CTE containsKey check."
+          },
+          {
+            "location": "HiveParserSemanticAnalyzer.processVirtualTable",
+            "checked": "Temp table kept in QB, keyed by lowercase name."
+          },
+          {
+            "location": "HiveParserSemanticAnalyzer.doPhase1 (INSERT, ANALYZE, DESTINATION, IF NOT EXISTS)",
+            "checked": "Name keys and catalog lookups."
+          },
+          {
+            "location": "HiveParserSemanticAnalyzer.getMetaData/replaceViewReferenceWithDefinition",
+            "checked": "CTE lookup, views in other catalogs."
+          },
+          {
+            "location": "HiveParserSemanticAnalyzer.getCatalogBaseTable/getCatalogTable",
+            "checked": "Temp-table shadowing and error type."
+          },
+          {
+            "location": "HiveParserUnparseTranslator.addTableNameTranslation",
+            "checked": "3-part expansion and stored view text."
+          },
+          {
+            "location": "FromClauseASTParser.g tableName/viewName",
+            "checked": "3-part names now reach DDL converters."
+          },
+          {
+            "location": "HiveParserDDLSemanticAnalyzer ALTER/SHOW CREATE/CREATE VIEW/CREATE TABLE/RENAME/DROP/DESCRIBE/SHOW PARTITIONS",
+            "checked": "Whether the catalog part survives."
+          },
+          {
+            "location": "HiveParserLoadSemanticAnalyzer",
+            "checked": "Current-catalog and Hive-table guards; partition lookup."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "Qualified table name is lowercased including the catalog, but catalog lookup is case-sensitive",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 475,
+            "trigger": "The current catalog is registered with any uppercase letter (e.g. 'myHive') and the user runs `select * from t` in Hive dialect. Also applies to non-Hive catalogs with mixed-case database or table names.",
+            "wrong_behavior": "The name becomes 'myhive.default.t'. CatalogManager.getTable finds no catalog 'myhive', so getMetaData reports an invalid table. Every table query in such a catalog fails, including ones that worked before.",
+            "evidence": "HiveParserSemanticAnalyzer.java:475-480 applies .toLowerCase() to the whole catalog.db.table. CatalogManager.java:401 uses catalogs.get(name), which is case-sensitive. Before the commit only the table part was lowercased, and CalcitePlanner used catalogManager.getCurrentCatalog() with its original case.",
+            "confidence": 0.93
+          },
+          {
+            "title": "INSERT OVERWRITE silently becomes append when the name's case differs from lowercase",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 319,
+            "trigger": "`INSERT OVERWRITE TABLE Dest SELECT ...`, or any INSERT OVERWRITE when the catalog name has uppercase letters (e.g. 'myHive').",
+            "wrong_behavior": "overwrite=false, so old rows are kept and new ones appended, duplicating data with no error.",
+            "evidence": "The overwrite keys are lowercased at HiveParserDMLHelper.java:316-319 and then tested with contains(tableName). tableName is ts.tableIdentifier.asSummaryString() (HiveParserSemanticAnalyzer setDestForAlias), which keeps the typed case because unescapeIdentifier only strips backticks. The old code compared against metastore names (destTable.getDbName()+\".\"+getTableName()), which are lowercase.",
+            "confidence": 0.92
+          },
+          {
+            "title": "DDL drops the catalog of a 3-part name and acts on the current catalog",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/parse/HiveParserDDLSemanticAnalyzer.java",
+            "line": 430,
+            "trigger": "Current catalog is A. Run `ALTER TABLE B.db.t DROP PARTITION (...)`, `ALTER TABLE B.db.t RENAME TO x`, `CREATE TABLE B.db.t ...`, `CREATE VIEW B.db.v AS ...`, or `SHOW CREATE TABLE B.db.t`. The grammar now accepts these.",
+            "wrong_behavior": "The operation silently targets A.db.t, so it can alter or drop partitions of the wrong table, or create objects in the wrong catalog. CTAS creates the table in A but builds the insert info for B. Before the commit these were parse errors.",
+            "evidence": "Lines 430-435, 708-713, 733-738, 769-774, 880-885 and 1861-1867 build {databaseName, objectName} only. parseObjectIdentifier then qualifies with the current catalog (lines 2158-2160). FromClauseASTParser.g now allows 3 parts in tableName.",
+            "confidence": 0.92
+          },
+          {
+            "title": "CTE references are rewritten as real tables in expanded view text",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 574,
+            "trigger": "`CREATE VIEW v AS WITH c AS (SELECT * FROM src) SELECT * FROM c` in Hive dialect.",
+            "wrong_behavior": "aliasToCTEs is keyed by the bare CTE name (optionally prefixed with a QB id), so containsKey(\"catalog.db.c\") is always false. `c` is expanded to `catalog`.`db`.`c` in the stored view text. Querying the view then fails because that table does not exist, or reads a real table of the same name.",
+            "evidence": "Line 574 changed from containsKey(tabIdName), the name as written, to containsKey(qualifiedTableName). aliasToCTEs.put(qName, ...) is at line 739. addTableNameTranslation prefixes catalog.db to one-part names. The commit fixed the analogous lookup in getMetaData with originTableName but not this one.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Views in a non-current catalog resolve their unqualified references against the current catalog",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 1759,
+            "trigger": "Current catalog is A. `SELECT * FROM B.db.v`, where v is a Hive-created view whose expanded text is `select ... from `db`.`t``.",
+            "wrong_behavior": "`db.t` is qualified with catalog A, so the query reads A.db.t (silently wrong rows) or fails if it is missing.",
+            "evidence": "replaceViewReferenceWithDefinition reparses getExpandedQuery() with no view-catalog context. processTable qualifies with catalogManager.getCurrentCatalog() (lines 475-480). Cross-catalog queries are newly enabled by this commit.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Schema rebuilt from the unresolved schema mistypes computed columns and can throw ClassCastException",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserUtils.java",
+            "line": 1703,
+            "trigger": "Hive-dialect query on a non-Hive table with a computed column (`c AS a + 1`), or one defined through the Table API with string types or Expression-based computed columns.",
+            "wrong_behavior": "Computed columns are typed TIMESTAMP(3) in the Hive row resolver while the Calcite scan returns the real type, giving type errors or wrong coercions. UnresolvedDataType or non-SqlCallExpression definitions fail the casts.",
+            "evidence": "HiveParserUtils.java:1703 sets unresolvedType = TIMESTAMP(3) and casts (DataType) and (SqlCallExpression). CalcitePlanner uses it to build ColumnInfo. The resolved schema is already available from ContextResolvedTable.getResolvedSchema() but getCatalogBaseTable discards it.",
+            "confidence": 0.7
+          },
+          {
+            "title": "INSERT into non-Hive tables assumes partition columns are last and includes computed columns",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 866,
+            "trigger": "Generic table `(p STRING, x STRING) PARTITIONED BY (p)` and `INSERT INTO t PARTITION (p='a') SELECT v FROM s`. Similarly, a sink with a computed or virtual metadata column.",
+            "wrong_behavior": "The static value is appended at the end, so the row is (v,'a') against schema (p,x): values are swapped. Computed columns are expected as insert targets, causing column-count errors.",
+            "evidence": "insertIndex = originRexNodes.size() - numDynmPart (lines 866-867) assumes Hive's layout. The target types now come from all of destTable's schema columns in declaration order (lines 157-175).",
+            "confidence": 0.6
+          },
+          {
+            "title": "CTAS or INSERT DIRECTORY path still dereferences the Hive client `db`, which is never assigned now",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 1683,
+            "trigger": "Reaching the TOK_DIR branch with TOK_TMP_FILE on a top-level QB where qb.isCTAS() or isMaterializedView() is true and no table location is set.",
+            "wrong_behavior": "db.getDatabase throws a NullPointerException. Whether the CTAS path ever sets qb.isCTAS() in this Flink flow was not verified.",
+            "evidence": "The constructor no longer assigns db (`private Hive db;`), yet line 1683 calls db.getDatabase(destTableDb).",
+            "confidence": 0.25
+          },
+          {
+            "title": "Stored view text now embeds the session's catalog name",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserUnparseTranslator.java",
+            "line": 139,
+            "trigger": "Create a view in Hive dialect, then read it from Hive itself, or from a Flink session that registers the same metastore under a different catalog name.",
+            "wrong_behavior": "The expanded text is `catalog`.`db`.`table` (previously `db`.`table`). Hive cannot parse three-part names and another catalog name does not resolve. Whether Hive could read these views before (their schema is stored as Flink properties) was not verified.",
+            "evidence": "HiveParserUnparseTranslator.java:139-144 prefixes catalog and database. HiveCatalog/HiveTableUtil store getExpandedQuery() directly as viewExpandedText (HiveTableUtil.java:455-456).",
+            "confidence": 0.5
+          },
+          {
+            "title": "Partition columns are no longer flagged as virtual columns",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserCalcitePlanner.java",
+            "line": 840,
+            "trigger": "Star expansion inside a function, e.g. `SELECT hash(*) FROM partitioned_t`.",
+            "wrong_behavior": "Partition columns are now included in the expanded argument list where they were skipped before, changing the result.",
+            "evidence": "The old code built partition ColumnInfo with isVirtualCol=true; the new loop uses false for all columns. HiveParserTypeCheckProcFactory's TOK_ALLCOLREF branch skips columns where getIsVirtualCol().",
+            "confidence": 0.45
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "VALUES temp table lookup moved from the top QB to the local qb",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserCalcitePlanner.java",
+            "line": 804,
+            "reason": "processVirtualTable puts the data into the same qb that registers the alias (HiveParserSemanticAnalyzer.java:671), and the generated TABREF has no other alias, so alias equals table name."
+          },
+          {
+            "title": "CTAS destination schema built from an empty column list",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/parse/HiveParserDDLSemanticAnalyzer.java",
+            "line": 1064,
+            "reason": "calcitePlanner.setCtasCols(cols) shares the list, which genLogicalPlan fills before createTableSchema reads it."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 16,
+        "output_tokens": 17803,
+        "cache_read_input_tokens": 826881,
+        "cache_creation_input_tokens": 125620,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 16,
+            "outputTokens": 17803,
+            "cacheReadInputTokens": 826881,
+            "cacheCreationInputTokens": 125620,
+            "webSearchRequests": 0,
+            "costUSD": 0.7632301,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8104,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 125620,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7632301,
+        "estimated_cost_usd": null,
+        "duration_s": 112.14
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "concerns": [
+          {
+            "title": "INSERT OVERWRITE silently becomes append when the qualified table name has any uppercase letter",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 319,
+            "trigger": "`INSERT OVERWRITE TABLE MyTbl SELECT ...`, or any insert overwrite while the current catalog or database name contains uppercase (for example a catalog registered as `myHive`).",
+            "wrong_behavior": "The overwrite keys are lowercased but `tableName` is not, so `contains` returns false and overwrite=false. New rows are appended to the old data, giving duplicated data with no error.",
+            "evidence": "HiveParserDMLHelper.java:315-319 lowercases only the key set. tableName is ts.tableIdentifier.asSummaryString(), stored by setDestForAlias (HiveParserSemanticAnalyzer around 1624-1640). ObjectIdentifier.asSummaryString joins the parts as typed, and unescapeIdentifier only strips backticks. The old code used destTable.getDbName()+\".\"+getTableName() from the metastore, which is lowercased.",
+            "confidence": 0.92
+          },
+          {
+            "title": "CTE references are now rewritten to catalog.db.name in view definitions",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 574,
+            "trigger": "Hive dialect: `CREATE VIEW v AS WITH q AS (SELECT * FROM src) SELECT * FROM q`, then `SELECT * FROM v`.",
+            "wrong_behavior": "The `q` reference is treated as a real table and translated to `cat`.`db`.`q` in the persisted expanded query. Querying the view then fails with table not found, because the CTE lookup uses the 3-part origin name. If a real table q exists, the view silently reads it instead.",
+            "evidence": "aliasToCTEs is keyed by the unqualified CTE name, optionally prefixed by the QB id (HiveParserSemanticAnalyzer.java:735-739). The check at :574 now passes qualifiedTableName (cat.db.q), which never matches. The old code passed the user-typed tabIdName. addTableNameTranslation expands a one-part name to catalog.db.name. getMetaData looks up CTEs by originTabName.",
+            "confidence": 0.82
+          },
+          {
+            "title": "Explicit catalog in DDL table names is discarded, so the statement hits the current catalog",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/parse/HiveParserDDLSemanticAnalyzer.java",
+            "line": 884,
+            "trigger": "Current catalog is hive. Run `CREATE TABLE other.db.t ...`, `ALTER TABLE other.db.t SET TBLPROPERTIES(...)`, a partition drop, or CTAS into other.db.t. The grammar now accepts 3-part names.",
+            "wrong_behavior": "The operation creates or alters db.t in the current catalog, possibly modifying an unrelated same-named table. CTAS creates the table in the current catalog but points the insert at other.db.t, leaving a stray table or failing.",
+            "evidence": "convertAlterTable (:430-435), convertShowCreateTable, convertAlterView, convertCreateView, convertCreateTable (:880-885) and convertAlterTableRename (:1861-1867) keep only {database, object} and later re-qualify with the current catalog. createInsertOperationInfo gets the full tableIdentifier (:1080) while CreateTableOperation gets dbDotTab (:1087). These were a parse error before the grammar change.",
+            "confidence": 0.82
+          },
+          {
+            "title": "Static partition on a non-Hive table with uppercase partition column fails or is lost",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java",
+            "line": 2018,
+            "trigger": "An in-memory or other-catalog table partitioned by `P1`; `INSERT INTO cat.db.t PARTITION (P1=1) SELECT ...`.",
+            "wrong_behavior": "The lowercased spec key p1 is not found among the declared partition keys, so expectedType is null and planning throws an NPE. With type check off, partSpec.put(P1, tmpPartSpec.get(P1)) yields a null static partition value.",
+            "evidence": "HiveParserBaseSemanticAnalyzer.java:2013-2018 lowercases astKeyName while partColsTypes keys are the declared names. The TableSpec constructor lowercases colName before tmpPartSpec.put, then reads it back using the declared name.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Unknown partition column names are no longer rejected",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java",
+            "line": 2178,
+            "trigger": "Table partitioned by p: `INSERT OVERWRITE TABLE t PARTITION (typo) SELECT x, p FROM src`, a dynamic-only spec with a wrong name. The same applies to a static spec when hive.typecheck.on.insert=false.",
+            "wrong_behavior": "The wrong name is silently dropped and partSpec is rebuilt from the table's keys, with null for the missing ones. The write proceeds instead of failing; a static typo with type check on gives an NPE instead of a clear error.",
+            "evidence": "The old validatePartSpec called tbl.validatePartColumnNames(partSpec, false), which is removed. The new loop copies only the table's partition keys into partSpec, so the later size and order checks cannot see unknown names. validatePartColumnType returns early when all columns are dynamic (:1990).",
+            "confidence": 0.75
+          },
+          {
+            "title": "Views persisted with catalog-qualified or catalog-less names resolve differently",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserUnparseTranslator.java",
+            "line": 255,
+            "trigger": "Create a view in Hive dialect over `t`, then read it from Hive itself or from a Flink session that registers the HiveCatalog under another name.",
+            "wrong_behavior": "The stored expanded query contains `cat`.`db`.`t`, which only resolves where a catalog of that name exists. Previously it was `db`.`t`. Two-part references conversely stay catalog-less and bind to whatever catalog is current at read time.",
+            "evidence": "HiveParserUnparseTranslator.addTableNameTranslation prefixes currentCatalog for one-part names and leaves two-part names unqualified. The expanded text is stored in the catalog by convertCreateView.",
+            "confidence": 0.55
+          }
+        ],
+        "coverage": [
+          {
+            "location": "HiveParser.convertASTNodeToOperation / createCalcitePlanner / analyzeCreateView",
+            "checked": "Planner and analyzer are still created per statement; no new shared state across statements or multi-insert passes."
+          },
+          {
+            "location": "HiveParserCalcitePlanner constructor and genTableLogicalPlan",
+            "checked": "VALUES data now read from the current QB by alias; metadata lookup per alias. No lifetime issue beyond the pre-existing CTE/multi-insert re-analysis."
+          },
+          {
+            "location": "HiveParserCalcitePlanner subquery getMetaData(subQB,false)",
+            "checked": "Same behaviour as the removed one-argument overload."
+          },
+          {
+            "location": "HiveParserDMLHelper.createInsertOperationInfo / createInsertOperation",
+            "checked": "Static and dynamic partition spec assembly, overwrite flag (bug), identifier parsing."
+          },
+          {
+            "location": "HiveParserDMLHelper insert-directory, static-part and dest-schema helpers",
+            "checked": "Partition counts come from the CatalogTable; no state retained."
+          },
+          {
+            "location": "HiveParserQBMetaData (new)",
+            "checked": "Per-QB maps, single-threaded; alias lowercasing on reads matches writers."
+          },
+          {
+            "location": "HiveParserUtils.fromUnresolvedSchema",
+            "checked": "Pure conversion with no shared state."
+          },
+          {
+            "location": "BaseSemanticAnalyzer name helpers, constraint classes, genValues",
+            "checked": "Stateless. serialVersionUID changes are on planner-only objects with no persisted form found."
+          },
+          {
+            "location": "BaseSemanticAnalyzer.validatePartColumnType / TableSpec",
+            "checked": "Partition name validation and case handling (bugs); partSpec default empty map is handled by callers."
+          },
+          {
+            "location": "HiveParserQB setTabAlias / rewriteViewToSubq / getValuesTableToData",
+            "checked": "Both alias maps are updated together on view rewrite."
+          },
+          {
+            "location": "SemanticAnalyzer constructor / reset",
+            "checked": "Hive db is no longer assigned; its only use is in an unreachable CTAS branch."
+          },
+          {
+            "location": "SemanticAnalyzer processTable / processValuesTable",
+            "checked": "CTE check (bug); temp table now in QB memory, with no temp directory or metastore table left to release."
+          },
+          {
+            "location": "SemanticAnalyzer doPhase1 insert paths and getMetaData",
+            "checked": "CTE and view cycle tracking, IF NOT EXISTS partition lookup, destination metadata."
+          },
+          {
+            "location": "HiveParserUnparseTranslator.addTableNameTranslation",
+            "checked": "Effect on persisted view text."
+          },
+          {
+            "location": "FromClauseASTParser.g",
+            "checked": "Three-part names now reach DDL paths that drop the catalog."
+          },
+          {
+            "location": "HiveParserDDLSemanticAnalyzer changes",
+            "checked": "Catalog handling and CTAS two-step create and insert."
+          },
+          {
+            "location": "HiveParserLoadSemanticAnalyzer",
+            "checked": "Catalog and Hive-table guards run before the metastore lookup; partition format lookup is equivalent to the old partHandle."
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "NPE from the never-assigned Hive db field in the semantic analyzer",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 1683,
+            "reason": "The only use is inside `if (qb.isCTAS() || qb.isMaterializedView())`, and both methods return false unconditionally (HiveParserQB.java:259-261, 330-332)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 26,
+        "output_tokens": 16043,
+        "cache_read_input_tokens": 1309654,
+        "cache_creation_input_tokens": 119475,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 26,
+            "outputTokens": 16043,
+            "cacheReadInputTokens": 1309654,
+            "cacheCreationInputTokens": 119475,
+            "webSearchRequests": 0,
+            "costUSD": 0.7693474,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 8082,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 119475,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.7693474,
+        "estimated_cost_usd": null,
+        "duration_s": 110.02
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "HiveParser.processCmd / createCalcitePlanner / analyzeCreateView / analyzeSql",
+            "checked": "Constructor arguments and removed hiveShim; wiring is consistent."
+          },
+          {
+            "location": "HiveParserCalcitePlanner constructor",
+            "checked": "Passes catalogManager to the semantic analyzer; fine."
+          },
+          {
+            "location": "HiveParserCalcitePlanner.genTableLogicalPlan",
+            "checked": "VALUES lookup by alias, schema-to-ColumnInfo conversion, identifier parsing; problems with computed columns and UnresolvedDataType."
+          },
+          {
+            "location": "HiveParserCalcitePlanner subquery getMetaData",
+            "checked": "false matches the removed one-argument overload."
+          },
+          {
+            "location": "HiveParserDMLHelper.createInsertOperationInfo",
+            "checked": "Target types come from all schema columns, including computed and metadata ones; identifier is passed through."
+          },
+          {
+            "location": "HiveParserDMLHelper.createInsertOperation / createInsertIntoDirectoryOperation",
+            "checked": "Static partition spec and overwrite detection; case mismatch found."
+          },
+          {
+            "location": "HiveParserDMLHelper.replaceDistForStaticParts / handleDestSchema / *ProjectForStaticPart / addExtraRexNodeForStaticPart",
+            "checked": "Static values are inserted assuming partition columns are last."
+          },
+          {
+            "location": "HiveParserQBMetaData (all methods)",
+            "checked": "Compared alias casing and dest type constants with Hive's QBMetaData; consistent."
+          },
+          {
+            "location": "HiveParserUtils.fromUnresolvedSchema",
+            "checked": "Casts and the placeholder type for computed columns."
+          },
+          {
+            "location": "HiveParserBaseSemanticAnalyzer processNotNull / processPrimaryKeys / PrimaryKey / NotNullConstraint / PKInfo",
+            "checked": "Only the unused db and table fields were removed."
+          },
+          {
+            "location": "getDotName / getObjectIdentifier / parseCompoundName / getQualifiedTableName",
+            "checked": "1, 2 and 3 part names; case is preserved."
+          },
+          {
+            "location": "getUnescapedUnqualifiedTableName / getUnescapedName overloads / getUnescapedOriginTableName / findSimpleTableName",
+            "checked": "Last-child selection and 3-part handling. The unchanged 2-arg overload was not traced to every caller."
+          },
+          {
+            "location": "genValues / validatePartColumnType / errorPartSpec / getCatalogBaseTable",
+            "checked": "STRING conversion; unknown partition column path."
+          },
+          {
+            "location": "TableSpec constructor and toString",
+            "checked": "Partition handling and the removed validatePartColumnNames call."
+          },
+          {
+            "location": "HiveParserQB setTabAlias / getOriginTabNameForAlias / rewriteViewToSubq / getSkewedColumnNames / getters",
+            "checked": "Alias map consistency and lowercasing."
+          },
+          {
+            "location": "HiveParserQBParseInfo.isInsertIntoTable",
+            "checked": "Lowercased on both put and lookup."
+          },
+          {
+            "location": "SemanticAnalyzer constructor / reset",
+            "checked": "db field is never assigned; its only use is unreachable."
+          },
+          {
+            "location": "SemanticAnalyzer.processTable",
+            "checked": "Lowercasing of the qualified name and the CTE key check."
+          },
+          {
+            "location": "SemanticAnalyzer.processValuesTable",
+            "checked": "Temp table key matches the object name used in lookup."
+          },
+          {
+            "location": "SemanticAnalyzer.doPhase1 (insert into, analyze, if not exists, overwrite, column list)",
+            "checked": "Name keys, getPartition Optional, partition column filtering."
+          },
+          {
+            "location": "processCTE/gatherCTEReferences and getMetaData (QB, QBExpr)",
+            "checked": "Origin name is used for CTEs; view cycle keys; non-table handling."
+          },
+          {
+            "location": "getMetaData destination (TOK_TAB, TMP_FILE)",
+            "checked": "Dest registration and overwrite keys; isCTAS() returns false."
+          },
+          {
+            "location": "replaceViewReferenceWithDefinition / getCatalogBaseTable / getCatalogTable",
+            "checked": "Null handling and temp table lookup."
+          },
+          {
+            "location": "HiveParserUnparseTranslator.addTableNameTranslation",
+            "checked": "1-part names now expand to three parts."
+          },
+          {
+            "location": "FromClauseASTParser.g tableName / viewName",
+            "checked": "1 to 3 part alternatives with predicates."
+          },
+          {
+            "location": "DDL convertAlterTable / ShowCreateTable / AlterView / CreateView / CreateTable / AlterTableRename",
+            "checked": "All rebuild names without the catalog."
+          },
+          {
+            "location": "DDL CTAS, AlterDatabase*, DropTable, DescribeTable, ShowPartitions",
+            "checked": "Schema construction, throws clauses, 3-part handling."
+          },
+          {
+            "location": "HiveParserLoadSemanticAnalyzer.convertToOperation / ensureFileFormatsMatch",
+            "checked": "Table refetch, partition fallback, catalog check."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "INSERT OVERWRITE silently becomes append when the name has any uppercase letter",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 315,
+            "trigger": "INSERT OVERWRITE TABLE Foo SELECT ..., or any overwrite when the current catalog or database name has an uppercase letter (e.g. catalog myHive).",
+            "wrong_behavior": "overwrite=false, so data is appended and duplicated instead of replaced. This applies to plain and static-partition inserts.",
+            "evidence": "DMLHelper:315-319 lowercases the getInsertOverwriteTables() keys, then calls contains(tableName). tableName is ts.tableIdentifier.asSummaryString() (SemanticAnalyzer setDestForAlias), which keeps the case: unescapeIdentifier (BaseSemanticAnalyzer:496-503) does not lowercase and asSummaryString is a plain join. The old code compared Hive metastore names (destTable.getDbName()+\".\"+getTableName()), which are lowercase.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Source table names, including the catalog, are lowercased before lookup",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 475,
+            "trigger": "Current catalog 'myHive' (any SELECT), or a case-sensitive catalog such as GenericInMemoryCatalog with table 'MyTable' or database 'MyDb'.",
+            "wrong_behavior": "The lookup asks for myhive.db.t or mytable, which does not exist, so the query fails with an invalid table error. Uppercase current database names also break the database equality check used for CTE shadowing at line 1525.",
+            "evidence": "processTable applies .toLowerCase() to the whole catalog.db.table string. getMetaData then does parseCompoundName and catalogManager.getTable, and CatalogManager.catalogs is a map keyed by the exact catalog name. The old code lowercased only db.table and used getCurrentCatalog() verbatim in the Calcite lookup.",
+            "confidence": 0.9
+          },
+          {
+            "title": "DDL silently drops an explicit catalog from 3-part names",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/parse/HiveParserDDLSemanticAnalyzer.java",
+            "line": 434,
+            "trigger": "With current catalog A: ALTER TABLE B.db.t DROP PARTITION (...), ALTER TABLE B.db.t SET TBLPROPERTIES, CREATE TABLE B.db.t, CREATE VIEW B.db.v, ALTER VIEW, SHOW CREATE TABLE, or RENAME TO B.db.t2.",
+            "wrong_behavior": "The statement acts on A.db.t: it can drop partitions or alter the wrong table, or create the object in the wrong catalog. For CTAS, the table is created in A while the insert sink is B.db.t (line 1080 passes the 3-part tableIdentifier).",
+            "evidence": "Each of these sites builds new String[]{databaseName, objectName} and re-qualifies it with parseObjectIdentifier, which uses the current catalog (lines 434, 713, 737, 773, 884, 1865). The grammar now accepts 3 parts (FromClauseASTParser.g tableName); before this commit they were parse errors.",
+            "confidence": 0.92
+          },
+          {
+            "title": "CTE references are rewritten to catalog.db.name in stored view text",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 574,
+            "trigger": "CREATE VIEW v AS WITH c AS (SELECT * FROM t) SELECT * FROM c",
+            "wrong_behavior": "The expanded query stores `cat`.`db`.`c`. Reading v then does not match CTE c (the origin name is cat.db.c), so it fails with table not found or reads a real table named c.",
+            "evidence": "aliasToCTEs is keyed by the bare CTE alias, but containsKey(qualifiedTableName) now gets 'cat.db.c', so it is always false and addTableNameTranslation runs. The old key was the unqualified tabIdName. getMetaData finds CTEs by originTabName (line 1520).",
+            "confidence": 0.88
+          },
+          {
+            "title": "Computed columns of non-Hive tables are typed as TIMESTAMP(3)",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserUtils.java",
+            "line": 1706,
+            "trigger": "Hive dialect SELECT from a table with `b AS a + 1` (INT), or INSERT INTO a table with computed or virtual metadata columns.",
+            "wrong_behavior": "The Hive row resolver types b as timestamp while the Calcite scan says INT, causing wrong casts, type errors or assertion failures. Inserts expect values for computed and virtual columns, so valid inserts fail on column count.",
+            "evidence": "fromUnresolvedSchema uses the placeholder unresolvedType=TIMESTAMP(3) for every UnresolvedComputedColumn. CalcitePlanner:829-845 builds ColumnInfo types from it, and DMLHelper:157-175 builds sink target columns from all field names.",
+            "confidence": 0.82
+          },
+          {
+            "title": "fromUnresolvedSchema casts can throw ClassCastException",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserUtils.java",
+            "line": 1717,
+            "trigger": "A table registered through the Table API with Schema.newBuilder().column(\"a\", \"STRING\"), or with a computed column or watermark given as a non-SqlCallExpression such as $(\"a\").plus(1), then queried in Hive dialect.",
+            "wrong_behavior": "ClassCastException: UnresolvedDataType is not a DataType, and the expression is not a SqlCallExpression.",
+            "evidence": "The casts (DataType) c.getDataType() and (SqlCallExpression) c.getExpression() are applied to CatalogTable.getUnresolvedSchema(), which for a resolved table returns the user's original unresolved schema. The resolved schema was available but not used.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Static partition insert assumes partition columns are last",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 866,
+            "trigger": "A generic (non-Hive) partitioned table t(p STRING, a STRING) PARTITIONED BY (p): INSERT INTO t PARTITION (p='x') SELECT a FROM s.",
+            "wrong_behavior": "The projection is (a, 'x') but the target order is (p, a), so values are written into the wrong columns (p=a, a='x') or type conversion fails.",
+            "evidence": "addExtraRexNodeForStaticPart inserts at size - numDynmPart, while createInsertOperationInfo and handleDestSchema now take the order from the catalog schema, where non-Hive tables may declare partition columns anywhere.",
+            "confidence": 0.7
+          },
+          {
+            "title": "Unknown partition column in a PARTITION clause now throws NPE",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java",
+            "line": 2018,
+            "trigger": "INSERT INTO t PARTITION (typo='1') SELECT ..., or a mixed-case partition key on a non-Hive table (the spec key is lowercased, the catalog key is not).",
+            "wrong_behavior": "partColsTypes.get returns null and getStandardJavaObjectInspectorFromTypeInfo(null) throws NullPointerException instead of a semantic error. For mixed-case keys a valid statement fails.",
+            "evidence": "The removed validatePartSpec called tbl.validatePartColumnNames before type validation. TableSpec now calls only validatePartColumnType, and errorPartSpec runs afterwards.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Views created through Hive dialect now store 3-part table names in the metastore",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserUnparseTranslator.java",
+            "line": 140,
+            "trigger": "CREATE VIEW v AS SELECT * FROM t (unqualified t) in Flink Hive dialect, then querying v from Hive, Spark, or a Flink session that registers the metastore under another catalog name.",
+            "wrong_behavior": "The expanded text contains `flinkCatalog`.`db`.`t`, which Hive cannot parse and other sessions cannot resolve, so the view is unreadable there.",
+            "evidence": "The one-child branch now prefixes currentCatalog; before it wrote `db`.`t`. This expanded text is persisted as the view's expanded query.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "NPE on the never-assigned Hive db field in CTAS destination handling",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 1683,
+            "reason": "The branch requires qb.isCTAS() or qb.isMaterializedView(), and both return false unconditionally (HiveParserQB.java:259-261 and 330-332)."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 22002,
+        "cache_read_input_tokens": 857452,
+        "cache_creation_input_tokens": 132148,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 22002,
+            "cacheReadInputTokens": 857452,
+            "cacheCreationInputTokens": 132148,
+            "webSearchRequests": 0,
+            "costUSD": 0.8343932000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 11396,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 132148,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.8343932000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 140.223
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "processTable lowercases the complete catalog.db.table string, and CatalogManager.getPermanentTable looks up catalogs.get(name) with exact case. The old code used getCurrentCatalog() verbatim."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "The overwrite keys are lowercased but tableName is asSummaryString() with the typed case. unescapeIdentifier does not lowercase, so contains() is false and overwrite=false is passed to the sink."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C3",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "The grammar now accepts three parts, but each DDL converter keeps only {database, object} and parseObjectIdentifier qualifies it with the current catalog. Only DESCRIBE rejects three-part names."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C2",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "aliasToCTEs is keyed by the bare CTE alias, while the check now passes catalog.db.name. The CTE reference is therefore always expanded into the stored view text, and findCTEFromName cannot match it on read."
+          },
+          {
+            "ids": [
+              "contracts-C5"
+            ],
+            "decision": "report",
+            "reason": "replaceViewReferenceWithDefinition reparses the expanded text without the view's catalog, processTable fills in the session catalog, and addTableNameTranslation leaves db.t without a catalog. Cross-catalog view reads are new in this commit."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C5",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "ContextResolvedTable.getTable() returns the origin, so its unresolved schema reaches fromUnresolvedSchema. That method types computed columns as TIMESTAMP(3) and blindly casts to DataType and SqlCallExpression. The insert-target part of statements-C5 is reported separately."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "addExtraRexNodeForStaticPart places static values by assuming partition columns are last, while target types and the sink schema use declaration order and are matched by position. The computed-column part is reported as its own finding."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "contracts-D1",
+              "contracts-D2",
+              "runtime-D1",
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The db dereference is only reachable if qb.isCTAS() or qb.isMaterializedView() is true, and both return false unconditionally in HiveParserQB. The VALUES data is stored in the same QB that registers the alias, and the CTAS column list is shared with the planner and filled before it is read."
+          },
+          {
+            "ids": [
+              "contracts-C9",
+              "runtime-C6",
+              "statements-C9"
+            ],
+            "decision": "drop",
+            "reason": "HiveTableUtil.instantiateHiveTable (lines 399-401) documents that views created by Flink cannot be used in Hive and that this is accepted. Storing the catalog name in the expanded text is a deliberate absolute reference. The catalog-less two-part case is covered by the contracts-C5 finding."
+          },
+          {
+            "ids": [
+              "contracts-C10"
+            ],
+            "decision": "report",
+            "reason": "The old code created partition ColumnInfo with isVirtualCol=true. HiveParserTypeCheckProcFactory still skips virtual columns for f(*) at line 1553, so partition columns now become function arguments."
+          },
+          {
+            "ids": [
+              "runtime-C4"
+            ],
+            "decision": "report",
+            "reason": "The spec keys are lowercased, but partColsTypes and the partSpec rebuild use the declared partition key names. A mixed-case key in a non-Hive catalog can never match."
+          },
+          {
+            "ids": [
+              "runtime-C5",
+              "statements-C8"
+            ],
+            "decision": "report",
+            "reason": "The validatePartColumnNames call was removed and partSpec is rebuilt from the table's own keys, so the later errorPartSpec checks cannot see unknown names. The mixed-case part of statements-C8 is covered by the runtime-C4 finding."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "INSERT OVERWRITE silently appends when the qualified table name contains an uppercase letter",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 319,
+            "failure": "Run `INSERT OVERWRITE TABLE Dest SELECT ...`, or any INSERT OVERWRITE while the current catalog is named e.g. `myHive`. The keys of getInsertOverwriteTables() are lowercased, but `tableName` is ObjectIdentifier.asSummaryString(), which keeps the case as typed. `contains` returns false and the sink is created with overwrite=false. The old rows stay and the new rows are appended, with no error; the old code compared against lowercase metastore names.",
+            "fix": "Compare with `.contains(tableName.toLowerCase())`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Lowercasing the catalog name breaks every table read in a catalog with uppercase letters",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 480,
+            "failure": "Register the HiveCatalog as `myHive` and run `SELECT * FROM t` in Hive dialect. processTable lowercases the whole `catalog.db.table` string, so getMetaData looks up catalog `myhive`. CatalogManager finds catalogs by exact name, so the query fails with an invalid table error, although it worked before this commit. Mixed-case databases or tables in case-sensitive catalogs such as GenericInMemoryCatalog cannot be read either.",
+            "fix": "Do not lowercase the qualified name. Keep the case of catalog, database and table for the catalog lookup (HiveCatalog is case-insensitive itself), and lowercase only the keys used for alias and CTE matching."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "DDL on a three-part name drops the catalog and acts on the current catalog",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/parse/HiveParserDDLSemanticAnalyzer.java",
+            "line": 434,
+            "failure": "With current catalog A, run `ALTER TABLE B.db.t DROP PARTITION (...)`, which the grammar now accepts. convertAlterTable keeps only {database, object} and parseObjectIdentifier qualifies it with A, so partitions of A.db.t are dropped. SHOW CREATE TABLE, ALTER VIEW, CREATE VIEW, CREATE TABLE and RENAME TO have the same pattern. CTAS into B.db.t creates the table in A but points the insert at B.db.t.",
+            "fix": "Pass the resolved ObjectIdentifier through these converters instead of the two-element array. Until that is done, throw a ValidationException when the catalog differs from the current one, as DESCRIBE does for three-part names."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "CTE references in a view definition are stored as catalog.db.cte, so the view cannot be read",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 574,
+            "failure": "Run `CREATE VIEW v AS WITH c AS (SELECT * FROM src) SELECT * FROM c` in Hive dialect. aliasToCTEs is keyed by the bare name `c`, but the check now passes `catalog.db.c`, so it never matches and the reference is rewritten to `catalog`.`db`.`c` in the stored expanded query. Reading `v` then looks for a CTE named `catalog.db.c`, finds none and fails with an invalid table error. If a real table `c` exists, the view silently reads that table instead.",
+            "fix": "Check the name as written: `aliasToCTEs.containsKey(originTableName.toLowerCase())`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Static partition values go into the wrong columns when partition columns are not declared last",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 866,
+            "failure": "Take a non-Hive table `t(p STRING, a STRING) PARTITIONED BY (p)` and run `INSERT INTO t PARTITION (p='x') SELECT a FROM s`. addExtraRexNodeForStaticPart appends the static value after the query columns, which assumes Hive's layout, and produces (a, 'x'). The target types and the sink schema use the declaration order (p, a) and are matched by position. The values are silently swapped, or conversion fails when the types differ.",
+            "fix": "Insert each static partition value at the index of its column in the destination table schema instead of at `size - numDynmPart`."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Column types come from the unresolved schema: computed columns become TIMESTAMP(3) and string-typed columns throw ClassCastException",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserUtils.java",
+            "line": 1706,
+            "failure": "Query a non-Hive table with a computed column such as `b AS a + 1` in Hive dialect. fromUnresolvedSchema types `b` as TIMESTAMP(3), and genTableLogicalPlan puts that type in the row resolver while the Calcite scan returns INT, so expressions on `b` are resolved against the wrong type. Tables defined through the Table API with `column(\"a\", \"STRING\")` or with non-SQL expressions for computed columns or watermarks fail with a ClassCastException, because the method casts to DataType and SqlCallExpression.",
+            "fix": "Use the ResolvedSchema that CatalogManager.getTable() already provides (ContextResolvedTable.getResolvedSchema()) for column names and types, instead of rebuilding a TableSchema from the unresolved schema."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "INSERT into a table with computed or virtual metadata columns always fails",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserDMLHelper.java",
+            "line": 160,
+            "failure": "Run a Hive dialect INSERT into a non-Hive table `t(a INT, b AS a + 1)`. createInsertOperationInfo adds every schema column to the target columns, including `b`. `INSERT INTO t SELECT x FROM s` then fails the bare `checkState(fields.size() == targetCalcTypes.size())` in isTypeConversionNeeded. Supplying a value for `b` fails later in DynamicSinkUtils, which expects only persisted columns, so no form of the statement works.",
+            "fix": "Build the target columns here, and `naturalSchema` in handleDestSchema, only from persisted columns (skip computed and virtual metadata columns)."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Views in another catalog resolve their tables against the session's current catalog",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserSemanticAnalyzer.java",
+            "line": 1774,
+            "failure": "Create `v` in catalog B in Hive dialect as `SELECT * FROM db.t`; the stored text is `db`.`t` because addTableNameTranslation adds no catalog to two-part names. With current catalog A, run `SELECT * FROM B.db.v`, which this commit newly allows. replaceViewReferenceWithDefinition reparses the text without the view's catalog, and processTable qualifies it with A. The query silently reads A.db.t, or fails if that table does not exist.",
+            "fix": "While expanding a view, qualify incomplete table names with the view's own catalog and database, and also add the catalog to two-part names in addTableNameTranslation."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Static partition insert fails for partition columns with uppercase letters",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java",
+            "line": 2018,
+            "failure": "Take a table in a case-sensitive catalog partitioned by `P1` and run `INSERT INTO cat.db.t PARTITION (P1=1) SELECT ...`. The key from the statement is lowercased to `p1`, but partColsTypes uses the declared name `P1`. The lookup returns null and the valid statement fails with a NullPointerException. With hive.typecheck.on.insert=false, TableSpec reads `tmpPartSpec.get(\"P1\")` and gets a null partition value instead.",
+            "fix": "Map each spec key case-insensitively to the declared partition key name before validating types and building partSpec."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Unknown partition column names are no longer rejected",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/copy/HiveParserBaseSemanticAnalyzer.java",
+            "line": 2173,
+            "failure": "The commit removed the validatePartColumnNames call that ran before the type check. For a table partitioned by p1 and p2, `INSERT OVERWRITE TABLE t PARTITION (p1='a', typo) SELECT ...` now ignores `typo`, because partSpec is rebuilt from the table's own keys and the later errorPartSpec checks cannot see it. The write proceeds as if `p2` had been given. A static typo such as `PARTITION (typo='1')` ends in a NullPointerException instead of a semantic error.",
+            "fix": "Before validatePartColumnType, check that every key in tmpPartSpec is a partition key of the table and call errorPartSpec otherwise."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Functions called with `*` now also receive the partition columns",
+            "file": "flink-connectors/flink-connector-hive/src/main/java/org/apache/flink/table/planner/delegation/hive/HiveParserCalcitePlanner.java",
+            "line": 842,
+            "failure": "Run `SELECT hash(*) FROM t` on a partitioned Hive table. The old code created the ColumnInfo of partition columns with isVirtualCol=true, and the new loop passes false for every column. HiveParserTypeCheckProcFactory skips only virtual columns when it expands `f(*)`, so partition columns are now passed as arguments. The function returns a different result than before, without any error.",
+            "fix": "Pass `catalogTable.getPartitionKeys().contains(fieldName)` as the isVirtualCol argument of ColumnInfo."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 15605,
+        "cache_read_input_tokens": 779012,
+        "cache_creation_input_tokens": 148078,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 16048,
+            "cacheReadInputTokens": 779012,
+            "cacheCreationInputTokens": 148078,
+            "webSearchRequests": 0,
+            "costUSD": 1.6614424,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6346,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 148078,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.6614424,
+        "estimated_cost_usd": null,
+        "duration_s": 306.11
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T15:16:20.037503+00:00"
+}

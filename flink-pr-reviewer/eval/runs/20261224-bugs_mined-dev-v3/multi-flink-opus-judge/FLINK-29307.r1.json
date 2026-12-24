@@ -1,0 +1,837 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-29307",
+  "subsystem": "checkpoint",
+  "split": "dev",
+  "introducing_sha": "355184d69a8519d29937725c8d85e8465d7e3a90",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] Unaligned-mode savepoint deferred by the min pause is never woken up, so stop/cancel-with-savepoint hangs\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java:156`\n\n- **Failure:** With unaligned checkpoints and minPauseBetweenCheckpoints > 0, a user runs stop-with-savepoint or cancel-with-savepoint less than the pause after a checkpoint completed. SchedulerBase first calls stopCheckpointScheduler(), which cancels the periodic timer, and then triggers a savepoint that is now non-forced. onTooEarly() returns empty for this non-forced, non-periodic head without scheduling a retry, and no pending checkpoint exists whose completion or timeout would call executeQueuedRequest(). The savepoint future never completes, the job does not stop, and periodic checkpointing stays off; with the timer still running, a plain savepoint waits for the next periodic tick.\n- **Fix:** In onTooEarly(), either run non-periodic requests immediately, as forced savepoints did before, or schedule a one-shot executeQueuedRequest on the timer after nextTriggerDelayMillis. Do not reuse rescheduleTrigger for this, because it would restart the periodic trigger after the scheduler was stopped.\n\n## 2. [MAJOR] Periodic requests pile up in the queue at the concurrency limit and later run back to back\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java:133`\n\n- **Failure:** When a checkpoint takes longer than the interval (e.g. under backpressure) and maxConcurrentCheckpoints is reached, every timer tick adds another periodic request. This branch leaves them queued, up to 1000, and the timer is no longer suspended. With min pause 0, each completion immediately starts the next stale request, so checkpoints run back to back and ignore the configured interval long after the slowdown ends. The commit message says a periodic request that can't be executed now is ignored.\n- **Fix:** Keep at most one periodic request in the queue: when a new periodic request arrives and one is already queued, complete the new one exceptionally (e.g. TOO_MANY_CONCURRENT_CHECKPOINTS) instead of adding it. Adjust testSavepointScheduledInUnalignedMode, which asserts the pile-up.\n\n## 3. [MAJOR] Queued request can start with a stale completion time and skip the minimum pause\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java:1022`\n\n- **Failure:** An ack on an IO thread completes a checkpoint while a request is queued and minPauseBetweenCheckpoints > 0. The finally block submits executeQueuedRequest to the timer before lastCheckpointCompletionRelativeTime is updated at line 1032. The timer thread reads that non-volatile field as a method argument (line 797) before it blocks on the lock inside the decider, so it can pass the previous checkpoint's completion time. Once the lock is released, the decider sees the pause as elapsed and starts the next checkpoint immediately.\n- **Fix:** Read lastCheckpointCompletionRelativeTime under the lock, for example by wrapping the decider calls in executeQueuedRequest() and triggerCheckpoint() in synchronized (lock), or by passing a supplier that the decider evaluates inside its synchronized block.\n\n## 4. [MINOR] Deprecated public constructor silently ignores isUnalignedCheckpoint\n`flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java:88`\n\n- **Failure:** A caller of the retained 9-argument public constructor passes isUnalignedCheckpoint=true. The constructor delegates with a literal false and never uses the parameter, so isUnalignedCheckpointsEnabled() returns false. The coordinator then sends aligned checkpoint options and forces savepoints, and the new maxConcurrentCheckpoints check is bypassed. Production code now uses the builder, so only remaining direct callers are affected.\n- **Fix:** Pass isUnalignedCheckpoint instead of false as the last argument of the this(...) call.\n\n## 5. [MINOR] Time-in-queue is computed with the operands reversed, so the log never fires\n`flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java:203`\n\n- **Failure:** logInQueueTime computes request.timestamp - currentTimeMillis(). The timestamp is taken when the request is created, so the result is zero or negative for any request that waited. It never exceeds LOG_TIME_IN_QUEUE_THRESHOLD_MS, so the message about delayed savepoints or checkpoints is never logged.\n- **Fix:** Compute currentTimeMillis() - request.timestamp.",
+  "review_usage": {
+    "input_tokens": 32,
+    "output_tokens": 44530,
+    "cache_read_input_tokens": 1297484,
+    "cache_creation_input_tokens": 420257,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 26,
+        "outputTokens": 37864,
+        "cacheReadInputTokens": 1087297,
+        "cacheCreationInputTokens": 325387,
+        "webSearchRequests": 0,
+        "costUSD": 1.7889697,
+        "thinkingTokens": 20106,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 325387
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 6,
+        "outputTokens": 6666,
+        "cacheReadInputTokens": 210187,
+        "cacheCreationInputTokens": 94870,
+        "webSearchRequests": 0,
+        "costUSD": 0.9343414,
+        "thinkingTokens": 2070,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 94870
+      }
+    },
+    "reported_cost_usd": 2.7233111,
+    "estimated_cost_usd": null,
+    "duration_s": 135.149
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "logInQueueTime computes request.timestamp - currentTimeMillis(). The timestamp is taken when the request is created, so the result is zero or negative for any request that waited.",
+    "reasoning": "Finding 5 identifies the exact ground-truth bug: the reversed operands in CheckpointRequestDecider.logInQueueTime, which mean the threshold is never exceeded and the message is never logged. It also gives the correct fix.\n\nThere are five findings in total. None is clearly pedantic or stylistic. Findings 1 to 4 each describe a concrete failure scenario, though their validity cannot be verified from the text alone. Finding 2, periodic requests piling up in the queue, is the most debatable, since it may be intended behaviour: the review itself notes that an existing test asserts the pile-up. It is counted as likely noise.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 444,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2893,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 444,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2893,
+          "webSearchRequests": 0,
+          "costUSD": 0.0162941,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2893,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0162941,
+      "estimated_cost_usd": null,
+      "duration_s": 3.251
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "7991fbd8d82b",
+  "scoring_hash": "34c5d69721ae",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointCoordinator fields and constructor",
+            "checked": "Wiring of the decider arguments; old maxConcurrent and periodicTriggeringSuspended users are removed."
+          },
+          {
+            "location": "CheckpointCoordinator.shutdown / triggerSavepoint / triggerSynchronousSavepoint",
+            "checked": "Callers in SchedulerBase updated; forced = !UC; non-forced savepoints are now subject to the min pause (concern)."
+          },
+          {
+            "location": "CheckpointCoordinator.triggerCheckpoint / startTriggeringCheckpoint",
+            "checked": "Request flow, timestamp assignment, precheck now runs after the decider (concern about timer rescheduling)."
+          },
+          {
+            "location": "executeQueuedRequest / completePendingCheckpoint / abortPendingCheckpoint",
+            "checked": "Who re-drives the queue, ordering against lastCheckpointCompletionRelativeTime, timer lifecycle in ExecutionGraph."
+          },
+          {
+            "location": "resumePeriodicTriggering removal, stop/startCheckpointScheduler, rescheduleTrigger, cancelPeriodicTrigger",
+            "checked": "Replacement wake-up paths and abort of queued requests."
+          },
+          {
+            "location": "getTriggerRequestQueue / getNumQueuedRequests / ScheduledTrigger / CheckpointTriggerRequest",
+            "checked": "Callers, copy semantics, isForce."
+          },
+          {
+            "location": "CheckpointFailureManager / CheckpointFailureReason",
+            "checked": "New enum constant handled in the only switch."
+          },
+          {
+            "location": "CheckpointProperties new constants and factories",
+            "checked": "Users of forceCheckpoint and isSavepoint; no identity comparisons found."
+          },
+          {
+            "location": "CheckpointRequestDecider (constructors, choose*, onTooEarly, abortAll, comparator, logging)",
+            "checked": "Queue semantics, wake-ups, limit, ordering."
+          },
+          {
+            "location": "Checkpoints.loadAndValidateCheckpoint",
+            "checked": "forced=false on a completed savepoint; no consumer of force on completed checkpoints."
+          },
+          {
+            "location": "CompletedCheckpointStore.storeFor",
+            "checked": "Test helper in production interface; no production caller."
+          },
+          {
+            "location": "PendingCheckpoint.canBeSubsumed / assertAbortSubsumedForced",
+            "checked": "Consistent with each other and with dropSubsumedCheckpoints."
+          },
+          {
+            "location": "CheckpointCoordinatorConfiguration (constructors, validation, equals/hashCode/toString, builder)",
+            "checked": "Field propagation, defaults, validation against user options."
+          },
+          {
+            "location": "SchedulerBase triggerSavepoint / stopWithSavepoint",
+            "checked": "Stop-with-savepoint stops the scheduler before triggering (hang concern)."
+          },
+          {
+            "location": "StreamingJobGraphGenerator.configureCheckpointing",
+            "checked": "All nine values carried to the builder; no earlier validation of UC with maxConcurrent."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A non-forced savepoint queued during the min pause is never woken up",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 149,
+            "trigger": "Unaligned checkpoints with minPauseBetweenCheckpoints > 0. A savepoint or stop-with-savepoint is triggered within the pause after a checkpoint completed, with periodic checkpointing disabled or stopped. SchedulerBase.stopWithSavepoint always calls stopCheckpointScheduler first.",
+            "wrong_behavior": "onTooEarly returns empty without scheduling any retry. The savepoint stays queued and its future never completes. It has no PendingCheckpoint, so no checkpoint timeout applies. Stop-with-savepoint hangs with periodic checkpointing already stopped. The same applies to a manual non-periodic checkpoint.",
+            "evidence": "CheckpointRequestDecider.onTooEarly (lines ~140-151) reschedules only when first.isPeriodic. executeQueuedRequest is called only from onTriggerSuccess, onTriggerFailure, completePendingCheckpoint and abortPendingCheckpoint in CheckpointCoordinator. UC savepoints are non-forced (CheckpointCoordinator:419, :440). SchedulerBase calls stopCheckpointScheduler before triggerSynchronousSavepoint. The old forced savepoints skipped the min-pause check.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Queued request can run with a stale completion time and skip the min pause",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 1022,
+            "trigger": "A checkpoint completes on the JobMaster thread while a request is queued. completePendingCheckpoint submits executeQueuedRequest to the timer in its finally block, before it assigns lastCheckpointCompletionRelativeTime.",
+            "wrong_behavior": "The timer thread evaluates the field as a method argument before it takes the lock, so it can pass the previous completion time. The queued checkpoint then starts immediately, ignoring minPauseBetweenCheckpoints.",
+            "evidence": "CheckpointCoordinator.completePendingCheckpoint: timer.execute(this::executeQueuedRequest) in finally, with lastCheckpointCompletionRelativeTime = clock.relativeTimeMillis() set later. executeQueuedRequest reads the non-volatile field outside synchronized(lock).",
+            "confidence": 0.75
+          },
+          {
+            "title": "Periodic requests pile up in the queue instead of being ignored",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 131,
+            "trigger": "Checkpoint duration longer than the interval with maxConcurrent reached (the common backpressure case), or a trigger in progress.",
+            "wrong_behavior": "Every timer tick adds a periodic request that stays queued, up to 1000. After each completion the backlog is consumed: with min pause 0, checkpoints run back to back until it drains, even after the load is gone. With min pause > 0, stale entries are dropped one per call. The commit message says periodic requests that cannot execute now are ignored; the old code threw and suspended periodic triggering without queuing them.",
+            "evidence": "chooseRequestToExecute adds to queuedRequests first; at pending >= max it returns the head only if forced and never removes periodic entries. The test testSavepointScheduledInUnalignedMode asserts 9 periodic requests stay queued.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Deprecated public constructor silently discards isUnalignedCheckpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 88,
+            "trigger": "Any caller of the 9-argument constructor passing isUnalignedCheckpoint=true.",
+            "wrong_behavior": "The configuration reports unaligned disabled. The coordinator then sends CheckpointOptions with unaligned=false and forces savepoints. The precondition is bypassed too.",
+            "evidence": "The constructor calls this(..., isPreferCheckpointForRecovery, tolerableCpFailureNumber, false) and never uses the isUnalignedCheckpoint parameter. Current callers found are all in tests; production uses the builder.",
+            "confidence": 0.9
+          },
+          {
+            "title": "New precondition rejects jobs that set unaligned with maxConcurrent > 1 even when unaligned or checkpointing is not in effect",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 108,
+            "trigger": "execution.checkpointing.unaligned=true with max-concurrent-checkpoints=2, including with AT_LEAST_ONCE mode or with checkpointing disabled.",
+            "wrong_behavior": "Job graph generation throws IllegalArgumentException for jobs that previously ran. Neither CheckpointConfig nor preValidate reports it earlier or documents it. AT_LEAST_ONCE jobs, where CheckpointConfig's Javadoc says unaligned cannot apply, are rejected too.",
+            "evidence": "StreamingJobGraphGenerator:964-970 passes cfg.isUnalignedCheckpointsEnabled() regardless of mode or whether checkpointing is enabled. CheckpointConfig.setMaxConcurrentCheckpoints and enableUnalignedCheckpoints do no cross-check.",
+            "confidence": 0.6
+          },
+          {
+            "title": "Too-early periodic request can re-arm the timer after the scheduler was stopped",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 146,
+            "trigger": "A ScheduledTrigger already running on the timer thread enqueues its request just after stopCheckpointScheduler released the lock, within the min pause.",
+            "wrong_behavior": "rescheduleTrigger installs a new fixed-rate trigger although periodicScheduling is false. It keeps firing and failing until the next stop or start. The old code checked PERIODIC_SCHEDULER_SHUTDOWN before the min-pause rescheduling.",
+            "evidence": "startTriggeringCheckpoint's preCheckGlobalState now runs after the decider; CheckpointCoordinator.rescheduleTrigger does not check periodicScheduling or shutdown.",
+            "confidence": 0.55
+          },
+          {
+            "title": "TreeSet comparator can silently drop a request on an identity hash collision",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 197,
+            "trigger": "Two requests of the same category created in the same millisecond with equal System.identityHashCode.",
+            "wrong_behavior": "TreeSet.add returns false, which is ignored, so the second request's future never completes.",
+            "evidence": "checkpointTriggerRequestsComparator falls back to identityHashCode, which is not unique; queuedRequests.add's result is unchecked.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 12440,
+        "cache_read_input_tokens": 441390,
+        "cache_creation_input_tokens": 105999,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 12440,
+            "cacheReadInputTokens": 441390,
+            "cacheCreationInputTokens": 105999,
+            "webSearchRequests": 0,
+            "costUSD": 0.5925549999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6180,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 105999,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5925549999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 77.023
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointCoordinator fields, constructor, shutdown",
+            "checked": "Decider wiring, size supplier called under lock, queue and pending abort order on shutdown, timer shutdownNow happens after coordinator shutdown."
+          },
+          {
+            "location": "triggerSavepoint / triggerSynchronousSavepoint / triggerSavepointInternal",
+            "checked": "Non-forced UC savepoint path, including stop/cancel-with-savepoint after the scheduler is stopped: can stay queued forever."
+          },
+          {
+            "location": "triggerCheckpoint / CheckpointTriggerRequest",
+            "checked": "Which threads read isTriggering and lastCheckpointCompletionRelativeTime; request future completion."
+          },
+          {
+            "location": "startTriggeringCheckpoint",
+            "checked": "Global-state precheck, failure recursion into the next queued request (bounded at 1000), timestamp capture."
+          },
+          {
+            "location": "snapshotTaskState / executeQueuedRequest",
+            "checked": "UC flag is propagated; the lock-free read of the completion time races with the completing thread."
+          },
+          {
+            "location": "completePendingCheckpoint",
+            "checked": "executeQueuedRequest is posted before the completion time and subsumption are updated."
+          },
+          {
+            "location": "removed resumePeriodicTriggering; stopCheckpointScheduler; rescheduleTrigger; cancelPeriodicTrigger",
+            "checked": "Wake-ups for queued requests, stale periodic backlog, reschedule after stop."
+          },
+          {
+            "location": "abortPendingCheckpoint / preCheckGlobalState / abortPendingAndQueuedCheckpoints",
+            "checked": "Posted wake-up after abort; shutdown ordering; no rejected execution path found."
+          },
+          {
+            "location": "CheckpointFailureManager, CheckpointFailureReason",
+            "checked": "New reason is in the ignored branch, so counters are not affected."
+          },
+          {
+            "location": "CheckpointProperties new constants and factories; Checkpoints.loadAndValidate",
+            "checked": "Non-forced savepoints keep discard flags false, so they are retained."
+          },
+          {
+            "location": "CheckpointRequestDecider constructors, choose*, onTooEarly, abortAll, comparator, logInQueueTime",
+            "checked": "Lock use, lost wake-ups, backlog, TreeSet uniqueness, timer rescheduling."
+          },
+          {
+            "location": "CompletedCheckpointStore.storeFor",
+            "checked": "Static helper with no production caller found in the diff."
+          },
+          {
+            "location": "PendingCheckpoint.canBeSubsumed / assertAbortSubsumedForced",
+            "checked": "Switched to isSavepoint, so non-forced savepoints are still never subsumed."
+          },
+          {
+            "location": "CheckpointCoordinatorConfiguration constructors, check, equals/hashCode, builder",
+            "checked": "Deprecated constructor drops the UC flag; new precondition on max concurrent checkpoints."
+          },
+          {
+            "location": "SchedulerBase savepoint calls; StreamingJobGraphGenerator",
+            "checked": "Stop-then-savepoint ordering; builder sets all previously passed values."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "UC savepoint held back by min-pause is never woken up, so stop/cancel-with-savepoint can hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 148,
+            "trigger": "Unaligned checkpoints are on and minPauseBetweenCheckpoints > 0. A checkpoint completed less than the pause ago. The user runs stop-with-savepoint or cancel-with-savepoint. The same happens for a plain savepoint when periodic checkpointing is not configured.",
+            "wrong_behavior": "The non-forced, non-periodic savepoint request stays queued and nothing schedules another look at it. No pending checkpoint exists to complete, and stop/cancel has cancelled the periodic timer. The savepoint future never completes, the job neither stops nor resumes periodic checkpointing. With periodic ticks still running, the savepoint is delayed until a later tick, up to a full interval.",
+            "evidence": "onTooEarly returns Optional.empty() without rescheduleTrigger for non-periodic, non-forced heads (CheckpointRequestDecider.java:148-155). The only wake-ups are the trigger success/failure callbacks, completion/abort, and new triggers (CheckpointCoordinator.java:783, 809, 1022, 1520). stopCheckpointScheduler cancels the timer (CheckpointCoordinator.java:1355-1366). triggerSavepoint uses forced=false in UC mode (CheckpointCoordinator.java:419, 439).",
+            "confidence": 0.95
+          },
+          {
+            "title": "Periodic requests are queued, not dropped, at the concurrency limit, and the backlog is later drained back to back",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 131,
+            "trigger": "A checkpoint takes much longer than the interval (for example backpressure), with maxConcurrentCheckpoints=1. Each timer tick adds a periodic request.",
+            "wrong_behavior": "Up to 1000 stale periodic requests accumulate. With minPause=0, every completion immediately triggers the next queued one, so checkpoints run back to back long after the slowdown ends, ignoring the configured interval (ticks keep refilling the queue, and the backlog shrinks only if checkpoints finish faster than the interval). With minPause>0 each wake-up fails only one stale request and reschedules the timer. The old code suspended periodic triggering and resumed once.",
+            "evidence": "At the limit, non-forced heads are left in queuedRequests (CheckpointRequestDecider.java:131-135). The periodic timer is no longer cancelled there (ScheduledTrigger, CheckpointCoordinator.java:1443-1448). Every completion or abort posts executeQueuedRequest (CheckpointCoordinator.java:1022, 1520). The commit message says a periodic request that cannot execute now is ignored.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Queued request can bypass min-pause because it is woken before the completion time is updated",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 1022,
+            "trigger": "An ack on an IO thread completes a checkpoint while a request is queued and minPause > 0. The timer thread runs executeQueuedRequest before the completing thread reaches line 1032.",
+            "wrong_behavior": "executeQueuedRequest reads lastCheckpointCompletionRelativeTime as an argument, before taking the lock in the decider, so it sees the previous completion time. The next checkpoint triggers immediately despite the configured minimum pause.",
+            "evidence": "timer.execute(this::executeQueuedRequest) is in the finally at line 1022, and lastCheckpointCompletionRelativeTime is assigned later at line 1032. The field is read lock-free at line 809. The decider only synchronizes inside chooseQueuedRequestToExecute.",
+            "confidence": 0.8
+          },
+          {
+            "title": "Deprecated public constructor silently ignores the unaligned checkpoint flag",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 88,
+            "trigger": "Any caller of the public 9-argument constructor passes isUnalignedCheckpoint=true.",
+            "wrong_behavior": "The configuration reports unaligned checkpoints as disabled. The coordinator then emits aligned barriers and forces savepoints. No main-code caller was found, so this affects only external or test callers.",
+            "evidence": "The constructor passes a literal false as isUnalignedCheckpointsEnabled and never uses its isUnalignedCheckpoint parameter (CheckpointCoordinatorConfiguration.java:69-88).",
+            "confidence": 0.8
+          },
+          {
+            "title": "Min-pause reschedule can restart the periodic timer after the scheduler was stopped",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 152,
+            "trigger": "A ScheduledTrigger is already running on the timer thread while the main thread calls stopCheckpointScheduler, and the min pause has not elapsed.",
+            "wrong_behavior": "The late periodic request is queued after abortAll, and onTooEarly calls rescheduleTrigger, which starts a new fixed-rate timer although periodicScheduling is false. It keeps ticking and producing failing requests until the scheduler is restarted or shut down. A queued stale request can also sit beside a stop-with-savepoint.",
+            "evidence": "rescheduleTrigger (CheckpointCoordinator.java:1397-1400) does not check periodicScheduling. The old code ran preCheckGlobalState before the min-pause reschedule; the decider runs before any such check.",
+            "confidence": 0.6
+          },
+          {
+            "title": "TreeSet comparator tie can silently discard a request",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 196,
+            "trigger": "Two requests with the same type, force and periodic flags are created in the same millisecond and have colliding identityHashCode values.",
+            "wrong_behavior": "queuedRequests.add returns false and is ignored, so that request's future is never completed. This is very rare.",
+            "evidence": "The comparator falls back to Integer.compare(identityHashCode), which is not unique, and the result of add at line 98 is unchecked.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Non-forced savepoints could now be subsumed by later checkpoints",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/PendingCheckpoint.java",
+            "line": 236,
+            "reason": "canBeSubsumed returns !props.isSavepoint(), so the force flag no longer matters."
+          },
+          {
+            "title": "executeQueuedRequest posted during shutdown could be rejected by the timer",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 1520,
+            "reason": "ExecutionGraph calls timer.shutdownNow (ExecutionGraph.java:1443) only after coordinator shutdown, and abortAll has already emptied the queue."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 12156,
+        "cache_read_input_tokens": 315810,
+        "cache_creation_input_tokens": 106335,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 12156,
+            "cacheReadInputTokens": 315810,
+            "cacheCreationInputTokens": 106335,
+            "webSearchRequests": 0,
+            "costUSD": 0.578497,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6643,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 106335,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.578497,
+        "estimated_cost_usd": null,
+        "duration_s": 76.743
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CheckpointCoordinator fields and constructor",
+            "checked": "unalignedCheckpointsEnabled assignment and decider wiring (max, reschedule, clock, pause, size supplier, lock)."
+          },
+          {
+            "location": "CheckpointCoordinator.shutdown",
+            "checked": "Removing the suspended flag; queue is aborted before pending checkpoints; later timer tasks see an empty queue."
+          },
+          {
+            "location": "triggerSavepoint / triggerSynchronousSavepoint / triggerSavepointInternal",
+            "checked": "forced = !UC; traced a UC savepoint through the decider with a minimum pause; defect found."
+          },
+          {
+            "location": "triggerCheckpoint (both overloads)",
+            "checked": "advanceToEndOfTime guard, request creation, arguments read outside the lock, returned future."
+          },
+          {
+            "location": "startTriggeringCheckpoint",
+            "checked": "Global-state precheck, the new timestamp used consistently, isTriggering, synchronous failure recursion into the queue (bounded by queue size)."
+          },
+          {
+            "location": "snapshotTaskState",
+            "checked": "UC flag passed to CheckpointOptions, unchanged in meaning."
+          },
+          {
+            "location": "executeQueuedRequest",
+            "checked": "Which thread runs it and freshness of its arguments; race found."
+          },
+          {
+            "location": "completePendingCheckpoint finally",
+            "checked": "timer.execute ordering relative to the lastCheckpointCompletionRelativeTime update."
+          },
+          {
+            "location": "removed resumePeriodicTriggering / checkConcurrentCheckpoints / checkMinPause / preCheckBeforeTriggeringCheckpoint",
+            "checked": "Compared old retry behaviour with the decider; no retry is scheduled for a non-forced non-periodic request that is too early."
+          },
+          {
+            "location": "getTriggerRequestQueue / getNumQueuedRequests",
+            "checked": "Returns a copy; no production callers."
+          },
+          {
+            "location": "stopCheckpointScheduler / rescheduleTrigger / cancelPeriodicTrigger",
+            "checked": "Interaction with a ScheduledTrigger that is already running, and with stop-with-savepoint."
+          },
+          {
+            "location": "abortPendingCheckpoint finally / abortPendingAndQueuedCheckpoints",
+            "checked": "timer.execute after abort; queue is empty when it is aborted by stop or shutdown."
+          },
+          {
+            "location": "CheckpointTriggerRequest",
+            "checked": "Timestamp at construction, isForce, completeExceptionally."
+          },
+          {
+            "location": "CheckpointFailureManager.checkFailureCounter",
+            "checked": "New reason is in the ignore branch, so no unknown-reason throw."
+          },
+          {
+            "location": "CheckpointFailureReason",
+            "checked": "New reason is marked pre-flight."
+          },
+          {
+            "location": "CheckpointProperties new constants and factories",
+            "checked": "Flags match the forced variants except forced; equals and hashCode include forced."
+          },
+          {
+            "location": "CheckpointRequestDecider constructors",
+            "checked": "Argument checks and argument order."
+          },
+          {
+            "location": "chooseRequestToExecute (new request) / chooseQueuedRequestToExecute",
+            "checked": "Full-queue bounds, eviction of the last element, TreeSet add result."
+          },
+          {
+            "location": "private chooseRequestToExecute / onTooEarly / nextTriggerDelayMillis",
+            "checked": "Empty queue, max pending, forced, periodic and non-periodic branches."
+          },
+          {
+            "location": "getTriggerRequestQueue / abortAll / getNumQueuedRequests",
+            "checked": "Lock holding and draining."
+          },
+          {
+            "location": "comparator / logInQueueTime",
+            "checked": "Ordering and tie-break; the log subtraction is reversed (logging only, not reported)."
+          },
+          {
+            "location": "Checkpoints.loadAndValidateCheckpoint",
+            "checked": "Restored savepoint is now forced=false; isSavepoint and discard flags unchanged, and no reader of forced on completed checkpoints was found."
+          },
+          {
+            "location": "CompletedCheckpointStore.storeFor",
+            "checked": "Only used by tests."
+          },
+          {
+            "location": "PendingCheckpoint.canBeSubsumed / assertAbortSubsumedForced",
+            "checked": "Switched to isSavepoint; non-forced savepoints stay non-subsumable."
+          },
+          {
+            "location": "CheckpointCoordinatorConfiguration constructors, getter, equals, hashCode, toString, builder",
+            "checked": "Parameter forwarding, precondition, builder defaults; deprecated constructor drops the UC flag."
+          },
+          {
+            "location": "SchedulerBase.triggerSavepoint / stopWithSavepoint",
+            "checked": "Timestamp removal; traced stop-with-savepoint under UC."
+          },
+          {
+            "location": "StreamingJobGraphGenerator.configureCheckpointing",
+            "checked": "All nine values forwarded through the builder; the new precondition applies to user config."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "UC savepoint deferred by the min pause is never rescheduled, so stop-with-savepoint can hang",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 155,
+            "trigger": "Unaligned checkpoints enabled and minPauseBetweenCheckpoints > 0. A checkpoint completed less than minPause ago, then stopWithSavepoint is called. SchedulerBase stops the periodic scheduler and triggers a sync savepoint with forced=false.",
+            "wrong_behavior": "onTooEarly sees a first element that is neither forced nor periodic and returns empty without scheduling anything. The periodic timer is cancelled and nothing else is pending, so executeQueuedRequest is never called. The savepoint future never completes; there is no PendingCheckpoint and so no timeout. Stop-with-savepoint hangs and periodic checkpointing stays off. With periodic scheduling still on, a normal UC savepoint (or manual checkpoint) waits for the next periodic tick, up to a full interval. Periodic requests queue up behind it instead of being dropped.",
+            "evidence": "CheckpointRequestDecider.java:139-157; CheckpointCoordinator.java:439 (forced = !UC) and :1383-1395 (stop cancels the trigger); SchedulerBase.java:858-861. The only callers of executeQueuedRequest are trigger success or failure, completion and abort. The old code exempted forced savepoints from the min pause.",
+            "confidence": 0.93
+          },
+          {
+            "title": "Queued request can be started with a stale completion time, bypassing the minimum pause",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 1022,
+            "trigger": "completePendingCheckpoint runs on a non-timer thread holding the lock. Its finally block submits executeQueuedRequest to the timer before lastCheckpointCompletionRelativeTime is updated. The timer thread evaluates that non-volatile field as a method argument before it blocks on the lock in the decider.",
+            "wrong_behavior": "The queued request is judged against the previous checkpoint's completion time. Once the lock is released, pendingCheckpoints is empty and the old time says the pause has elapsed, so the next checkpoint starts immediately and minPauseBetweenCheckpoints is violated. triggerCheckpoint at line 498 reads the same field unsynchronized.",
+            "evidence": "CheckpointCoordinator.java: timer.execute(this::executeQueuedRequest) in the finally of completePendingCheckpoint; lastCheckpointCompletionRelativeTime = clock.relativeTimeMillis() comes later in the same method; executeQueuedRequest passes the field to chooseQueuedRequestToExecute, whose synchronized block is entered only after argument evaluation (CheckpointRequestDecider.java:114-116).",
+            "confidence": 0.82
+          },
+          {
+            "title": "Deprecated public configuration constructor silently drops isUnalignedCheckpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 79,
+            "trigger": "Any caller of the retained public 9-argument constructor passing isUnalignedCheckpoint=true.",
+            "wrong_behavior": "The delegation passes a literal false for isUnalignedCheckpointsEnabled and never uses the parameter. The coordinator then runs aligned: CheckpointOptions carries unaligned=false and savepoints are forced.",
+            "evidence": "The this(...) call passes isExactlyOnce, isPreferCheckpointForRecovery, tolerableCpFailureNumber, false. A grep of src/main found no remaining production caller; the job graph generator uses the builder.",
+            "confidence": 0.8
+          },
+          {
+            "title": "A periodic trigger racing stopCheckpointScheduler can re-arm the periodic timer",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 153,
+            "trigger": "ScheduledTrigger is already running on the timer thread while the main thread calls stopCheckpointScheduler (cancel(false) does not stop it). It then enqueues a periodic request within the min pause.",
+            "wrong_behavior": "onTooEarly calls rescheduleTrigger, which installs a new fixed-rate trigger although periodicScheduling is false. It keeps firing until the scheduler is restarted or shut down. The old code threw PERIODIC_SCHEDULER_SHUTDOWN in preCheckGlobalState before it reached the min-pause rescheduling.",
+            "evidence": "CheckpointRequestDecider.java:151-154 and CheckpointCoordinator.rescheduleTrigger, neither of which checks periodicScheduling; the global-state check now happens only in startTriggeringCheckpoint.",
+            "confidence": 0.55
+          },
+          {
+            "title": "Unaligned checkpoints with maxConcurrentCheckpoints > 1 now fails job graph generation",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 108,
+            "trigger": "A job calls enableUnalignedCheckpoints() and setMaxConcurrentCheckpoints(2).",
+            "wrong_behavior": "Submission throws IllegalArgumentException from the builder's build(). Such a configuration was accepted before, and CheckpointConfig's setters do not reject it. This is likely intentional, but it is a compatibility change.",
+            "evidence": "Precondition at CheckpointCoordinatorConfiguration.java:108; StreamingJobGraphGenerator.java:960-970; CheckpointConfig.setMaxConcurrentCheckpoints only checks < 1.",
+            "confidence": 0.4
+          },
+          {
+            "title": "TreeSet comparator can treat two distinct requests as equal and lose one",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 196,
+            "trigger": "Two requests with the same savepoint, force and periodic flags, created in the same millisecond, whose identityHashCode values collide.",
+            "wrong_behavior": "queuedRequests.add returns false and the result is ignored, so the second request's future never completes.",
+            "evidence": "CheckpointRequestDecider.java:103 ignores the add result; the comparator's last tie-break is identityHashCode, which is not unique. It is very rare.",
+            "confidence": 0.3
+          }
+        ],
+        "dismissed": []
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 13268,
+        "cache_read_input_tokens": 330097,
+        "cache_creation_input_tokens": 113053,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 13268,
+            "cacheReadInputTokens": 330097,
+            "cacheCreationInputTokens": 113053,
+            "webSearchRequests": 0,
+            "costUSD": 0.6179177,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 7283,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 113053,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6179177,
+        "estimated_cost_usd": null,
+        "duration_s": 83.307
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C1",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. onTooEarly returns empty for a non-forced, non-periodic head without scheduling anything. Both stopWithSavepoint and cancel-with-savepoint call stopCheckpointScheduler first, which cancels the timer and aborts pending checkpoints. UC savepoints are now non-forced, so they reach this path."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Acks are processed on ioExecutor. Line 1022 hands off to the timer before line 1032 updates the completion time, and line 797 reads that field as an argument before the decider takes the lock."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. At the concurrency limit, lines 133-137 leave periodic requests in the queue, the fixed-rate timer keeps adding more, and every completion starts the next one. This contradicts change 1 of the commit message, which says such requests are ignored."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The retained public constructor never uses its isUnalignedCheckpoint parameter and passes a literal false. There are no production callers left, so the severity is MINOR, but it is a silent wrong result introduced by this commit with a one-word fix."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C5"
+            ],
+            "decision": "drop",
+            "reason": "This is a deliberate restriction: the commit message states that UC assumes a single concurrent barrier. It fails immediately at job graph generation with a clear message, and the workaround is to change one setting."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "runtime-C5",
+              "statements-C4"
+            ],
+            "decision": "drop",
+            "reason": "The race exists but has no meaningful effect. Periodic requests from the re-armed timer are rejected by preCheckGlobalState (CheckpointCoordinator:532) while periodicScheduling is false. The new trigger is stored in currentPeriodicTrigger, so the next start or stop cancels it."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C6",
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "It needs two same-category requests in the same millisecond that also have equal identity hashes. No reachable scenario was shown, and a lost periodic request would be harmless. A committer would not act on this."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal is correct. canBeSubsumed and assertAbortSubsumedForced now both use props.isSavepoint(), so non-forced savepoints are not subsumed."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "The dismissal stands. I found no evidence of a harmful rejection: stopping aborts all queued requests, and the message handlers return once shutdown is set."
+          },
+          {
+            "ids": [
+              "judge-1"
+            ],
+            "decision": "report",
+            "reason": "Found while reading. logInQueueTime subtracts the current time from the request timestamp, so the value is never positive and the new log statement cannot fire."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "Unaligned-mode savepoint deferred by the min pause is never woken up, so stop/cancel-with-savepoint hangs",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 156,
+            "failure": "With unaligned checkpoints and minPauseBetweenCheckpoints > 0, a user runs stop-with-savepoint or cancel-with-savepoint less than the pause after a checkpoint completed. SchedulerBase first calls stopCheckpointScheduler(), which cancels the periodic timer, and then triggers a savepoint that is now non-forced. onTooEarly() returns empty for this non-forced, non-periodic head without scheduling a retry, and no pending checkpoint exists whose completion or timeout would call executeQueuedRequest(). The savepoint future never completes, the job does not stop, and periodic checkpointing stays off; with the timer still running, a plain savepoint waits for the next periodic tick.",
+            "fix": "In onTooEarly(), either run non-periodic requests immediately, as forced savepoints did before, or schedule a one-shot executeQueuedRequest on the timer after nextTriggerDelayMillis. Do not reuse rescheduleTrigger for this, because it would restart the periodic trigger after the scheduler was stopped."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Periodic requests pile up in the queue at the concurrency limit and later run back to back",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 133,
+            "failure": "When a checkpoint takes longer than the interval (e.g. under backpressure) and maxConcurrentCheckpoints is reached, every timer tick adds another periodic request. This branch leaves them queued, up to 1000, and the timer is no longer suspended. With min pause 0, each completion immediately starts the next stale request, so checkpoints run back to back and ignore the configured interval long after the slowdown ends. The commit message says a periodic request that can't be executed now is ignored.",
+            "fix": "Keep at most one periodic request in the queue: when a new periodic request arrives and one is already queued, complete the new one exceptionally (e.g. TOO_MANY_CONCURRENT_CHECKPOINTS) instead of adding it. Adjust testSavepointScheduledInUnalignedMode, which asserts the pile-up."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Queued request can start with a stale completion time and skip the minimum pause",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java",
+            "line": 1022,
+            "failure": "An ack on an IO thread completes a checkpoint while a request is queued and minPauseBetweenCheckpoints > 0. The finally block submits executeQueuedRequest to the timer before lastCheckpointCompletionRelativeTime is updated at line 1032. The timer thread reads that non-volatile field as a method argument (line 797) before it blocks on the lock inside the decider, so it can pass the previous checkpoint's completion time. Once the lock is released, the decider sees the pause as elapsed and starts the next checkpoint immediately.",
+            "fix": "Read lastCheckpointCompletionRelativeTime under the lock, for example by wrapping the decider calls in executeQueuedRequest() and triggerCheckpoint() in synchronized (lock), or by passing a supplier that the decider evaluates inside its synchronized block."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Deprecated public constructor silently ignores isUnalignedCheckpoint",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/jobgraph/tasks/CheckpointCoordinatorConfiguration.java",
+            "line": 88,
+            "failure": "A caller of the retained 9-argument public constructor passes isUnalignedCheckpoint=true. The constructor delegates with a literal false and never uses the parameter, so isUnalignedCheckpointsEnabled() returns false. The coordinator then sends aligned checkpoint options and forces savepoints, and the new maxConcurrentCheckpoints check is bypassed. Production code now uses the builder, so only remaining direct callers are affected.",
+            "fix": "Pass isUnalignedCheckpoint instead of false as the last argument of the this(...) call."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Time-in-queue is computed with the operands reversed, so the log never fires",
+            "file": "flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointRequestDecider.java",
+            "line": 203,
+            "failure": "logInQueueTime computes request.timestamp - currentTimeMillis(). The timestamp is taken when the request is created, so the result is zero or negative for any request that waited. It never exceeds LOG_TIME_IN_QUEUE_THRESHOLD_MS, so the message about delayed savepoints or checkpoints is never logged.",
+            "fix": "Compute currentTimeMillis() - request.timestamp."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 6666,
+        "cache_read_input_tokens": 210187,
+        "cache_creation_input_tokens": 94870,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 6,
+            "outputTokens": 6666,
+            "cacheReadInputTokens": 210187,
+            "cacheCreationInputTokens": 94870,
+            "webSearchRequests": 0,
+            "costUSD": 0.9343414,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 2070,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 94870,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.9343414,
+        "estimated_cost_usd": null,
+        "duration_s": 51.842
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "Unaligned-mode savepoint deferred by the min pause is never woken up, so stop/cancel-with-savepoint hangs",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CheckpointCoordinator.java:419 and :439 make savepoints non-forced when unaligned checkpoints are enabled. CheckpointRequestDecider.java:155-157 then returns empty for a non-forced, non-periodic head without scheduling a retry. SchedulerBase.java:745 and :858 call stopCheckpointScheduler() first, which cancels the periodic timer (CheckpointCoordinator.java:1357-1359) and aborts pending checkpoints. The executeQueuedRequest calls submitted by those aborts are queued on the timer before the savepoint trigger, so they do not help. The other callers of executeQueuedRequest need a trigger or a pending checkpoint to finish, and none exists. The savepoint future therefore never completes. Before this commit savepoints were always forced and skipped the pause."
+      },
+      {
+        "title": "Periodic requests pile up in the queue at the concurrency limit and later run back to back",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CheckpointRequestDecider.java:103 adds every new request, and lines 133-137 leave non-forced ones queued when the limit is reached. The timer runs at a fixed rate (CheckpointCoordinator.java:1413-1416) and is no longer suspended, so each tick adds a request, up to 1000 (DEFAULT_MAX_QUEUED_REQUESTS). Each completion runs executeQueuedRequest (line 1022), and with min pause 0 line 144 polls the next stale request immediately. The parent commit cancelled the timer and rejected the request in checkConcurrentCheckpoints. The new behavior also contradicts item 1 of the commit message, although testSavepointScheduledInUnalignedMode asserts the pile-up."
+      },
+      {
+        "title": "Queued request can start with a stale completion time and skip the minimum pause",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CheckpointCoordinator.java:1022 submits executeQueuedRequest to the timer before line 1032 updates lastCheckpointCompletionRelativeTime. Acks run on ioExecutor (SchedulerBase.java:792), so the timer thread runs concurrently. Line 797 reads the non-volatile field (line 170) as an argument before the decider takes the lock at CheckpointRequestDecider.java:115. It can pass the old value, block on the lock, and then compute an already elapsed pause at line 161. In the parent commit the min-pause check ran inside synchronized (lock), so this race is new. The window is narrow but reachable, and the fix is simple."
+      },
+      {
+        "title": "Deprecated public constructor silently ignores isUnalignedCheckpoint",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In CheckpointCoordinatorConfiguration.java the 9-argument public constructor delegates with a literal `false` as the last this(...) argument and never uses its isUnalignedCheckpoint parameter. isUnalignedCheckpointsEnabled() is therefore false even when the caller passes true. The parent commit honored the parameter. StreamingJobGraphGenerator.java:969 uses the builder, and the in-repo direct callers I inspected are tests passing false, so current impact is low. It is still a clear regression in a retained public constructor with a one-word fix."
+      },
+      {
+        "title": "Time-in-queue is computed with the operands reversed, so the log never fires",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CheckpointRequestDecider.java:203 computes request.timestamp - currentTimeMillis(). The timestamp is set at request construction in CheckpointTriggerRequest, so the result is zero or negative for any request that waited. The check at line 204 (> 100 ms) never passes, and the log added by this commit is dead code. Swapping the operands fixes it."
+      }
+    ],
+    "usage": {
+      "input_tokens": 6,
+      "output_tokens": 4242,
+      "cache_read_input_tokens": 196519,
+      "cache_creation_input_tokens": 94834,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 6,
+          "outputTokens": 4242,
+          "cacheReadInputTokens": 196519,
+          "cacheCreationInputTokens": 94834,
+          "webSearchRequests": 0,
+          "costUSD": 0.8828398000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 929,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 94834,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.8828398000000001,
+      "estimated_cost_usd": null,
+      "duration_s": 34.011
+    }
+  },
+  "timestamp": "2026-12-24T14:43:57.638891+00:00"
+}

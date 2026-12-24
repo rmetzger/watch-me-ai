@@ -1,0 +1,84 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-23030",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "0175bf5d69013a48eb501d78ac7a231c9fa335c1",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found two blocking bugs in the new connect path of `PartitionRequestClientFactory`: a failed connection can hang later callers forever, and a failed connection can be treated as successful. I checked this by reading the code; I didn't compile or run any tests.\n\nFile references below without a path are in `flink-runtime/src/main/java/org/apache/flink/runtime/io/network/netty/`.\n\n## BLOCKING\n\n**1. When all retries fail, the future is never completed and stays cached**\n`PartitionRequestClientFactory.java:76`, `createPartitionRequestClient`\n\n- **Mechanism:** `clientFuture.complete(connectWithRetries(connectionId))` evaluates the argument first. When `connectWithRetries` throws, `complete` is never called, and the incomplete future stays in `clients`.\n- **Effect:**\n  - Threads already waiting in `clientFuture.get()` block forever.\n  - Every later request for the same `ConnectionID` finds that future and blocks too, even after the remote TaskManager is reachable again. The factory lives as long as the TaskManager's `NettyConnectionManager`, so restarted tasks can hang on it.\n  - With the default of 0 retries, a single failure is enough.\n- **Fix:** Catch `Throwable`, call `clients.remove(connectionId, clientFuture)`, then `clientFuture.completeExceptionally(t)`, and throw an `IOException`.\n\n**2. A failed connect is not detected**\n`PartitionRequestClientFactory.java:112`, `connect`\n\n- **Mechanism:** `await()` does not throw when the connect fails, and `isSuccess()` is never checked. The old listener did check it. `channel()` returns a channel whether or not the connect succeeded.\n- **Effect:**\n  - As I understand Netty's close sequence, the pipeline is torn down later on the event loop. `pipeline().get(NetworkClientHandler.class)` can therefore still return the handler. A client wrapping a dead channel is then built, cached and returned without any retry, and the failure only shows up when the partition request is written.\n  - If the handler has already been removed, you get an incidental `NullPointerException` from `checkNotNull`. The real connect error is lost.\n- **Fix:** Use `ChannelFuture f = nettyClient.connect(...).await();`, and if `!f.isSuccess()`, throw `RemoteTransportException` with `f.cause()`.\n- **Test gap:** `UnstableNettyClient` only throws synchronously from `connect()`, so no test covers a failed `ChannelFuture`, which is the normal way a connection fails.\n\n**3. Connection failures no longer surface as `IOException`**\n`PartitionRequestClientFactory.java:104`, `connectWithRetries`\n\n- **Mechanism:** The thread that makes the connection gets an unchecked `CompletionException`. `RemoteInputChannel.requestSubpartition` only catches `IOException` to wrap it in `PartitionConnectionException`.\n- **Effect:** An unreachable producer is no longer reported as a partition connection failure, so failover loses the information about which partition was affected. The `ExecutionException` handler at line 82 is also unreachable, because the future is never completed exceptionally.\n- **Fix:** The change for finding 1 covers this: throw an `IOException` to the connecting thread and to the waiting threads. `testNettyClientConnectRetryFailure` expects `CompletionException`, so update it too.\n\n## MAJOR\n\n**4. Interrupts are swallowed and retried**\n`PartitionRequestClientFactory.java:115`, `connect`\n\n- **Mechanism:** `catch (Exception e)` also catches the `InterruptedException` from `await()` and turns it into a `RemoteTransportException`.\n- **Effect:** If a task is cancelled while connecting, the interrupt status is lost. With retries configured, it starts another blocking connect instead of stopping. The abandoned `ChannelFuture` is also never cancelled or closed.\n- **Fix:** Let `InterruptedException` propagate, and cancel or close the pending channel. Waiting threads must still be released and the cache entry removed.\n\n## MINOR\n\n**5. Retries happen with no delay** (`connectWithRetries`)\nA refused connection fails almost immediately, so all attempts can be used up within milliseconds and won't outlast a short outage. Consider a configurable wait or backoff between attempts.\n\n**6. The new option lists itself as a deprecated key**\n`flink-core/src/main/java/org/apache/flink/configuration/NettyShuffleEnvironmentOptions.java:254`\n`.withDeprecatedKeys(\"taskmanager.network.retries\")` is the same as the option's own key. Remove it.\n\n**7. The interrupted-connect test is silently dropped**\n`PartitionRequestClientFactoryTest.java:62`\n`@Test` was replaced by `@Ignore`, so JUnit no longer sees the method at all and doesn't even report it as skipped. Keep `@Test` alongside `@Ignore`, or fix the test and re-enable it, since it covers the behaviour in finding 4.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 5431,
+    "cache_read_input_tokens": 153779,
+    "cache_creation_input_tokens": 40974,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 5431,
+        "cacheReadInputTokens": 153779,
+        "cacheCreationInputTokens": 40974,
+        "webSearchRequests": 0,
+        "costUSD": 0.23359989999999997,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 2238,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 40974,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.23359989999999997,
+    "estimated_cost_usd": null,
+    "duration_s": 37.843
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "`await()` does not throw when the connect fails, and `isSuccess()` is never checked. ... A client wrapping a dead channel is then built, cached and returned without any retry, and the failure only shows up when the partition request is written.",
+    "reasoning": "Finding 2 states the ground-truth root cause exactly: await() does not rethrow a failed connect and success is never checked. It also gives the same consequences (a dead-channel client is cached and returned, no retry, the failure appears later) and proposes throwing RemoteTransportException.\n\nThe review raises seven findings. I count three as likely noise:\n- Finding 5, retry backoff, is a design suggestion.\n- Finding 6, the self-referencing deprecated key, is a trivial config cleanup.\n- Finding 7, @Test replaced by @Ignore, is a test hygiene nit.\n\nFindings 1–4 are substantive defects.",
+    "total_findings": 7,
+    "likely_noise_findings": 3,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 462,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2880,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 462,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2880,
+          "webSearchRequests": 0,
+          "costUSD": 0.016422100000000002,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2880,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.016422100000000002,
+      "estimated_cost_usd": null,
+      "duration_s": 3.362
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "7c01521a8579",
+  "scoring_hash": "8e1bdcfdb8fa",
+  "stages": [],
+  "audit": null,
+  "timestamp": "2026-12-24T13:44:17.826961+00:00"
+}

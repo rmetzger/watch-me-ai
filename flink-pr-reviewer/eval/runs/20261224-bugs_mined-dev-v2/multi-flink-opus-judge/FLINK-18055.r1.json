@@ -1,0 +1,753 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-18055",
+  "subsystem": "sql-client",
+  "split": "dev",
+  "introducing_sha": "1c810e412bda53958f57f9e13d85e5a149baacba",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "9355f6971a56",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] USE CATALOG and USE pass backtick-quoted names to APIs that expect raw names\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java:135`\n\n- **Failure:** `USE CATALOG catalog1;` produces the operand \"`catalog1`\", and `USE db1;` produces \"`default_catalog`.`db1`\" (line 139). CliClient and LocalExecutor pass these unparsed to tableEnv.useCatalog/useDatabase. CatalogManager then does `catalogs.get(catalogName)` and `databaseExists(databaseName)` on the literal string. Every switch fails with 'does not exist', so both commands are broken.\n- **Fix:** Pass the raw `getCatalogName()` for USE CATALOG. For USE, pass the raw catalog and database names and have the executor call useCatalog then useDatabase, or run the original statement through executor.executeSql. Update the expected operands in SqlCommandParserTest.\n\n## 2. [BLOCKING] Validation errors thrown while parsing are uncaught and terminate the SQL client\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java:256`\n\n- **Failure:** A typo such as `SELECT xxx FROM MyTable;` or an unknown table makes parseBySqlParser throw SqlExecutionException. parseCommand does not catch it, and open(), callSource and submitUpdate call parseCommand outside any try. The exception reaches SqlClient, which reports 'Unexpected exception. This is a bug' and exits, losing the session. Before this commit the error was printed by callSelect/callInsert and the prompt continued.\n- **Fix:** In parseCommand, catch SqlExecutionException around SqlCommandParser.parse, call printExecutionException(e) and return Optional.empty().\n\n## 3. [BLOCKING] Statements are parsed and validated outside the session's user-code classloader\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java:463`\n\n- **Failure:** Start the client with `--jar udf.jar`, run `CREATE FUNCTION f AS 'com.example.F'`, then `SELECT f(a) FROM t`. getSqlParser returns the raw parser, and CliClient validates the query on the CLI thread without context.wrapClassLoader. FunctionDefinitionUtil loads the class through the thread context classloader, which lacks the user jar, so validation fails with ClassNotFoundException wrapped in a ValidationException. Previously such statements were only validated inside wrapClassLoader and worked.\n- **Fix:** Return a Parser wrapper from LocalExecutor.getSqlParser whose parse and parseIdentifier delegate inside context.wrapClassLoader(...).\n\n## 4. [MAJOR] Views are keyed by a quoted, fully qualified name, breaking YAML views and session rebuilds\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java:118`\n\n- **Failure:** CREATE VIEW and DROP VIEW now use asSerializableString(), e.g. \"`default_catalog`.`default_database`.`v`\", as the key into the environment's view map. For a view `v` declared in the YAML file, `DROP VIEW v` reports 'not found', and `CREATE VIEW v` skips the exists check and hits an uncaught ValidationException from addView that kills the client. After creating v1 and v2 in the CLI, `DROP VIEW v1` rebuilds the ExecutionContext, whose registerView calls registerTable(name). That method treats the whole quoted string as one object name, so `SELECT * FROM v2` no longer resolves.\n- **Fix:** Use one consistent view key. Either pass the name as the user wrote it, as before, or normalize YAML names to the same qualified form and make ExecutionContext.registerView call createTemporaryView(path, ...), which parses the identifier.\n\n## 5. [MAJOR] INSERT with a leading comment is accepted but ends in a NullPointerException\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java:108`\n\n- **Failure:** Run `-- load\\nINSERT INTO MySink SELECT ...` through SOURCE or -u. The SQL parser now classifies it as INSERT_INTO and keeps the raw text, comment included, as the operand. LocalExecutor.executeUpdateInternal buffers the insert with sqlUpdate, then INSERT_SQL_PATTERN.matches() fails on the leading comment and it returns null without submitting a job. callInsert prints 'submitted' and then throws an NPE on programTarget.toString(), which ends the client; the old regex simply rejected this input.\n- **Fix:** Do not re-detect INSERT by regex in executeUpdateInternal. Decide from the parsed operation or command type, or strip leading comments before matching.\n\n## 6. [MAJOR] CREATE VIEW accepts a column list and IF NOT EXISTS but silently drops them\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java:118`\n\n- **Failure:** `CREATE VIEW v (x, y) AS SELECT a, b FROM MyTable;` is now accepted, but only the identifier and getOriginalQuery() are forwarded. convertCreateView applies the column aliases only to the CatalogView schema, not to the query text. The view is reported as created with columns a and b, so `SELECT x FROM v` fails. `IF NOT EXISTS` on an existing view likewise prints an error instead of being a no-op.\n- **Fix:** Execute the original CREATE VIEW statement through the table environment, or carry the aliases and the ignoreIfExists flag into addView. At minimum, reject these clauses with a clear error.\n\n## 7. [MINOR] Syntax and conversion errors are swallowed and shown as 'Unknown or invalid SQL statement'\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java:97`\n\n- **Failure:** For `SELECT * FORM t`, or DDL whose conversion throws SqlConversionException or TableException, `catch (Throwable)` returns Optional.empty(). The regex patterns for SELECT, INSERT and DDL were removed, so the fallback cannot match either. The user sees only the generic unknown-statement message, without the line, column or cause. Previously the statement reached the executor and the underlying error was printed.\n- **Fix:** Keep the caught exception. If the regex fallback finds no match, throw a SqlExecutionException with it as the cause, and print that in parseCommand.\n\n## 8. [MINOR] Tab completion is lost for every command moved to the SQL parser\n`flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCompleter.java:102`\n\n- **Failure:** getCommandHints now keeps only commands with a regex pattern. SELECT, INSERT INTO, USE CATALOG, SHOW TABLES, CREATE TABLE, DESCRIBE and others no longer have one, so they vanish from COMMAND_HINTS. For example, completing `use cat` or `show t` no longer gets a command hint for CATALOG or TABLES. These hints were offered before this commit.\n- **Fix:** Remove the hasRegexPattern filter and build hints for all commands. Mark the pattern-less no-operand commands (the SHOW_* ones) explicitly so hasOperands() still decides the trailing ';' correctly.",
+  "review_usage": {
+    "input_tokens": 54,
+    "output_tokens": 50287,
+    "cache_read_input_tokens": 2038443,
+    "cache_creation_input_tokens": 398783,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 44,
+        "outputTokens": 39696,
+        "cacheReadInputTokens": 1680375,
+        "cacheCreationInputTokens": 308944,
+        "webSearchRequests": 0,
+        "costUSD": 1.8008615,
+        "thinkingTokens": 16755,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 308944
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 10591,
+        "cacheReadInputTokens": 358068,
+        "cacheCreationInputTokens": 89839,
+        "webSearchRequests": 0,
+        "costUSD": 1.0021856,
+        "thinkingTokens": 3198,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 89839
+      }
+    },
+    "reported_cost_usd": 2.8030470999999997,
+    "estimated_cost_usd": null,
+    "duration_s": 171.14
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.99,
+    "matched_excerpt": "`USE CATALOG catalog1;` produces the operand \"`catalog1`\", and `USE db1;` produces \"`default_catalog`.`db1`\" (line 139). CliClient and LocalExecutor pass these unparsed to tableEnv.useCatalog/useDatabase.",
+    "reasoning": "Finding #1 matches the ground-truth root cause exactly. parseBySqlParser produces a backtick-quoted catalog name for USE CATALOG and a quoted `catalog`.`database` string for USE. These are passed unchanged to useCatalog/useDatabase, which expect raw names, so every switch fails with \"does not exist\".\n\nThe review raises 8 distinct findings. None of the others is clearly pedantic or stylistic. Each describes a concrete failure scenario: uncaught validation errors, the classloader issue, view keying, the leading-comment NPE, silently dropped CREATE VIEW clauses, swallowed syntax errors and lost tab completion. These were not verified here, but they are presented as real behavioral defects, so none is counted as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 525,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3838,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 525,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3838,
+          "webSearchRequests": 0,
+          "costUSD": 0.0208841,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3838,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0208841,
+      "estimated_cost_usd": null,
+      "duration_s": 3.787
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "cc3dd494c8b4",
+  "scoring_hash": "324f35145aec",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CliClient.parseCommand",
+            "checked": "Parser now runs on the CLI thread with no try/catch or session classloader; followed to open(), submitUpdate and callSource."
+          },
+          {
+            "location": "CliClient.callExplain",
+            "checked": "executeSql wraps exceptions and the classloader; ExplainOperation yields one string row; old and blink converters handle SqlExplain."
+          },
+          {
+            "location": "SqlCommandParser.parse / parseBySqlParser",
+            "checked": "Exception mapping against FlinkPlannerImpl.validate and ParserImpl; each operand format traced to its consumer (USE, USE CATALOG, DESCRIBE, CREATE/DROP VIEW); old planner converter branch list compared with blink."
+          },
+          {
+            "location": "SqlCommandParser.parseByRegexMatching / SqlCommand enum / SqlCommandCall",
+            "checked": "Null patterns are skipped; EXPLAIN rewrite; CliClient switch compared with enum constants (CREATE/DROP CATALOG gap is pre-existing)."
+          },
+          {
+            "location": "SqlCompleter.getCommandHints",
+            "checked": "Constants without a regex are filtered out; keyword hints are reduced, which looks deliberate (test updated)."
+          },
+          {
+            "location": "Executor.getSqlParser (replaces explainStatement)",
+            "checked": "Only implementations are LocalExecutor and test executors."
+          },
+          {
+            "location": "LocalExecutor.getSqlParser",
+            "checked": "Returns the TableEnvironment's parser; compared with sibling methods, which use wrapClassLoader."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "USE CATALOG passes a backtick-quoted name to useCatalog",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 148,
+            "trigger": "`USE CATALOG catalog1;` in the SQL client, with catalog1 registered.",
+            "wrong_behavior": "The operand is the literal \"`catalog1`\". The lookup fails with 'A catalog with name [`catalog1`] does not exist', so switching catalogs no longer works at all.",
+            "evidence": "SqlCommandParser.java:148 formats \"`%s`\"; CliClient.callUseCatalog passes it to LocalExecutor.useCatalog, then TableEnvironmentImpl.useCatalog:1146, then CatalogManager.setCurrentCatalog:224 `catalogs.get(catalogName)` with no identifier parsing. SqlCommandParserTest expects \"`catalog1`\"; the CliClient tests use stub executors.",
+            "confidence": 0.99
+          },
+          {
+            "title": "USE <database> passes a quoted `catalog`.`db` string as the database name",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 152,
+            "trigger": "`USE db1;` or `USE cat.db1;`.",
+            "wrong_behavior": "useDatabase receives \"`default_catalog`.`db1`\" and checks for a database with that literal name in the current catalog. Every USE fails with 'A database with name [...] does not exist'.",
+            "evidence": "SqlCommandParser.java:150-152; LocalExecutor.useDatabase:440 calls tableEnv.useDatabase; CatalogManager.setCurrentDatabase:262 `catalogs.get(currentCatalogName).databaseExists(databaseName)`.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Validation errors thrown from parseCommand are uncaught and terminate the SQL client",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 96,
+            "trigger": "Type `SELECT xxx FROM MyTable;` (unknown column or table) at the prompt, or run it through SOURCE or -u.",
+            "wrong_behavior": "parseBySqlParser throws SqlExecutionException. parseCommand is called outside any try in open(), so it propagates out of the REPL and SqlClient reports 'Unexpected exception. This is a bug'. The session and its state are lost. Before, the error was printed and the prompt continued.",
+            "evidence": "SqlCommandParser.java:92-96 throws; CliClient.open calls parseCommand(line) with no catch (also callSource:696 and submitUpdate); SqlClient.java:208-213 wraps any Throwable and exits. FlinkPlannerImpl.scala:144-146 turns every validation RuntimeException into ValidationException.",
+            "confidence": 0.98
+          },
+          {
+            "title": "Statements are parsed and validated outside the session's user-code classloader",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 256,
+            "trigger": "A session started with --jar or --library, then a SELECT or INSERT using a catalog or temporary function (or connector-backed catalog) whose class is only in those jars.",
+            "wrong_behavior": "Validation loads the function class with the thread context classloader, which lacks the user jars. It fails with ClassNotFound wrapped in ValidationException, and the CLI then exits. Before, these statements were planned inside context.wrapClassLoader and worked.",
+            "evidence": "LocalExecutor.getSqlParser:459-464 returns the raw parser and CliClient calls parse directly. Every sibling (executeSql:397, createTable:692, completeStatement:472) uses context.wrapClassLoader. The function-instantiation classloader step was not read line by line.",
+            "confidence": 0.82
+          },
+          {
+            "title": "CREATE VIEW / DROP VIEW use fully qualified names, but views are keyed by the name string",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 125,
+            "trigger": "A view `MyView` defined in the environment YAML file, then `DROP VIEW MyView;`. Or `CREATE VIEW MyView AS ...` over it.",
+            "wrong_behavior": "The operand is `default_catalog`.`default_database`.`MyView`. listViews().get(operand) misses the YAML entry keyed `MyView`, so DROP VIEW prints 'view not found'. CREATE VIEW skips the already-exists check, and the duplicate registration throws from addView, which has no catch, so the client can crash.",
+            "evidence": "SqlCommandParser.java:125-130; CliClient.callDropView:627 and callCreateView `listViews(sessionId).get(name)`; LocalExecutor.listViews:333-338 keys by Environment table names, addView:302-308 has no try/catch.",
+            "confidence": 0.9
+          },
+          {
+            "title": "CREATE VIEW now accepts column lists and other clauses, then silently drops them",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 126,
+            "trigger": "`CREATE VIEW v (x, y) AS SELECT a, b FROM MyTable;` (likewise IF NOT EXISTS, COMMENT).",
+            "wrong_behavior": "The view is reported as created, but its columns are a, b instead of x, y, so later queries on x fail. IF NOT EXISTS on an existing view reports an error.",
+            "evidence": "Only getViewIdentifier and getOriginalQuery are kept. SqlToOperationConverter.convertCreateView:673-688 puts the aliases only in the schema, and originalQuery (line 690) does not include them. The old regex `CREATE\\s+VIEW\\s+(\\S+)\\s+AS` rejected the column-list form.",
+            "confidence": 0.88
+          },
+          {
+            "title": "Parser errors other than ValidationException are swallowed as 'unknown statement'",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 98,
+            "trigger": "A syntax error such as `SELECT * FORM t`, or a conversion error such as ALTER DATABASE on a missing database or CREATE CATALOG with an unknown type.",
+            "wrong_behavior": "catch(Throwable) returns empty, and no regex covers these commands any more. The user sees only 'Unknown or invalid SQL statement' with no line, column or cause, where the executor previously reported the detailed error.",
+            "evidence": "SqlCommandParser.java:92-99; SELECT/DDL constants no longer have patterns; SqlToOperationConverter.convertAlterDatabase:630-633 throws SqlConversionException; CliClient.parseCommand prints MESSAGE_UNKNOWN_SQL.",
+            "confidence": 0.92
+          },
+          {
+            "title": "INSERT with a leading SQL comment is now accepted but breaks executeUpdate",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 84,
+            "trigger": "`-- load\\nINSERT INTO MySink SELECT ...` via SOURCE or -u.",
+            "wrong_behavior": "It classifies as INSERT_INTO with the raw text. executeUpdateInternal buffers it with sqlUpdate, INSERT_SQL_PATTERN.matches fails and returns null, and callInsert throws NPE on programTarget.toString(). The buffered insert may also run with a later job.",
+            "evidence": "SqlCommandParser.java:105 operands = stmt; LocalExecutor.java:586-591 and 115; CliClient.callInsert calls programTarget.toString(). Whether the buffered operation is later submitted was not traced.",
+            "confidence": 0.75
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Legacy planner might not convert SHOW/EXPLAIN/DESCRIBE/CREATE VIEW now that their regexes are gone",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/sqlexec/SqlToOperationConverter.java",
+            "line": 154,
+            "reason": "The old planner converter has branches for all of these (lines 182-200)."
+          },
+          {
+            "title": "DESCRIBE's qualified, backticked operand may not resolve in getTableSchema",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java",
+            "line": 452,
+            "reason": "It is consumed by tableEnv.from(path), which parses it as an identifier (as createTemporaryView does at TableEnvironmentImpl.java:425), unlike useCatalog/useDatabase."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 14054,
+        "cache_read_input_tokens": 733402,
+        "cache_creation_input_tokens": 102886,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 14054,
+            "cacheReadInputTokens": 733402,
+            "cacheCreationInputTokens": 102886,
+            "webSearchRequests": 0,
+            "costUSD": 0.6254601999999999,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5587,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 102886,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6254601999999999,
+        "estimated_cost_usd": null,
+        "duration_s": 89.598
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CliClient.parseCommand",
+            "checked": "Traced exceptions from the parser to open(), submitUpdate and callSource, and checked which thread context classloader is active."
+          },
+          {
+            "location": "CliClient.callExplain",
+            "checked": "executeSql is wrapped in the classloader and failures become SqlExecutionException; ExplainOperation returns one row in both planners."
+          },
+          {
+            "location": "SqlCommandParser.parse / parseBySqlParser",
+            "checked": "Exception handling, fallback path, and how each operand is consumed downstream (USE, CREATE/DROP VIEW, INSERT, DESCRIBE)."
+          },
+          {
+            "location": "SqlCommandParser.parseByRegexMatching",
+            "checked": "EXPLAIN rewrite and fallback for commands without a regex."
+          },
+          {
+            "location": "SqlCommand enum / hasRegexPattern / SqlCommandCall",
+            "checked": "Null pattern is guarded in the regex loop; the removed constructor is part of this change."
+          },
+          {
+            "location": "SqlCompleter.getCommandHints",
+            "checked": "Pure filtering with no state or lifecycle effect."
+          },
+          {
+            "location": "Executor.getSqlParser",
+            "checked": "Parser is obtained and then used by the caller outside the executor."
+          },
+          {
+            "location": "LocalExecutor.getSqlParser",
+            "checked": "Looks up the current ExecutionContext on each call, so SET/RESET are picked up; no classloader wrapping on use."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "A validation error at parse time terminates the SQL client",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 256,
+            "trigger": "Type `SELECT xxx FROM MyTable;` (unknown column or table) interactively, or SOURCE a file or use -u with such a statement.",
+            "wrong_behavior": "parseBySqlParser throws SqlExecutionException. parseCommand does not catch it and neither does the open() loop, so the exception escapes and the whole CLI session exits, losing session state. Before this commit the error was caught in callSelect/callInsert and printed.",
+            "evidence": "SqlCommandParser.java:92-99 rethrows ValidationException as SqlExecutionException; CliClient.java:212-213 calls parseCommand outside any try (the only try covers readLine); SqlClient.java:202-215 handles it only at top level. The new test expects this exception for an unknown column.",
+            "confidence": 0.95
+          },
+          {
+            "title": "USE CATALOG and USE pass backtick-quoted names to APIs that expect raw names",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 148,
+            "trigger": "`USE CATALOG catalog1;` or `USE db1;`",
+            "wrong_behavior": "The operands become \"`catalog1`\" and \"`cat`.`db1`\". They are passed verbatim to tableEnv.useCatalog / useDatabase, which look up a catalog or database literally named with the backticks (and dots), so switching always fails.",
+            "evidence": "SqlCommandParser.java:146-152; CliClient.java:486-504 passes operands[0]; LocalExecutor.useCatalog/useDatabase call tableEnv.useCatalog/useDatabase directly; TableEnvImpl.scala:289-295 calls catalogManager.setCurrentCatalog/Database with the raw string.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Views are stored under a quoted qualified name and break when the session is rebuilt",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 125,
+            "trigger": "Create views v1 and v2 in the CLI, then `DROP VIEW v1;` (removeView rebuilds the ExecutionContext and re-registers the remaining views).",
+            "wrong_behavior": "The view name is now \"`default_catalog`.`default_database`.`v2`\". Rebuild calls registerTable(name, ...), which treats the whole string as a single object name, so v2 is registered under a literal backticked name and `SELECT * FROM v2` no longer resolves. A view depending on another view can make the rebuild fail. Also, DROP VIEW on a view declared in the environment YAML (keyed by its simple name) now reports that the view was not found.",
+            "evidence": "SqlCommandParser.java:122-128 uses asSerializableString(); LocalExecutor.addView stores ViewEntry under that name; ExecutionContext.java:686 calls tableEnv.registerTable(viewEntry.getName(), ...); TableEnvImpl.scala:297-298 uses UnresolvedIdentifier.of(name), with no parsing; CliClient.java:627 looks up listViews().get(qualifiedName).",
+            "confidence": 0.9
+          },
+          {
+            "title": "Parsing and validation run without the session's user-code classloader",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java",
+            "line": 460,
+            "trigger": "Start the client with --jar udf.jar, run `CREATE FUNCTION f AS 'com.example.F';`, then `SELECT f(a) FROM t;`. The same applies to other catalog code that loads classes through the context classloader during validation.",
+            "wrong_behavior": "SqlCommandParser.parse now validates the query on the CLI thread outside context.wrapClassLoader. FunctionCatalog loads the class from the context classloader, which lacks the user jar, so the statement fails at parse time (an error, client exit or 'unknown SQL'), although execution would have worked inside wrapClassLoader.",
+            "evidence": "LocalExecutor.getSqlParser returns the raw parser; CliClient.java:256 invokes parse with no wrapping; FunctionCatalog.java:629-632 uses Thread.currentThread().getContextClassLoader().loadClass. Every other executor path (executeSql, sqlUpdate) wraps. The exact exception type surfaced was not traced.",
+            "confidence": 0.8
+          },
+          {
+            "title": "INSERT preceded by a comment is classified as INSERT but crashes with a NullPointerException",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 109,
+            "trigger": "SOURCE a file containing `-- load data\\nINSERT INTO sink SELECT ...`.",
+            "wrong_behavior": "The SQL parser accepts it as INSERT_INTO with the raw text, comment included. executeUpdateInternal buffers it with sqlUpdate, then INSERT_SQL_PATTERN does not match because the text starts with `--`, so it returns null without submitting. callInsert prints 'submitted' and then programTarget.toString() throws an NPE that ends the client.",
+            "evidence": "SqlCommandParser.java:105-111 keeps stmt as the operand; LocalExecutor.java:115-116 pattern is anchored by matches(), and executeUpdateInternal returns null on mismatch; CliClient.java:575-577 dereferences the result. Before this commit the regex rejected such input as unknown SQL.",
+            "confidence": 0.85
+          },
+          {
+            "title": "Parser errors other than ValidationException are swallowed",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 94,
+            "trigger": "A statement with a syntax error, such as `SELECT a FROM t WHERE;`, or a converter TableException or CatalogException.",
+            "wrong_behavior": "catch (Throwable) returns empty, and none of these statement types has a regex any more, so the user only sees 'Unknown or invalid SQL statement' with the detailed cause lost. Previously the statement reached execution and the parser error was printed.",
+            "evidence": "SqlCommandParser.java:92-99 and the removed regex entries for SELECT/INSERT/CREATE; CliClient.java:257-258 prints only MESSAGE_UNKNOWN_SQL.",
+            "confidence": 0.85
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "getSqlParser could return a stale parser after SET or RESET",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java",
+            "line": 460,
+            "reason": "It calls getExecutionContext(sessionId) on every parse, and CliClient.parseCommand does not cache the parser."
+          },
+          {
+            "title": "The batch legacy table environment might not provide getParser",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java",
+            "line": 463,
+            "reason": "TableEnvImpl.scala:1020 implements getParser, so the TableEnvironmentInternal cast and call work there."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 12381,
+        "cache_read_input_tokens": 502162,
+        "cache_creation_input_tokens": 95311,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 12381,
+            "cacheReadInputTokens": 502162,
+            "cacheCreationInputTokens": 95311,
+            "webSearchRequests": 0,
+            "costUSD": 0.5552982,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5071,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 95311,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.5552982,
+        "estimated_cost_usd": null,
+        "duration_s": 78.948
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CliClient.parseCommand",
+            "checked": "Traced exceptions from SqlCommandParser.parse to open(), submitUpdate and callSource; none are caught."
+          },
+          {
+            "location": "CliClient.callExplain",
+            "checked": "executeSql wraps exceptions; ExplainOperation returns a one-row, one-column result, so collect().next() works."
+          },
+          {
+            "location": "SqlCommandParser.parse",
+            "checked": "Trim and semicolon stripping, then parser first and regex fallback; leading comments traced downstream."
+          },
+          {
+            "location": "SqlCommandParser.parseBySqlParser: exception handling",
+            "checked": "ValidationException is rethrown; all other errors are swallowed and fall back to regex."
+          },
+          {
+            "location": "SqlCommandParser.parseBySqlParser: operation mapping",
+            "checked": "Checked each operand against its consumer in CliClient and LocalExecutor, and operation subclassing."
+          },
+          {
+            "location": "SqlCommandParser.parseByRegexMatching",
+            "checked": "Skips patternless commands; EXPLAIN prefix is correct for plain 'EXPLAIN SELECT'."
+          },
+          {
+            "location": "SqlCommand enum, constructors, hasOperands, hasRegexPattern, SqlCommandCall",
+            "checked": "Null patterns are guarded; the removed one-argument constructor has no main-code use seen."
+          },
+          {
+            "location": "SqlCompleter.getCommandHints",
+            "checked": "Only regex commands are hinted now; the tests show this is intended."
+          },
+          {
+            "location": "Executor.getSqlParser / removal of explainStatement",
+            "checked": "Interface change within the sql-client."
+          },
+          {
+            "location": "LocalExecutor.getSqlParser",
+            "checked": "Returns the raw planner parser with no classloader wrapping, unlike sibling methods."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "USE and USE CATALOG pass backtick-quoted names to APIs that expect raw names",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 144,
+            "trigger": "`USE CATALOG catalog1;` or `USE db1;` for an existing catalog or database.",
+            "wrong_behavior": "The operand is \"`catalog1`\" for USE CATALOG and \"`default_catalog`.`db1`\" for USE. LocalExecutor passes it unparsed to tableEnv.useCatalog/useDatabase, which look it up literally. Every switch fails with 'does not exist', so both commands are completely broken.",
+            "evidence": "SqlCommandParser.java:142-148 formats the operands. CliClient.callUseCatalog/callUseDatabase pass operands[0] through. LocalExecutor.java:425,440 call useCatalog/useDatabase directly. CatalogManager.java:224-226 does catalogs.get(name), and 262 does databaseExists(databaseName) on the literal string.",
+            "confidence": 0.99
+          },
+          {
+            "title": "Validation errors thrown while parsing are uncaught and terminate the SQL client",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 256,
+            "trigger": "A typo such as `SELECT xxx FROM MyTable;`, an unknown table, or `ALTER TABLE missing ...`, typed interactively, run via SOURCE, or passed with -u.",
+            "wrong_behavior": "parseBySqlParser throws SqlExecutionException. parseCommand does not catch it, and open() calls parseCommand outside any try. The exception leaves the REPL and the client exits, losing the session, instead of printing the error.",
+            "evidence": "SqlCommandParser.java:100-106 throws. CliClient.java:255-261 has no catch. In open(), `parseCommand(line)` follows the readLine try/catch block. submitUpdate and callSource call it the same way.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Parsing runs without the session's user classloader",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java",
+            "line": 460,
+            "trigger": "A SELECT, INSERT, CREATE VIEW or EXPLAIN that references a catalog function whose class is only in a --jar/--library dependency.",
+            "wrong_behavior": "The parser now validates and converts to rel on the CLI thread with the system context classloader. Loading the UDF class fails, and the statement errors (and can kill the client via the uncaught path) although the same statement worked before.",
+            "evidence": "getSqlParser returns the raw parser, and SqlCommandParser calls sqlParser.parse directly. Sibling methods use context.wrapClassLoader (LocalExecutor.java:397, 692). FunctionDefinitionUtil.java:53 loads classes through Thread.currentThread().getContextClassLoader(). Not run.",
+            "confidence": 0.85
+          },
+          {
+            "title": "DROP VIEW and CREATE VIEW use fully qualified names against a view map keyed by simple names",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 125,
+            "trigger": "A view `v` defined in the environment YAML, then `DROP VIEW v;` or `CREATE VIEW v AS ...`.",
+            "wrong_behavior": "The operand is \"`default_catalog`.`default_database`.`v`\", but listViews() is keyed by \"v\". DROP VIEW reports view not found. CREATE VIEW skips the already-exists check, and addView then throws a ValidationException that callCreateView does not catch (it catches only SqlExecutionException), so the client crashes. A view created in the CLI is also stored under the qualified name, resolved against whatever catalog and database were current.",
+            "evidence": "SqlCommandParser.java:121-127 uses asSerializableString(). CliClient.callDropView/callCreateView do listViews(sessionId).get(name). LocalExecutor.java:305-307 keys the map by the given name, and YAML entries use their declared name.",
+            "confidence": 0.92
+          },
+          {
+            "title": "CREATE VIEW drops the column list, comment, TEMPORARY and IF NOT EXISTS",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 123,
+            "trigger": "`CREATE VIEW v (x, y) AS SELECT a, b FROM MyTable;`",
+            "wrong_behavior": "Only getOriginalQuery() is forwarded, which has no aliases. The view is created with columns a, b and reported as successful, so later queries on x fail. With IF NOT EXISTS on an existing view, an error is printed instead of a no-op.",
+            "evidence": "SqlToOperationConverter.java:673-690 applies the aliases only to the schema, and originalQuery is the unparsed query node alone. SqlCommandParser.java:123-124 takes just the name and query, and LocalExecutor.addView builds the view from sqlQuery(query).",
+            "confidence": 0.95
+          },
+          {
+            "title": "Statements with a leading comment pass parsing but hit the INSERT regex and NPE",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 111,
+            "trigger": "`SOURCE` a file, or `-u` a statement, containing `-- load\\nINSERT INTO MySink SELECT ...`.",
+            "wrong_behavior": "The new parser path classifies it as INSERT_INTO with the raw text. executeUpdateInternal buffers the insert via sqlUpdate, then INSERT_SQL_PATTERN fails on the leading comment and returns null. callInsert calls programTarget.toString() and throws an NPE that crashes the client. No job is submitted, and the insert stays buffered in the table environment.",
+            "evidence": "SqlCommandParser.java:111 sets operands to stmt, comment included. LocalExecutor.java:115 and 589-591 use matches() on the trimmed statement and return null. CliClient.callInsert prints programTarget.toString().",
+            "confidence": 0.9
+          },
+          {
+            "title": "Non-validation planner errors are swallowed and reported as unknown SQL",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 101,
+            "trigger": "A syntactically valid statement whose conversion throws TableException, SqlConversionException or UnsupportedOperationException, e.g. an unsupported DDL feature on the old planner (watermark or computed column), or a syntax error in any DDL or query.",
+            "wrong_behavior": "catch(Throwable) returns empty, and no regex exists for these commands any more. The user sees only 'Unknown or invalid SQL statement', and the real cause is lost. Previously execution printed the underlying exception.",
+            "evidence": "SqlCommandParser.java:99-107. The CREATE_TABLE, SELECT and similar enum entries no longer have patterns. Old planner SqlToOperationConverter.java:214-227 throws SqlConversionException.",
+            "confidence": 0.85
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "ALTER TABLE partition and constraint operations might no longer be recognized",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 119,
+            "reason": "AddPartitions, DropPartitions, AlterPartition and the constraint operations all extend AlterTableOperation, so they map to ALTER_TABLE."
+          },
+          {
+            "title": "DESCRIBE with a backtick-qualified operand might fail lookup",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 164,
+            "reason": "getTableSchema uses tableEnv.from(path), which runs parser.parseIdentifier (TableEnvironmentImpl.java:453-455), so quoted qualified names resolve."
+          },
+          {
+            "title": "CREATE CATALOG and DROP CATALOG hit the default 'Unsupported command' branch",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 352,
+            "reason": "The switch is unchanged, and the old regex also produced these commands, so the failure predates this commit."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 13261,
+        "cache_read_input_tokens": 444811,
+        "cache_creation_input_tokens": 110747,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 12,
+            "outputTokens": 13261,
+            "cacheReadInputTokens": 444811,
+            "cacheCreationInputTokens": 110747,
+            "webSearchRequests": 0,
+            "costUSD": 0.6201031,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6097,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 110747,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6201031,
+        "estimated_cost_usd": null,
+        "duration_s": 84.838
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The quoted operands reach CatalogManager.setCurrentCatalog/setCurrentDatabase, which do literal lookups without identifier parsing."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. SqlExecutionException thrown in parse is not caught in parseCommand, open(), callSource or submitUpdate. SqlClient treats it as fatal."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C4",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. FunctionDefinitionUtil loads classes via the thread context classloader, and only ExecutionContext.wrapClassLoader sets it to the session loader. The new parse call is not wrapped."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "statements-C4",
+              "runtime-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed, same root cause: the serialized qualified identifier is used as the view key. YAML views are missed by listViews().get, and a rebuild calls registerTable, which takes the name literally."
+          },
+          {
+            "ids": [
+              "contracts-C6",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. Aliases live only in the CatalogView schema, while the CLI forwards only the name and originalQuery. The old regex rejected the column-list form."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "runtime-C6",
+              "statements-C7"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. SqlParserException, TableException and SqlConversionException are not ValidationException, so they are swallowed. The regex fallback for these statements was removed."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "runtime-C5",
+              "statements-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The raw text with its comment fails INSERT_SQL_PATTERN.matches(), executeUpdateInternal returns null after sqlUpdate buffered the insert, and callInsert dereferences null."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "No contrary evidence. The old planner's TableEnvImpl also executes ExplainOperation and DescribeTableOperation."
+          },
+          {
+            "ids": [
+              "contracts-D2",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "getTableSchema uses tableEnv.from(path), which parses the path as an identifier, so the quoted name resolves."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "getSqlParser fetches the current execution context on every call, so there is no stale parser."
+          },
+          {
+            "ids": [
+              "runtime-D2"
+            ],
+            "decision": "drop",
+            "reason": "The legacy table environment provides getParser, so the cast and call work."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The partition and constraint operations are subclasses of AlterTableOperation, so they are still recognized."
+          },
+          {
+            "ids": [
+              "statements-D3"
+            ],
+            "decision": "drop",
+            "reason": "The callCommand switch lacks CREATE_CATALOG/DROP_CATALOG cases, but the old regex reached the same default branch, so this predates the commit."
+          },
+          {
+            "ids": [
+              "judge-1"
+            ],
+            "decision": "report",
+            "reason": "Added by the judge. SqlCompleter now filters on hasRegexPattern, which removes completion for every command moved to the SQL parser."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "USE CATALOG and USE pass backtick-quoted names to APIs that expect raw names",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 135,
+            "failure": "`USE CATALOG catalog1;` produces the operand \"`catalog1`\", and `USE db1;` produces \"`default_catalog`.`db1`\" (line 139). CliClient and LocalExecutor pass these unparsed to tableEnv.useCatalog/useDatabase. CatalogManager then does `catalogs.get(catalogName)` and `databaseExists(databaseName)` on the literal string. Every switch fails with 'does not exist', so both commands are broken.",
+            "fix": "Pass the raw `getCatalogName()` for USE CATALOG. For USE, pass the raw catalog and database names and have the executor call useCatalog then useDatabase, or run the original statement through executor.executeSql. Update the expected operands in SqlCommandParserTest."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Validation errors thrown while parsing are uncaught and terminate the SQL client",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/CliClient.java",
+            "line": 256,
+            "failure": "A typo such as `SELECT xxx FROM MyTable;` or an unknown table makes parseBySqlParser throw SqlExecutionException. parseCommand does not catch it, and open(), callSource and submitUpdate call parseCommand outside any try. The exception reaches SqlClient, which reports 'Unexpected exception. This is a bug' and exits, losing the session. Before this commit the error was printed by callSelect/callInsert and the prompt continued.",
+            "fix": "In parseCommand, catch SqlExecutionException around SqlCommandParser.parse, call printExecutionException(e) and return Optional.empty()."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Statements are parsed and validated outside the session's user-code classloader",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/gateway/local/LocalExecutor.java",
+            "line": 463,
+            "failure": "Start the client with `--jar udf.jar`, run `CREATE FUNCTION f AS 'com.example.F'`, then `SELECT f(a) FROM t`. getSqlParser returns the raw parser, and CliClient validates the query on the CLI thread without context.wrapClassLoader. FunctionDefinitionUtil loads the class through the thread context classloader, which lacks the user jar, so validation fails with ClassNotFoundException wrapped in a ValidationException. Previously such statements were only validated inside wrapClassLoader and worked.",
+            "fix": "Return a Parser wrapper from LocalExecutor.getSqlParser whose parse and parseIdentifier delegate inside context.wrapClassLoader(...)."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Views are keyed by a quoted, fully qualified name, breaking YAML views and session rebuilds",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 118,
+            "failure": "CREATE VIEW and DROP VIEW now use asSerializableString(), e.g. \"`default_catalog`.`default_database`.`v`\", as the key into the environment's view map. For a view `v` declared in the YAML file, `DROP VIEW v` reports 'not found', and `CREATE VIEW v` skips the exists check and hits an uncaught ValidationException from addView that kills the client. After creating v1 and v2 in the CLI, `DROP VIEW v1` rebuilds the ExecutionContext, whose registerView calls registerTable(name). That method treats the whole quoted string as one object name, so `SELECT * FROM v2` no longer resolves.",
+            "fix": "Use one consistent view key. Either pass the name as the user wrote it, as before, or normalize YAML names to the same qualified form and make ExecutionContext.registerView call createTemporaryView(path, ...), which parses the identifier."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "INSERT with a leading comment is accepted but ends in a NullPointerException",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 108,
+            "failure": "Run `-- load\\nINSERT INTO MySink SELECT ...` through SOURCE or -u. The SQL parser now classifies it as INSERT_INTO and keeps the raw text, comment included, as the operand. LocalExecutor.executeUpdateInternal buffers the insert with sqlUpdate, then INSERT_SQL_PATTERN.matches() fails on the leading comment and it returns null without submitting a job. callInsert prints 'submitted' and then throws an NPE on programTarget.toString(), which ends the client; the old regex simply rejected this input.",
+            "fix": "Do not re-detect INSERT by regex in executeUpdateInternal. Decide from the parsed operation or command type, or strip leading comments before matching."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "CREATE VIEW accepts a column list and IF NOT EXISTS but silently drops them",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 118,
+            "failure": "`CREATE VIEW v (x, y) AS SELECT a, b FROM MyTable;` is now accepted, but only the identifier and getOriginalQuery() are forwarded. convertCreateView applies the column aliases only to the CatalogView schema, not to the query text. The view is reported as created with columns a and b, so `SELECT x FROM v` fails. `IF NOT EXISTS` on an existing view likewise prints an error instead of being a no-op.",
+            "fix": "Execute the original CREATE VIEW statement through the table environment, or carry the aliases and the ignoreIfExists flag into addView. At minimum, reject these clauses with a clear error."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Syntax and conversion errors are swallowed and shown as 'Unknown or invalid SQL statement'",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCommandParser.java",
+            "line": 97,
+            "failure": "For `SELECT * FORM t`, or DDL whose conversion throws SqlConversionException or TableException, `catch (Throwable)` returns Optional.empty(). The regex patterns for SELECT, INSERT and DDL were removed, so the fallback cannot match either. The user sees only the generic unknown-statement message, without the line, column or cause. Previously the statement reached the executor and the underlying error was printed.",
+            "fix": "Keep the caught exception. If the regex fallback finds no match, throw a SqlExecutionException with it as the cause, and print that in parseCommand."
+          },
+          {
+            "severity": "MINOR",
+            "title": "Tab completion is lost for every command moved to the SQL parser",
+            "file": "flink-table/flink-sql-client/src/main/java/org/apache/flink/table/client/cli/SqlCompleter.java",
+            "line": 102,
+            "failure": "getCommandHints now keeps only commands with a regex pattern. SELECT, INSERT INTO, USE CATALOG, SHOW TABLES, CREATE TABLE, DESCRIBE and others no longer have one, so they vanish from COMMAND_HINTS. For example, completing `use cat` or `show t` no longer gets a command hint for CATALOG or TABLES. These hints were offered before this commit.",
+            "fix": "Remove the hasRegexPattern filter and build hints for all commands. Mark the pattern-less no-operand commands (the SHOW_* ones) explicitly so hasOperands() still decides the trailing ';' correctly."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 10591,
+        "cache_read_input_tokens": 358068,
+        "cache_creation_input_tokens": 89839,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 10,
+            "outputTokens": 10591,
+            "cacheReadInputTokens": 358068,
+            "cacheCreationInputTokens": 89839,
+            "webSearchRequests": 0,
+            "costUSD": 1.0021856,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3198,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 89839,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.0021856,
+        "estimated_cost_usd": null,
+        "duration_s": 81.542
+      }
+    }
+  ],
+  "audit": null,
+  "timestamp": "2026-12-24T14:15:33.323006+00:00"
+}

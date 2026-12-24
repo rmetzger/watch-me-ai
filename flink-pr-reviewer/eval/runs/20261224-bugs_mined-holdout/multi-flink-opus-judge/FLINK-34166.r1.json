@@ -1,0 +1,882 @@
+{
+  "eval_set": "bugs_mined",
+  "sample_id": "FLINK-34166",
+  "subsystem": "table-runtime",
+  "split": "holdout",
+  "introducing_sha": "3f18cafa0581613ef9900da0478b3501617dc64f",
+  "variant_name": "multi-flink-opus-judge",
+  "variant_hash": "c3ba07b781a6",
+  "skill": "custom-flink-review-multi",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## 1. [BLOCKING] State keyed only by lookup key: input rows sharing a key overwrite and clear each other's result\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java:360`\n\n- **Failure:** Two live input rows can have the same lookup key, e.g. `max(a)` is 5 for groups b1 and b2 joined on `a`, or all lookup keys are constants so every row shares one entry. The second insert calls deleteState() and replaces the first row's saved result, and the first retraction then uses that result and clears the state. The next retraction finds null: an inner join emits nothing, so a stale row stays downstream forever, and a left join retracts a null-padded row that was never emitted. If the dimension row changed between the two inserts, the first retraction also carries the wrong right-side values.\n- **Fix:** Keep the materialized result per input row within the lookup key, e.g. a MapState keyed by the input's upsert key (or the full input row with a reference count), and clear only that entry on retraction.\n\n## 2. [BLOCKING] Right rows rejected by the join condition are stored and later retracted\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/LookupJoinCodeGenerator.scala:402`\n\n- **Failure:** With a residual condition such as `ON T.a = D.id AND D.age > T.c`, the generated collect() calls onCollect(record) before `$bodyCode`, which contains the `if (condition)` guard. The rejected row is therefore written to state and `collected` is set to true. On the following -U/-D, an inner join emits a DELETE for a joined row it never produced. A left join that emitted (left, null) instead deletes (left, right), so the null-padded row is never retracted.\n- **Fix:** Invoke the listener only when the condition passes, i.e. move the onCollect call inside the guarded body next to outputResult, so a fully filtered lookup is treated as a miss.\n\n## 3. [BLOCKING] Looked-up rows are put in state without a copy although the calc reuses its output row\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java:191`\n\n- **Failure:** With the heap state backend and a projection on the dimension table (LookupJoinWithCalcRunner), the generated calc emits the same reused GenericRowData instance for every row. updateState stores that reference directly, and the heap state map does not copy on put. After looking up key 1 and then key 2, the state of key 1 holds key 2's values, so retracting key 1 emits the wrong right row. With several matches for one key, the list holds N references to the last match.\n- **Fix:** Store a copy in updateState: `row = serializer.copy(row)` before `uniqueState.update(row)` and `rows.add(row)`.\n\n## 4. [BLOCKING] Inner join emits a spurious DELETE with null right side after a lookup miss\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java:138`\n\n- **Failure:** For an INNER join, an insert whose lookup finds nothing (or whose matches are all filtered by the calc) emits nothing, but emptyRow is still stored in state. When the matching -U/-D arrives, collectDeleteRow emits DELETE(left, null, null) without checking the join type. Downstream aggregates and sinks receive a retraction for a row that never existed, which corrupts counts and sums. testTemporalInnerJoinWithFilterLookupKeyContainsPk currently asserts this wrong output.\n- **Fix:** On retraction, skip the output when the stored row is the empty marker and the join is not a left outer join. Keep the marker so a miss can still be told apart from expired state, and correct the test expectation.\n\n## 5. [MAJOR] State TTL is never applied when the lookup key does not contain the primary key\n`flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java:98`\n\n- **Failure:** When `table.exec.state.ttl` is set and lookupKeyContainsPrimaryKey is false, open() calls getRuntimeContext().getState(valueStateDescriptor) before valueStateDescriptor.enableTimeToLive(ttlConfig). The state is created from a descriptor without TTL, so the later call has no effect. The \"values\" state never expires and grows without bound despite the configured retention.\n- **Fix:** Move the `if (ttlConfig.isEnabled())` block before the getState call, as the unique-value branch already does.\n\n## 6. [MAJOR] Primary-key check compares calc output indices with table indices, wrongly selecting single-row state\n`flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/common/CommonPhysicalLookupJoin.scala:288`\n\n- **Failure:** getOutputIndexesOfTemporalTablePrimaryKey returns positions in the calc output, but allLookupKeys is keyed by table source column index. For a dimension table (type, id PRIMARY KEY, name) joined with `ON D.type = 1` and selecting id and name, the calc drops the constant column, so the PK moves to output index 0, which matches the lookup key index of `type`. lookupKeyContainsPrimaryKey() then returns true although the lookup can return many rows. This commit uses that flag to choose uniqueState, which keeps only the last match, so a retraction removes one joined row and leaves the others downstream.\n- **Fix:** In lookupKeyContainsPrimaryKey, compare the table's own primary key indexes (getPrimaryKeyIndexesOfTemporalTable) with allLookupKeys instead of the remapped output indexes.\n\n## 7. [MAJOR] New shuffle on lookup keys is not modeled by the planner, so changes of one upsert key can be reordered\n`flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java:381`\n\n- **Failure:** With parallelism > 1 and an upstream `GROUP BY b` with `max(a)` joined on `a`, an update of `a` from 1 to 2 sends -U(b,1) and +U(b,2) to different subtasks, and their outputs can arrive downstream in either order. FlinkRelMdUpsertKeys still reports the left upsert key {b} for lookup joins, explicitly because there is \"no shuffle on join keys by default\", so the planner believes order per b is preserved. For an upsert sink with primary key (b, D.name) no sink materializer is added. If both dimension rows have the same name, a late DELETE removes the row that the newer +U just wrote.\n- **Fix:** Make the planner aware of the shuffle: when the lookup join is materialized, keep only left upsert keys contained in the lookup keys (filterKeys, as for regular joins) and derive the sink's upsertMaterialize from that. Alternatively, partition by the input's upsert key instead of the lookup key.",
+  "review_usage": {
+    "input_tokens": 64,
+    "output_tokens": 53966,
+    "cache_read_input_tokens": 2842731,
+    "cache_creation_input_tokens": 407072,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 56,
+        "outputTokens": 42492,
+        "cacheReadInputTokens": 2533725,
+        "cacheCreationInputTokens": 298985,
+        "webSearchRequests": 0,
+        "costUSD": 1.8743445,
+        "thinkingTokens": 17992,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 298985
+      },
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 11474,
+        "cacheReadInputTokens": 309006,
+        "cacheCreationInputTokens": 108087,
+        "webSearchRequests": 0,
+        "costUSD": 1.1560092,
+        "thinkingTokens": 3702,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 108087
+      }
+    },
+    "reported_cost_usd": 3.0303537,
+    "estimated_cost_usd": null,
+    "duration_s": 186.69400000000002
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "For an INNER join, an insert whose lookup finds nothing ... emits nothing, but emptyRow is still stored in state. When the matching -U/-D arrives, collectDeleteRow emits DELETE(left, null, null) without checking the join type.",
+    "reasoning": "Finding #4 states the ground-truth root cause exactly. An emptyRow placeholder is stored after a lookup miss, and the retraction path emits it through collectDeleteRow without checking the join type, so an inner join gets a spurious null-padded DELETE. It names the right file and proposes the right fix.\n\nThe review has 7 distinct findings. The others describe concrete failure mechanisms in the same change: state keyed only by lookup key, rows rejected by the join condition being stored, missing row copies, TTL ordering, primary-key index mismatch, and shuffle reordering. None is stylistic or pedantic. I did not verify them against the code, but each is specific and plausible, so none is counted as noise.",
+    "total_findings": 7,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 492,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3630,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 492,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3630,
+          "webSearchRequests": 0,
+          "costUSD": 0.0197221,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3630,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0197221,
+      "estimated_cost_usd": null,
+      "duration_s": 3.779
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "ee11fab1ef89",
+  "scoring_hash": "65a0f08e5256",
+  "stages": [
+    {
+      "name": "contracts",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CommonExecLookupJoin: imports and LOOKUP_JOIN_MATERIALIZE_TRANSFORMATION",
+            "checked": "Compared with the StreamExecLookupJoin producedTransformations list; the new name is not declared."
+          },
+          {
+            "location": "CommonExecLookupJoin.createJoinTransformation (branch into stateful path)",
+            "checked": "Condition !inputInsertOnly && upsertMaterialize; traced upsertMaterialize from StreamNonDeterministicUpdatePlanVisitor and JSON properties in StreamExecLookupJoin."
+          },
+          {
+            "location": "CommonExecLookupJoin.createSyncLookupJoinWithState",
+            "checked": "TTL config source, serializer row type, state key choice, partitioner and parallelism, uid."
+          },
+          {
+            "location": "CommonExecLookupJoin.setSingletonParallelism",
+            "checked": "Sets parallelism and max parallelism to 1 for the empty-key case."
+          },
+          {
+            "location": "CommonExecLookupJoin createAsyncLookupJoin / getProjectionOutputRelDataType / getRightOutputRowType / createSyncLookupJoinFunction",
+            "checked": "Refactor keeps the null-projection fallback and the same types passed to codegen."
+          },
+          {
+            "location": "LookupJoinUtil.getLookupFunction",
+            "checked": "requireSyncLookup check against the order of the provider branches."
+          },
+          {
+            "location": "LookupJoinCodeGenerator.generateCollector / generateTableFunctionCollectorForJoinTable",
+            "checked": "Position of the listener callback relative to the join condition; callers of the changed return type."
+          },
+          {
+            "location": "ListenableCollector",
+            "checked": "Listener default and accessor; only the lookup codegen and tests subclass it."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper constructor and fields",
+            "checked": "Serializability and argument order at the call site."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.open",
+            "checked": "TTL order compared for both branches, runner lifecycle, listener registration."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.initEmptyRow",
+            "checked": "Arity equals the right row field count; meaning of the all-null marker on retraction."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.processElement / collectDeleteRow",
+            "checked": "Accumulate and retract paths, row kinds, inner vs left join, state sharing per key."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.close / deleteState / updateState / FetchedRecordListener / stateStaledErrorHandle",
+            "checked": "Object aliasing of stored rows, calc output reuse, stale-state handling."
+          },
+          {
+            "location": "LookupJoinRunner (prepareCollector/doFetch/padNullForLeftJoin/close)",
+            "checked": "The split keeps the original order and behavior."
+          },
+          {
+            "location": "LookupJoinWithCalcRunner",
+            "checked": "Generic type change only; the calc runs before the listener and reuses its output row."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "State is keyed only by lookup key, so left rows sharing a key overwrite and clear each other's state",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 360,
+            "trigger": "Two upstream rows (e.g. two groups with max(a)=3, or any rows when all lookup keys are constants) join on the same key. Both are inserted, then each is retracted.",
+            "wrong_behavior": "The first retraction clears the shared state. The second finds null and takes stateStaledErrorHandle: an inner join emits no retraction (stale row stays in the sink) and a left join retracts a null-padded row. If the source changed between the two inserts, the first retraction also uses the wrong right values.",
+            "evidence": "The key selector uses only FieldRefLookupKey indices, or EmptyRowDataKeySelector (CommonExecLookupJoin.java:360-380). KeyedLookupJoinWrapper.processElement calls deleteState() on every accumulate and every retract and holds one value or list per key, with no left-row identity.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Right rows rejected by the join condition are still saved and later retracted",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/LookupJoinCodeGenerator.scala",
+            "line": 401,
+            "trigger": "A lookup join with a residual ON condition: the fetched row fails the condition, then the left row is retracted.",
+            "wrong_behavior": "An inner join emits a DELETE for a joined row it never emitted. A left join emitted (left, null) but deletes (left, right values), leaving the null-padded row behind.",
+            "evidence": "onCollect is generated before $bodyCode, which holds the `if (condition)`. FetchedRecordListener stores the raw record and sets collected=true, so no emptyRow is stored even though padNullForLeftJoin pads because isCollected() is false.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Stored rows alias the reused calc output object",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 196,
+            "trigger": "Heap state backend, a lookup join with a filter or projection calc on the temporal table (LookupJoinWithCalcRunner). Either several matches for one left row, or later lookups for other keys before a retraction.",
+            "wrong_behavior": "The list holds N references to the same GenericRowData, so retraction emits the last match N times. In the PK/unique-value case, state for different keys points to the same object, so a retraction emits another key's right row.",
+            "evidence": "generateCalcMapFunction goes through CalcCodeGenerator to generateResultExpression with reusedOutRow=true: one member GenericRowData per calc instance. updateState does rows.add(row) / uniqueState.update(row) with no serializer.copy, and the heap backend stores references. The async sibling copies right rows with its serializer. Connector-reused rows would be affected the same way.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Lookup miss in an inner join stores an empty row, and retraction emits a spurious DELETE",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 140,
+            "trigger": "Inner join: insert a left row whose lookup returns nothing (or is filtered by the calc), then delete or update_before it.",
+            "wrong_behavior": "Emits DELETE (left, null, null) for a row that was never emitted, which corrupts downstream aggregates and sinks.",
+            "evidence": "processElement calls updateState(emptyRow) whenever !collected, regardless of isLeftOuterJoin. The retract path calls collectDeleteRow for whatever is stored. KeyedLookupJoinHarnessTest.testTemporalInnerJoinWithFilterLookupKeyContainsPk even expects deleteRecord(3,\"c\",null,null) for an inner join.",
+            "confidence": 0.95
+          },
+          {
+            "title": "State TTL is never applied when the lookup key does not contain the primary key",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 112,
+            "trigger": "table.exec.state.ttl > 0 and a lookup join whose keys do not contain the temporal table's primary key.",
+            "wrong_behavior": "The list state never expires, so state grows without bound despite the configured retention.",
+            "evidence": "state = getRuntimeContext().getState(valueStateDescriptor) runs before valueStateDescriptor.enableTimeToLive(ttlConfig). The PK branch above uses the correct order.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Primary-key detection mixes calc output indices with table lookup-key indices, and now selects single-row state",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/common/CommonPhysicalLookupJoin.scala",
+            "line": 288,
+            "trigger": "A temporal table calc that reorders columns, e.g. a PK at table index 1 projected to output index 0, with the lookup on the non-PK table column 0 that returns several rows.",
+            "wrong_behavior": "lookupKeyContainsPrimaryKey() returns true, the wrapper uses a single-value state, and retraction removes only the last matched row. The other joined rows stay downstream.",
+            "evidence": "getOutputIndexesOfTemporalTablePrimaryKey remaps PK indices to calc output positions, but allLookupKeys is keyed by table source indices. The helper is pre-existing; this commit newly relies on it to choose uniqueState. Open step: whether the optimizer keeps a reordering calc on the temporal side for a given source.",
+            "confidence": 0.55
+          },
+          {
+            "title": "UPDATE_BEFORE inputs are emitted as DELETE",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 163,
+            "trigger": "Input sends UPDATE_BEFORE/UPDATE_AFTER and the materializing lookup join handles the UPDATE_BEFORE.",
+            "wrong_behavior": "The output row kind becomes DELETE, so an update reaches downstream as delete plus update_after. A changelog or upsert sink sees a transient delete, and the node's declared changelog kind is not honored. The stale-state left-join path keeps the input kind, so the two paths disagree.",
+            "evidence": "collectDeleteRow hardcodes outRow.setRowKind(RowKind.DELETE). The sibling LookupJoinRunner.padNullForLeftJoin and the generated collector keep in.getRowKind().",
+            "confidence": 0.6
+          },
+          {
+            "title": "requireSyncLookup can still return an async function",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/LookupJoinUtil.java",
+            "line": 185,
+            "trigger": "A connector's provider implements both AsyncLookupFunctionProvider and TableFunctionProvider, and the materializing path requires a sync function.",
+            "wrong_behavior": "The check passes because the provider is a TableFunctionProvider, but the earlier AsyncLookupFunctionProvider branch returns the async function, and the cast to TableFunction in createJoinTransformation throws ClassCastException.",
+            "evidence": "Branch order at LookupJoinUtil.java:195-216; CommonExecLookupJoin.java:261 casts to TableFunction<Object>. Such a dual provider is unusual.",
+            "confidence": 0.4
+          },
+          {
+            "title": "New materialize transformation is missing from the ExecNode's producedTransformations",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecLookupJoin.java",
+            "line": 53,
+            "trigger": "Any materializing lookup join: its operator uid ends in lookup-join-materialize.",
+            "wrong_behavior": "The node metadata, meant for plan validation and migration, lists only lookup-join, so it does not describe the stateful operator that now exists. StreamExecSink lists all its transformation names.",
+            "evidence": "StreamExecLookupJoin.java:53 versus CommonExecLookupJoin.java:395. No runtime consumer that fails on this was found.",
+            "confidence": 0.4
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Old compiled plans lack requireUpsertMaterialize",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExecLookupJoin.java",
+            "line": 121,
+            "reason": "A primitive boolean creator parameter defaults to false when absent, and the field is serialized with NON_DEFAULT, so older plans keep the stateless path."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 13943,
+        "cache_read_input_tokens": 598894,
+        "cache_creation_input_tokens": 103448,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 14,
+            "outputTokens": 13943,
+            "cacheReadInputTokens": 598894,
+            "cacheCreationInputTokens": 103448,
+            "webSearchRequests": 0,
+            "costUSD": 0.6131394,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5854,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 103448,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6131394,
+        "estimated_cost_usd": null,
+        "duration_s": 89.828
+      }
+    },
+    {
+      "name": "runtime",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CommonExecLookupJoin.createJoinTransformation / createSyncLookupJoinWithState",
+            "checked": "Branch selection, TTL config, key selector, partitioner, parallelism and the state key. State is keyed only by the lookup-key fields (concerns 4 and 5). Max-parallelism and singleton handling checked."
+          },
+          {
+            "location": "CommonExecLookupJoin.setSingletonParallelism",
+            "checked": "Sets parallelism and max parallelism to 1 for the constant-key case; consistent with the empty key selector."
+          },
+          {
+            "location": "CommonExecLookupJoin.createAsyncLookupJoin / getProjectionOutputRelDataType / getRightOutputRowType / createSyncLookupJoinFunction",
+            "checked": "Refactored type derivation gives the same types; the join condition is passed to the generated collector on the stateful path (concern 2); the calc output row is reused (concern 1)."
+          },
+          {
+            "location": "LookupJoinUtil.getLookupFunction",
+            "checked": "requireSyncLookup now admits LookupFunctionProvider, which the next branch handles; legacy sources take the sync function."
+          },
+          {
+            "location": "LookupJoinCodeGenerator.generateCollector / generateTableFunctionCollectorForJoinTable",
+            "checked": "The listener runs before the join condition and receives the raw record reference."
+          },
+          {
+            "location": "ListenableCollector",
+            "checked": "The listener field is transient in effect, set in open() and used only on the task thread."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.open",
+            "checked": "TTL ordering for the two state kinds (concern 3); runner lifecycle and listener registration."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.initEmptyRow",
+            "checked": "Arity matches the right row type and the row serializes; its use on delete is concern 6."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.processElement / collectDeleteRow",
+            "checked": "Acc and retract paths, missing state, output row kind and state clearing."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.close / deleteState / updateState",
+            "checked": "Close delegates to the runner; updateState stores references without copying (concern 1)."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.FetchedRecordListener / stateStaledErrorHandle",
+            "checked": "The collected flag is reset per element; it records pre-condition rows; missing-state handling pads only for left joins."
+          },
+          {
+            "location": "LookupJoinRunner (prepareCollector, doFetch, padNullForLeftJoin, close)",
+            "checked": "The split preserves the old processElement order; moving super.close() last is harmless."
+          },
+          {
+            "location": "LookupJoinWithCalcRunner constructor",
+            "checked": "Type change only; CalcCollector delegates to the listenable collector, so the listener sees post-calc rows."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "State keeps references to reused row objects, so the heap backend returns mutated rows",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 190,
+            "trigger": "Heap (hashmap) state backend and a projection or filter on the dim table (LookupJoinWithCalcRunner). +I for key 1 looks up row A, then +I for key 2 looks up row B, then -D for key 1. The same applies to a connector TableFunction that reuses its output row.",
+            "wrong_behavior": "State for key 1 holds the same GenericRowData instance that the calc overwrote for key 2, so -D(key1, B) is emitted instead of -D(key1, A). With the list state, multiple matches become N references to the last row. The object can also be mutated while an async snapshot reads it.",
+            "evidence": "updateState passes the collected `record` straight to uniqueState.update or rows.add with no serializer.copy. HeapValueState.update calls stateTable.put, and CopyOnWriteStateMap.put (line 315-319) assigns e.state = value without copying. The calc output row is a reused member: ExprCodeGenerator.generateResultExpression defaults reusedOutRow=true (lines 236, 323-326), and CalcCodeGenerator.produceProjectionCode uses that default. The harness test calc allocates a new row each time, which hides this.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Right rows are saved before the join condition is evaluated",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/LookupJoinCodeGenerator.scala",
+            "line": 401,
+            "trigger": "A join with a residual condition, e.g. ON T.id = D.id AND D.age > T.len, on the materializing path. A +I matches a dim row that fails the condition, followed by -D or -U.",
+            "wrong_behavior": "The rejected row is stored in state. An inner join, which emitted nothing, now emits -D(left, right). A left join emitted +I(left, null) but retracts -D(left, right). With several matches, rejected rows are retracted too.",
+            "evidence": "The generated collect() calls onCollect(record) before $bodyCode, and $bodyCode contains the `if (filterCondition)` guard around outputResult (lines 331-345, 401-408). The listener stores every record and sets collected=true. createSyncLookupJoinFunction passes joinCondition to generateCollector.",
+            "confidence": 0.97
+          },
+          {
+            "title": "State TTL is never applied to the list state (lookup key without primary key)",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 117,
+            "trigger": "table.exec.state.ttl is set, and the lookup key does not contain the dim table primary key.",
+            "wrong_behavior": "The \"values\" state never expires, so state and checkpoints grow without bound despite the configured retention.",
+            "evidence": "getRuntimeContext().getState(valueStateDescriptor) is called before valueStateDescriptor.enableTimeToLive(ttlConfig). The state is created eagerly, and TtlStateFactory line 69 checks stateDesc.getTtlConfig().isEnabled() at creation time. The unique-value branch orders these correctly.",
+            "confidence": 0.97
+          },
+          {
+            "title": "State is keyed by lookup key, so different input rows sharing a lookup value overwrite each other",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 360,
+            "trigger": "Two live input rows with different upstream unique keys but the same lookup key. For example, GROUP BY b with SELECT b, max(a) gives a=5 for both b1 and b2, joined on a; then b1 is retracted, then b2. All-constant lookup keys make every row share one entry.",
+            "wrong_behavior": "The second +I calls deleteState() and replaces the first row's saved result. The first -U/-D emits the second row's looked-up values, which may differ if the dim table changed, and clears the state. The next retraction finds null: an inner join drops the delete, leaving a permanent stale row downstream; a left join retracts a null-padded row that was never emitted.",
+            "evidence": "refKeys come only from FieldRefLookupKey indices and become the state key selector. processElement does deleteState() on every accumulate message and again after every retract. There is no per-input-row discrimination and no reference count.",
+            "confidence": 0.92
+          },
+          {
+            "title": "Repartitioning by lookup key can reorder changes belonging to one upstream unique key",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 381,
+            "trigger": "Parallelism > 1 and a lookup key column that changes across updates of one upsert key, e.g. GROUP BY b, max(a) joined on a. a goes from 1 to 2, so -U(b,1) is hashed to one subtask and +U(b,2) to another.",
+            "wrong_behavior": "The two subtasks' outputs can reach a sink keyed by b in either order. If the retraction (emitted as DELETE by collectDeleteRow) arrives after the +U, the row for b is deleted or left stale.",
+            "evidence": "A new PartitionTransformation with KeyGroupStreamPartitioner hashes by the lookup-key fields only (lines 360-385), whereas the input was partitioned by the upstream key. No later operator restores the order; collectDeleteRow sets RowKind.DELETE.",
+            "confidence": 0.75
+          },
+          {
+            "title": "Lookup miss is stored as an all-null row and later retracted, even for inner joins",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 153,
+            "trigger": "INNER join: +I whose lookup finds nothing (or is filtered out by the calc), then -D or -U for the same key.",
+            "wrong_behavior": "A spurious -D(left, null, null) is emitted for a row the operator never output. This can corrupt downstream aggregates or counts, or delete an unrelated row in an upsert sink.",
+            "evidence": "processElement calls updateState(emptyRow) whenever nothing was collected, regardless of isLeftOuterJoin. The retract path calls collectDeleteRow for whatever is stored without checking for emptyRow. KeyedLookupJoinHarnessTest.testTemporalInnerJoinWithFilterLookupKeyContainsPk expects deleteRecord(3,\"c\",null,null) with no prior insert.",
+            "confidence": 0.95
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "Null row from the lookup makes state.update(null) clear state",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 220,
+            "reason": "onCollect explicitly maps a null record to emptyRow before calling updateState."
+          },
+          {
+            "title": "Runner close order change leaks the fetcher or collector",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/LookupJoinRunner.java",
+            "line": 108,
+            "reason": "super.close() is the inherited no-op from AbstractRichFunction; fetcher and collector are still closed as before."
+          },
+          {
+            "title": "requireSyncLookup admitting LookupFunctionProvider could still return an async function",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/LookupJoinUtil.java",
+            "line": 185,
+            "reason": "The LookupFunctionProvider branch is tested first and returns a sync LookupFunction or CachingLookupFunction. The legacy path skips async when requireSyncLookup is true."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 15097,
+        "cache_read_input_tokens": 792027,
+        "cache_creation_input_tokens": 96667,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 18,
+            "outputTokens": 15097,
+            "cacheReadInputTokens": 792027,
+            "cacheCreationInputTokens": 96667,
+            "webSearchRequests": 0,
+            "costUSD": 0.6168767000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 6733,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 96667,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6168767000000001,
+        "estimated_cost_usd": null,
+        "duration_s": 97.107
+      }
+    },
+    {
+      "name": "statements",
+      "model": "claude-sonnet-5-6",
+      "output": {
+        "coverage": [
+          {
+            "location": "CommonExecLookupJoin.createJoinTransformation / createSyncLookupJoinWithState",
+            "checked": "Read the branch condition, key selector and parallelism for constant and field keys, serializer row type. State is keyed only by the lookup-key fields (concern 1)."
+          },
+          {
+            "location": "CommonExecLookupJoin.setSingletonParallelism",
+            "checked": "Sets parallelism and max parallelism to 1 for the empty-key case; no problem found."
+          },
+          {
+            "location": "CommonExecLookupJoin.createAsyncLookupJoin / getProjectionOutputRelDataType / getRightOutputRowType / createSyncLookupJoinFunction",
+            "checked": "The null projection type is only passed to calc generation when the projection is non-null. Same row types as before."
+          },
+          {
+            "location": "LookupJoinUtil.getLookupFunction",
+            "checked": "Widened sync check against the order of the provider branches (concern 7)."
+          },
+          {
+            "location": "LookupJoinCodeGenerator.generateCollector / generateTableFunctionCollectorForJoinTable",
+            "checked": "The emitted cast and call compile. The listener runs before the join condition (concern 4) and gets the raw record reference (concern 3)."
+          },
+          {
+            "location": "ListenableCollector",
+            "checked": "Nullable listener and Optional getter. The non-stateful path leaves it unset."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper constructor / open / initEmptyRow",
+            "checked": "Runner lifecycle and listener registration are fine, and the empty row is all nulls. TTL is enabled too late for list state (concern 2)."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.processElement / collectDeleteRow",
+            "checked": "Traced insert, miss, delete and missing state for inner and left joins (concerns 1, 5, 6)."
+          },
+          {
+            "location": "KeyedLookupJoinWrapper.close / deleteState / updateState / FetchedRecordListener / stateStaledErrorHandle",
+            "checked": "No copy of the stored row (concern 3). A missing-state error handler that only logs makes concern 1 silent."
+          },
+          {
+            "location": "LookupJoinRunner.processElement / prepareCollector / doFetch / padNullForLeftJoin / close",
+            "checked": "The split keeps the original order. super.close moved last; no problem found."
+          },
+          {
+            "location": "LookupJoinWithCalcRunner",
+            "checked": "Type change only. CalcCollector wraps the same collector, so the listener sees post-calc rows, which are a reused object (concern 3)."
+          }
+        ],
+        "concerns": [
+          {
+            "title": "State is keyed by lookup key only, so input rows sharing a join key overwrite and clear each other's materialized result",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 365,
+            "trigger": "Inner join, updating input. Two distinct rows A(k) and B(k) have the same lookup key, or all lookup keys are constants (every row shares the empty key). +I A, +I B, -D A, -D B.",
+            "wrong_behavior": "+I B deletes A's state and stores B's lookup result. -D A retracts using B's result, which is wrong if the dimension row changed, then clears the state. -D B finds no state: an inner join emits nothing, so the joined row stays downstream forever. A left join emits (B, null), which does not match what was emitted. It only logs a 'state ttl' warning.",
+            "evidence": "CommonExecLookupJoin.java refKeys come only from FieldRefLookupKey indices (empty key selector for constants). KeyedLookupJoinWrapper.processElement calls deleteState() on every accumulate message and again after a retraction; stateStaledErrorHandle only warns. StreamNonDeterministicUpdatePlanVisitor:301-352 enables materialization without requiring the lookup key to contain the input's upsert key.",
+            "confidence": 0.92
+          },
+          {
+            "title": "TTL is never applied to the list state (lookup key without primary key)",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 108,
+            "trigger": "table.exec.state.ttl > 0 and lookupKeyContainsPrimaryKey == false.",
+            "wrong_behavior": "getRuntimeContext().getState(descriptor) creates the state before enableTimeToLive is called, so the state never expires and grows without bound despite the configured TTL.",
+            "evidence": "In open(), the else branch calls `state = getRuntimeContext().getState(valueStateDescriptor);` and only then `valueStateDescriptor.enableTimeToLive(ttlConfig)`. The PK branch does it in the correct order. The runtime context creates the state, and its TTL wrapper, at getState time.",
+            "confidence": 0.97
+          },
+          {
+            "title": "Looked-up rows are stored in state without a copy, although the calc function reuses one output row",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 205,
+            "trigger": "Heap state backend with a projection on the temporal table (LookupJoinWithCalcRunner). One lookup returns two or more rows, or rows for key k1 are stored and then another key k2 is looked up. A connector that reuses its output RowData triggers it without a calc.",
+            "wrong_behavior": "The heap state keeps the reference. All list entries, and entries under other keys, point to the same GenericRowData, which later lookups overwrite. A later delete retracts with another row's or another key's values.",
+            "evidence": "updateState does rows.add(row); state.update(rows) or uniqueState.update(row) with no serializer.copy. LookupJoinCodeGenerator.generateCalcMapFunction calls CalcCodeGenerator.generateFunction with GenericRowData, and ExprCodeGenerator.generateResultExpression defaults to reusedOutRow=true. Heap value state put stores the object as-is.",
+            "confidence": 0.9
+          },
+          {
+            "title": "Rows rejected by the join condition are still materialized and later retracted",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/LookupJoinCodeGenerator.scala",
+            "line": 401,
+            "trigger": "A remaining non-equi join condition (e.g. ON T.id = D.id AND D.age > T.x) is false for a looked-up row. Then a -D or -U arrives for that input row.",
+            "wrong_behavior": "An inner join emits a DELETE for a joined row that was never inserted. A left join inserted (in, null) but on delete emits (in, right), so the padded row is never retracted.",
+            "evidence": "In the generated collect(), onCollect(record) runs before $bodyCode, and bodyCode holds `if (filterCondition) { outputResult }`. The wrapper stores every record passed to onCollect, and collectDeleteRow emits them all without re-checking the condition.",
+            "confidence": 0.95
+          },
+          {
+            "title": "Inner join emits a spurious DELETE with null right side after a lookup miss",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 141,
+            "trigger": "INNER JOIN. +I(2,b) finds no dimension row, or the calc filter removes all of them, then -D(2,b) or -U(2,b) arrives.",
+            "wrong_behavior": "The insert emitted nothing, but the retraction emits DELETE(2,b,null,null). Downstream receives a retraction for a row that never existed, which can corrupt aggregates and counts.",
+            "evidence": "On !collectListener.collected, updateState(emptyRow) runs regardless of join type. The retract path calls collectDeleteRow for stored rows without checking isLeftOuterJoin or whether the row is the empty marker. KeyedLookupJoinHarnessTest.testTemporalInnerJoinWithFilterLookupKeyContainsPk expects deleteRecord(3,\"c\",null,null) although no insert was emitted.",
+            "confidence": 0.95
+          },
+          {
+            "title": "UPDATE_BEFORE input is turned into DELETE output",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 166,
+            "trigger": "Input sends -U followed by +U.",
+            "wrong_behavior": "The operator emits -D instead of -U, while the stateless runner keeps the input's RowKind. An upsert consumer downstream may see a real delete followed by re-insert during an update.",
+            "evidence": "collectDeleteRow always does setRowKind(RowKind.DELETE), whereas LookupJoinRunner and the generated collector propagate the input RowKind. The harness tests expect DELETE, so it may be deliberate; the downstream impact is unproven.",
+            "confidence": 0.3
+          },
+          {
+            "title": "Widened sync check lets a provider with both async lookup and sync table function return an async function",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/LookupJoinUtil.java",
+            "line": 185,
+            "trigger": "A connector's provider implements both AsyncLookupFunctionProvider and TableFunctionProvider, and materialization requires a sync lookup.",
+            "wrong_behavior": "The check passes because it is a TableFunctionProvider, but the AsyncLookupFunctionProvider branch is matched first and returns an AsyncLookupFunction. The cast to TableFunction in createJoinTransformation then throws ClassCastException.",
+            "evidence": "getLookupFunction tests LookupFunctionProvider, then AsyncLookupFunctionProvider, then TableFunctionProvider, and does not consult requireSyncLookup when picking the branch. CommonExecLookupJoin casts the result to TableFunction<Object>. This combination is unusual.",
+            "confidence": 0.5
+          }
+        ],
+        "dismissed": [
+          {
+            "title": "KeyGroupStreamPartitioner built with the fixed max parallelism of 128 mismatches the operator's max parallelism",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 387,
+            "reason": "KeyGroupStreamPartitioner is a ConfigurableStreamPartitioner, and the runtime reconfigures it with the downstream operator's number of key groups. The constant is only a placeholder."
+          },
+          {
+            "title": "Moving super.close() after closing fetcher and collector changes lifecycle behaviour",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/LookupJoinRunner.java",
+            "line": 108,
+            "reason": "ProcessFunction's inherited close() is a no-op, so the order has no effect."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 24,
+        "output_tokens": 13452,
+        "cache_read_input_tokens": 1142804,
+        "cache_creation_input_tokens": 98870,
+        "model_usage": {
+          "claude-sonnet-5-6": {
+            "inputTokens": 24,
+            "outputTokens": 13452,
+            "cacheReadInputTokens": 1142804,
+            "cacheCreationInputTokens": 98870,
+            "webSearchRequests": 0,
+            "costUSD": 0.6443284,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 5405,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 98870,
+            "canonicalModel": "claude-sonnet-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 0.6443284,
+        "estimated_cost_usd": null,
+        "duration_s": 88.236
+      }
+    },
+    {
+      "name": "judge",
+      "model": "claude-opus-5-6",
+      "output": {
+        "decisions": [
+          {
+            "ids": [
+              "contracts-C1",
+              "runtime-C4",
+              "statements-C1"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The state key is only the FieldRef lookup key columns (or the empty key), and processElement calls deleteState() on every accumulate and every retract, with no left-row identity. The planner visitor enables materialization without requiring the lookup key to be unique in the input."
+          },
+          {
+            "ids": [
+              "contracts-C2",
+              "runtime-C2",
+              "statements-C4"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The generated collect() calls onCollect(record) before $bodyCode, and the join condition's if-guard is inside $bodyCode. Only non-deterministic conditions are rejected by the planner, so ordinary residual conditions reach this path."
+          },
+          {
+            "ids": [
+              "contracts-C3",
+              "runtime-C1",
+              "statements-C3"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. updateState stores the reference without a copy, CopyOnWriteStateMap.put assigns the value as is, and CalcCodeGenerator calls generateResultExpression with the default reusedOutRow=true."
+          },
+          {
+            "ids": [
+              "contracts-C4",
+              "runtime-C6",
+              "statements-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. emptyRow is stored regardless of join type, and the retract path emits every stored row without checking isLeftOuterJoin."
+          },
+          {
+            "ids": [
+              "contracts-C5",
+              "runtime-C3",
+              "statements-C2"
+            ],
+            "decision": "report",
+            "reason": "Confirmed at KeyedLookupJoinWrapper lines 96-101: getState runs before enableTimeToLive. The unique-value branch has the correct order."
+          },
+          {
+            "ids": [
+              "contracts-C6"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. outputPkIdx holds calc output positions, while allLookupKeys is keyed by table source indices. No unusual reordering is needed: a constant lookup column is dropped from the calc output, as the new explain test shows (lookup=[id=100], select=[a, name, age]), which shifts the PK onto the constant key's index. This commit is the first to use the flag at runtime, to select single-row state."
+          },
+          {
+            "ids": [
+              "runtime-C5"
+            ],
+            "decision": "report",
+            "reason": "Confirmed. The exec node adds a hash shuffle on the lookup keys that the planner does not model. FlinkRelMdUpsertKeys deliberately keeps the left upsert keys for lookup joins 'because there's no shuffle on join keys by default', so no sink materializer is added to repair the order."
+          },
+          {
+            "ids": [
+              "contracts-C7",
+              "statements-C6"
+            ],
+            "decision": "drop",
+            "reason": "The conversion is explicit in collectDeleteRow and asserted by the harness tests. Retracting consumers treat UPDATE_BEFORE and DELETE alike, and no wrong final result could be shown."
+          },
+          {
+            "ids": [
+              "contracts-C8",
+              "statements-C7"
+            ],
+            "decision": "drop",
+            "reason": "The old check already accepted any TableFunctionProvider, and the async-first branch order is unchanged, so the dual-provider case behaves as before. It is a rare setup that fails immediately at planning."
+          },
+          {
+            "ids": [
+              "contracts-C9"
+            ],
+            "decision": "drop",
+            "reason": "No consumer of producedTransformations that would misbehave was found. It is descriptive metadata only."
+          },
+          {
+            "ids": [
+              "contracts-D1"
+            ],
+            "decision": "drop",
+            "reason": "StreamExecLookupJoin uses a primitive boolean creator parameter and NON_DEFAULT serialization, so older plans default to false and keep the stateless path."
+          },
+          {
+            "ids": [
+              "runtime-D1"
+            ],
+            "decision": "drop",
+            "reason": "FetchedRecordListener.onCollect maps a null record to emptyRow before updating state (KeyedLookupJoinWrapper lines 217-218)."
+          },
+          {
+            "ids": [
+              "runtime-D2",
+              "statements-D2"
+            ],
+            "decision": "drop",
+            "reason": "The fetcher and collector are still closed, and the inherited close() is a no-op."
+          },
+          {
+            "ids": [
+              "runtime-D3"
+            ],
+            "decision": "drop",
+            "reason": "The LookupFunctionProvider branch is tested first and returns a sync function."
+          },
+          {
+            "ids": [
+              "statements-D1"
+            ],
+            "decision": "drop",
+            "reason": "The partitioner's max parallelism is a placeholder that the runtime reconfigures for the downstream operator."
+          }
+        ],
+        "findings": [
+          {
+            "severity": "BLOCKING",
+            "title": "State keyed only by lookup key: input rows sharing a key overwrite and clear each other's result",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 360,
+            "failure": "Two live input rows can have the same lookup key, e.g. `max(a)` is 5 for groups b1 and b2 joined on `a`, or all lookup keys are constants so every row shares one entry. The second insert calls deleteState() and replaces the first row's saved result, and the first retraction then uses that result and clears the state. The next retraction finds null: an inner join emits nothing, so a stale row stays downstream forever, and a left join retracts a null-padded row that was never emitted. If the dimension row changed between the two inserts, the first retraction also carries the wrong right-side values.",
+            "fix": "Keep the materialized result per input row within the lookup key, e.g. a MapState keyed by the input's upsert key (or the full input row with a reference count), and clear only that entry on retraction."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Right rows rejected by the join condition are stored and later retracted",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/LookupJoinCodeGenerator.scala",
+            "line": 402,
+            "failure": "With a residual condition such as `ON T.a = D.id AND D.age > T.c`, the generated collect() calls onCollect(record) before `$bodyCode`, which contains the `if (condition)` guard. The rejected row is therefore written to state and `collected` is set to true. On the following -U/-D, an inner join emits a DELETE for a joined row it never produced. A left join that emitted (left, null) instead deletes (left, right), so the null-padded row is never retracted.",
+            "fix": "Invoke the listener only when the condition passes, i.e. move the onCollect call inside the guarded body next to outputResult, so a fully filtered lookup is treated as a miss."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Looked-up rows are put in state without a copy although the calc reuses its output row",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 191,
+            "failure": "With the heap state backend and a projection on the dimension table (LookupJoinWithCalcRunner), the generated calc emits the same reused GenericRowData instance for every row. updateState stores that reference directly, and the heap state map does not copy on put. After looking up key 1 and then key 2, the state of key 1 holds key 2's values, so retracting key 1 emits the wrong right row. With several matches for one key, the list holds N references to the last match.",
+            "fix": "Store a copy in updateState: `row = serializer.copy(row)` before `uniqueState.update(row)` and `rows.add(row)`."
+          },
+          {
+            "severity": "BLOCKING",
+            "title": "Inner join emits a spurious DELETE with null right side after a lookup miss",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 138,
+            "failure": "For an INNER join, an insert whose lookup finds nothing (or whose matches are all filtered by the calc) emits nothing, but emptyRow is still stored in state. When the matching -U/-D arrives, collectDeleteRow emits DELETE(left, null, null) without checking the join type. Downstream aggregates and sinks receive a retraction for a row that never existed, which corrupts counts and sums. testTemporalInnerJoinWithFilterLookupKeyContainsPk currently asserts this wrong output.",
+            "fix": "On retraction, skip the output when the stored row is the empty marker and the join is not a left outer join. Keep the marker so a miss can still be told apart from expired state, and correct the test expectation."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "State TTL is never applied when the lookup key does not contain the primary key",
+            "file": "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/KeyedLookupJoinWrapper.java",
+            "line": 98,
+            "failure": "When `table.exec.state.ttl` is set and lookupKeyContainsPrimaryKey is false, open() calls getRuntimeContext().getState(valueStateDescriptor) before valueStateDescriptor.enableTimeToLive(ttlConfig). The state is created from a descriptor without TTL, so the later call has no effect. The \"values\" state never expires and grows without bound despite the configured retention.",
+            "fix": "Move the `if (ttlConfig.isEnabled())` block before the getState call, as the unique-value branch already does."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "Primary-key check compares calc output indices with table indices, wrongly selecting single-row state",
+            "file": "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/common/CommonPhysicalLookupJoin.scala",
+            "line": 288,
+            "failure": "getOutputIndexesOfTemporalTablePrimaryKey returns positions in the calc output, but allLookupKeys is keyed by table source column index. For a dimension table (type, id PRIMARY KEY, name) joined with `ON D.type = 1` and selecting id and name, the calc drops the constant column, so the PK moves to output index 0, which matches the lookup key index of `type`. lookupKeyContainsPrimaryKey() then returns true although the lookup can return many rows. This commit uses that flag to choose uniqueState, which keeps only the last match, so a retraction removes one joined row and leaves the others downstream.",
+            "fix": "In lookupKeyContainsPrimaryKey, compare the table's own primary key indexes (getPrimaryKeyIndexesOfTemporalTable) with allLookupKeys instead of the remapped output indexes."
+          },
+          {
+            "severity": "MAJOR",
+            "title": "New shuffle on lookup keys is not modeled by the planner, so changes of one upsert key can be reordered",
+            "file": "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecLookupJoin.java",
+            "line": 381,
+            "failure": "With parallelism > 1 and an upstream `GROUP BY b` with `max(a)` joined on `a`, an update of `a` from 1 to 2 sends -U(b,1) and +U(b,2) to different subtasks, and their outputs can arrive downstream in either order. FlinkRelMdUpsertKeys still reports the left upsert key {b} for lookup joins, explicitly because there is \"no shuffle on join keys by default\", so the planner believes order per b is preserved. For an upsert sink with primary key (b, D.name) no sink materializer is added. If both dimension rows have the same name, a late DELETE removes the row that the newer +U just wrote.",
+            "fix": "Make the planner aware of the shuffle: when the lookup join is materialized, keep only left upsert keys contained in the lookup keys (filterKeys, as for regular joins) and derive the sink's upsertMaterialize from that. Alternatively, partition by the input's upsert key instead of the lookup key."
+          }
+        ]
+      },
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 11474,
+        "cache_read_input_tokens": 309006,
+        "cache_creation_input_tokens": 108087,
+        "model_usage": {
+          "claude-opus-5-6": {
+            "inputTokens": 8,
+            "outputTokens": 11474,
+            "cacheReadInputTokens": 309006,
+            "cacheCreationInputTokens": 108087,
+            "webSearchRequests": 0,
+            "costUSD": 1.1560092,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 3702,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 108087,
+            "canonicalModel": "claude-opus-5-6",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "reported_cost_usd": 1.1560092,
+        "estimated_cost_usd": null,
+        "duration_s": 89.587
+      }
+    }
+  ],
+  "audit": {
+    "model": "claude-opus-5-6",
+    "findings": [
+      {
+        "title": "State keyed only by lookup key: input rows sharing a key overwrite and clear each other's result",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CommonExecLookupJoin.java partitions and keys state only by refKeys, or by EmptyRowDataKeySelector when all keys are constant. KeyedLookupJoinWrapper.processElement calls deleteState() on every accumulate message and again after every retraction. Nothing in the state identifies the input row. With GROUP BY b, max(a) joined on a, two groups can share a value, and with constant keys every row shares one entry. The second retraction then finds null and goes to stateStaledErrorHandle: an inner join emits nothing, and a left join emits a null-padded row. The ITCases only insert, so they do not exercise this."
+      },
+      {
+        "title": "Right rows rejected by the join condition are stored and later retracted",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "LookupJoinCodeGenerator.scala:401-403 calls onCollect(record) unconditionally. The `if (condition)` guard is inside $bodyCode at line 408 (built at 340-345). A rejected row is therefore written to state and sets collected=true. On retraction, collectDeleteRow emits it without re-evaluating the condition. The remaining condition comes from CommonPhysicalLookupJoin.remainingCondition, and StreamNonDeterministicUpdatePlanVisitor.java:303-306 only rejects non-deterministic conditions, so a deterministic non-equi condition reaches this path."
+      },
+      {
+        "title": "Looked-up rows are put in state without a copy although the calc reuses its output row",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "generateCalcMapFunction (LookupJoinCodeGenerator.scala:528) generates a GenericRowData projection through CalcCodeGenerator.scala:141, which uses generateResultExpression with the default reusedOutRow=true (ExprCodeGenerator.scala:236). The collector passes that same instance to onCollect, and updateState stores it without a copy. HeapValueState.update (line 89) calls stateTable.put, and CopyOnWriteStateMap.put (315-319) stores the reference. With the heap backend and a projection on the dimension table, later lookups mutate state already saved for other keys."
+      },
+      {
+        "title": "Inner join emits a spurious DELETE with null right side after a lookup miss",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "KeyedLookupJoinWrapper.processElement stores emptyRow whenever nothing was collected, regardless of join type. The retraction branch calls collectDeleteRow for any non-null state and never checks isLeftOuterJoin. For an inner join, the insert emitted nothing because padNullForLeftJoin is guarded by isLeftOuterJoin. testTemporalInnerJoinWithFilterLookupKeyContainsPk expects deleteRecord(3, \"c\", null, null) with no matching insert, which shows the bug."
+      },
+      {
+        "title": "State TTL is never applied when the lookup key does not contain the primary key",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "In KeyedLookupJoinWrapper.open, the non-PK branch calls getState(valueStateDescriptor) before enableTimeToLive(ttlConfig). The TTL wrapping is decided when the state is created: AbstractKeyedStateBackend.java:361-362 calls TtlStateFactory, which checks stateDesc.getTtlConfig().isEnabled() at line 69. Enabling TTL afterwards has no effect, so the configured retention is ignored. The unique-value branch uses the correct order."
+      },
+      {
+        "title": "Primary-key check compares calc output indices with table indices, wrongly selecting single-row state",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CommonPhysicalLookupJoin.scala:284-288 checks output indexes, remapped at line 313, against allLookupKeys, which is keyed by table source index (lines 92 and 270-280). For table (type, id PK, name) with type=1 and calc output (id, name), the PK maps to 0 and allLookupKeys contains 0 for type, so the check wrongly returns true. The helper predates this commit, but the stateful path previously threw UnsupportedOperationException. This commit is the first to use the flag to choose uniqueState, which keeps only the last of several matches."
+      },
+      {
+        "title": "New shuffle on lookup keys is not modeled by the planner, so changes of one upsert key can be reordered",
+        "status": "confirmed",
+        "would_fix": true,
+        "reason": "CommonExecLookupJoin adds a KeyGroupStreamPartitioner on the lookup keys at translation time. FlinkRelMdUpsertKeys.scala:234-236 still keeps the left upsert keys unfiltered because there is \"no shuffle on join keys by default\". When the PK is in the lookup keys, getJoinUniqueKeys (FlinkRelMdUniqueKeys.scala:587-593) returns {b}. For sink PK (b, name), analyzeUpsertMaterializeStrategy (FlinkChangelogModeInferenceProgram.scala:877) then adds no materializer, while the visitor requires name and enables lookup materialization. -U(b,1) and +U(b,2) go to different subtasks, so a late delete can remove the new row when the names match. The trigger is narrow but reachable and silently loses data."
+      }
+    ],
+    "usage": {
+      "input_tokens": 8,
+      "output_tokens": 6710,
+      "cache_read_input_tokens": 276885,
+      "cache_creation_input_tokens": 92339,
+      "model_usage": {
+        "claude-opus-5-6": {
+          "inputTokens": 8,
+          "outputTokens": 6710,
+          "cacheReadInputTokens": 276885,
+          "cacheCreationInputTokens": 92339,
+          "webSearchRequests": 0,
+          "costUSD": 0.9283210000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 1844,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 92339,
+          "canonicalModel": "claude-opus-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.9283210000000001,
+      "estimated_cost_usd": null,
+      "duration_s": 51.562
+    }
+  },
+  "timestamp": "2026-12-24T15:11:39.458468+00:00"
+}
