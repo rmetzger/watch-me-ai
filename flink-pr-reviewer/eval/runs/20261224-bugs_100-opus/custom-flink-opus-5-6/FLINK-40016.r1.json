@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-40016",
+  "subsystem": "checkpoint",
+  "split": "holdout",
+  "introducing_sha": "d1914c63c95715086884fee20cfe08fe8388547b",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I've finished tracing the migration path, the checkpoint persister and the gate queueing, so here is the review.\n\n## Review of `d1914c63`: buffer migration from `RecoveredInputChannel`\n\nI found three issues by reading the code; I ran no tests.\n\n**None of them can trigger in production at this commit.** `toInputChannel()` still requires `stateConsumedFuture.isDone()`. That future completes only when the trailing `EndOfInputChannelStateEvent` is polled, and by then `receivedBuffers` is empty. They become live once a follow-up relaxes that precondition, which is the purpose of this change. Severities below assume that.\n\n### MAJOR 1: Migrated buffers in `LocalInputChannel` can be persisted twice in an unaligned checkpoint\n**Location:** `LocalInputChannel.java`, constructor migration block, with `checkpointStarted()`, `getNextRecoveredBuffer()` and `getBufferAndAvailability()`\n\n**Failure path:**\n1. The channel holds migrated buffers `[A, B]` in `toBeConsumedBuffers`. A barrier for checkpoint N arrives on another channel first.\n2. `checkpointStarted(N)` passes retained copies of A and B to `startPersisting()`. This writes both and sets the status to `BARRIER_PENDING`.\n3. Before this channel's own barrier is polled, the task reads A. `getNextRecoveredBuffer()` calls `getBufferAndAvailability()`, which calls `channelStatePersister.maybePersist(A)`.\n4. The status is still `BARRIER_PENDING`, so A is written to checkpoint N again. The same can happen to B.\n\nRestoring from N then replays those bytes twice, causing duplicate records or a corrupted stream if a record spans buffers. `RemoteInputChannel` avoids this because it calls `maybePersist` only on arrival in `onBuffer()`.\n\n`testCheckpointStartedPersistsRecoveredBuffers` misses it because it never reads from the channel after starting the checkpoint.\n\n**Suggested fix:** Don't call `maybePersist` for buffers already captured by the `checkpointStarted()` snapshot. Everything in `toBeConsumedBuffers` at that point is captured. Partial buffers from a `FullyFilledBuffer` split after the checkpoint starts must still be persisted. Extend the test to call `getNextBuffer()` after `checkpointStarted()` and assert that nothing more is written.\n\n### MAJOR 2: Buffers leak if channel conversion fails\n**Location:** `RecoveredInputChannel.java`, `toInputChannel()`; `RemoteRecoveredInputChannel.java`, `toInputChannelInternal()`\n\n**Failure path:**\n1. `toInputChannel()` moves the buffers out of `receivedBuffers` and clears it before creating the new channel.\n2. For remote channels, the constructor takes the buffers, then `remoteInputChannel.setup()` requests exclusive segments. That request can throw `IOException`, for example when network memory is insufficient.\n3. The new channel is never returned or registered in the gate. `convertRecoveredInputChannels()` only calls `inputChannel.setError(t)`.\n4. `SingleInputGate.close()` later releases the old channel, whose queue is now empty. Nothing recycles the migrated buffers.\n\nPooled segments are therefore lost to the TaskManager's network memory. Before this change, the buffers stayed in the old channel and were released on close.\n\n**Suggested fix:**\n- In `RemoteRecoveredInputChannel`, wrap `setup()` in a try/catch that calls `remoteInputChannel.releaseAllResources()` before rethrowing.\n- Handle constructor failures as well, giving exactly one owner responsibility for recycling so that buffers aren't recycled twice.\n\n### MINOR 3: Re-checkpointing migrated buffers loses the real subpartition ID\n**Location:** `RemoteInputChannel.java`, constructor migration block, with `getInflightBuffersUnsafe()`\n\nThe new comment says a hard-coded `subpartitionId` of 0 is safe for multi-subpartition channels because embedded `RecoveryMetadata` events track the real one. That doesn't hold if a checkpoint is taken while the buffers are still queued:\n- `getInflightBuffersUnsafe()` keeps only entries where `isBuffer()` is true. `RECOVERY_METADATA` is declared with `isBuffer=false`, so the original metadata is dropped.\n- The method then appends new metadata using the last spilled buffer's `subpartitionId`, which is 0 for migrated buffers.\n\nFor example, metadata for subpartition 3 is rewritten as 0. After the next restore, `SingleInputGate.readBufferFromInputChannel()` stores 0 in `lastBufferStatusMapInTieredStore`. The impact is limited to tiered storage, the only reader of that map. If the last buffer was a partial record, `readBufferFromTieredStore()` would look for the rest in the wrong subpartition.\n\n**Suggested fix:** Carry the ID from the embedded `RecoveryMetadata` onto the migrated `SequenceBuffer`s, or keep the original metadata when spilling them. Correct the comment too.",
+  "review_usage": {
+    "input_tokens": 12,
+    "output_tokens": 9915,
+    "cache_read_input_tokens": 366119,
+    "cache_creation_input_tokens": 88734,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 12,
+        "outputTokens": 9915,
+        "cacheReadInputTokens": 366119,
+        "cacheCreationInputTokens": 88734,
+        "webSearchRequests": 0,
+        "costUSD": 0.9814438000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5440,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 88734,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.9814438000000001,
+    "estimated_cost_usd": null,
+    "duration_s": 83.99
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.98,
+    "matched_excerpt": "The status is still `BARRIER_PENDING`, so A is written to checkpoint N again.",
+    "reasoning": "MAJOR 1 describes the ground-truth mechanism exactly. checkpointStarted() persists the recovered buffers in toBeConsumedBuffers through startPersisting(), leaving the status at BARRIER_PENDING. Reading them before the barrier then goes through getBufferAndAvailability() and maybePersist(), which writes them a second time and corrupts restore. The review's note that the bug is latent until a precondition is relaxed does not change that it identified the root cause.\n\nThe other two findings are a buffer leak when channel conversion fails and the loss of the subpartition ID on re-checkpoint. Both give concrete failure paths, though they depend on a future follow-up and, for the third, on narrow tiered-storage conditions. The third is minor and more speculative, so I count it as likely noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 473,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2963,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 473,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2963,
+          "webSearchRequests": 0,
+          "costUSD": 0.0168641,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2963,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0168641,
+      "estimated_cost_usd": null,
+      "duration_s": 3.853
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "f47c8e057ddd",
+  "scoring_hash": "e9a8c7e4f72e",
+  "timestamp": "2026-12-24T12:10:36.321202+00:00"
+}

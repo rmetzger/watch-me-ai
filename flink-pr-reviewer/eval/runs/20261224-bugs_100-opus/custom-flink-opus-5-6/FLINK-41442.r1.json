@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-41442",
+  "subsystem": "checkpoint",
+  "split": "holdout",
+  "introducing_sha": "f612013421bccb6e3141ff60a197cb1d28b0490f",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "Three verified findings, from reading the code; I did not run a reproducer or any tests.\n\n### 1. BLOCKING: An urgent checkpoint trigger can overtake earlier operator events, losing source splits\n\n**Location:** `flink-runtime/.../streaming/runtime/tasks/StreamTask.java:1266-1273` (`triggerCheckpointAsync`). The same hazard exists at `CheckpointedInputGate.java` in `waitForPriorityEvents`.\n\n`triggerCheckpointAsync` now enqueues with `MailOptions.urgent()` when the alignment is `UNALIGNED`. `dispatchOperatorEvent` (`StreamTask.java:1618`) still enqueues with default options. Both use `mainMailboxExecutor`, and until this commit they ran in arrival order.\n\nThe coordinator's exactly-once protocol depends on that order:\n- The `OperatorCoordinatorHolder` Javadoc says events must be \"transported strictly in order\" relative to the checkpoint barrier.\n- Before completing its checkpoint, the coordinator waits for outstanding event acks.\n- `TaskExecutor.sendOperatorEventToTask` acks as soon as `deliverOperatorEvent` has enqueued the mail, not when it has run. The ack is therefore only safe if the later trigger cannot overtake the event.\n\n**Failure sequence** (unaligned checkpoints, `alignedCheckpointTimeout == 0`):\n1. The source task thread is busy in a mail or the default action.\n2. The coordinator assigns split S. `AddSplitEvent(S)` is enqueued as a normal mail and acked.\n3. The coordinator snapshots checkpoint N, with S recorded as assigned and no longer in the enumerator state.\n4. The trigger for N arrives and is enqueued as urgent, so it runs before `AddSplitEvent(S)`.\n5. `SourceOperator.snapshotState` stores `sourceReader.snapshotState(N)`, which does not contain S.\n6. N completes. After a restore from N, S is in neither the enumerator state nor the reader state, so **its data is silently lost**.\n\nOther events that must be processed before the snapshot, such as `NoMoreSplitsEvent` and custom `SourceEvent`s, are affected in the same way.\n\nNon-source operators with coordinators are exposed through `processPriorityEvents`. A barrier that arrives after an operator event was queued can now be processed before that event.\n\n**Suggested fix:** Preserve order between operator events and checkpoint handling. There are two options:\n- Enqueue operator events as urgent too. This also requires fixing finding 2, because it relies on urgent mails being strictly FIFO.\n- Keep the source trigger non-urgent, and make sure priority barriers cannot pass operator events that are already queued.\n\nAdd a `StreamTask`-level test that enqueues an operator event followed by an unaligned trigger while the mailbox thread is blocked, and asserts that the event is handled first.\n\n### 2. MINOR: Urgent mails can be taken in LIFO order, breaking the documented FIFO guarantee\n\n**Location:** `TaskMailboxImpl.java:133` (`tryTake`) and `:159` (`take`)\n\n`putFirst` stores urgent mails in `queue` in reverse order. Only `moveUrgentMailsToBatchIfNeeded` restores FIFO, and it runs once, before the direct read from `queue`.\n\n**Failure sequence:**\n1. The task is idle and waiting in `take()` on `notEmpty`, with `batch` empty.\n2. Other threads put urgent A and then urgent B before the mailbox thread reacquires the lock. `queue` is now `[B, A]`.\n3. `takeOrNull(queue, priority)` returns **B before A**.\n\n`tryTake` has the same window between its unlocked flag check and `lock.lock()`.\n\nIf A and B are triggers for checkpoints N and N+1, N+1 runs first. `SubtaskCheckpointCoordinatorImpl.checkpointState` then discards N as \"Out of order checkpoint barrier\". The new tests join each producer thread before taking, so they never reach this window.\n\n**Suggested fix:** While holding the lock, move urgent mails from `queue` to `batch` and take from `batch` again, including after each `await`. Alternatively, keep urgent mails in their own FIFO deque.\n\n### 3. MINOR: `putFirst` reads the non-thread-safe `batch` from other threads\n\n**Location:** `TaskMailboxImpl.java:309`\n\n`Mail peek = batch.peek()` runs before the `isMailboxThread()` check. `batch` is a plain `ArrayDeque` that the mailbox thread modifies without a lock. The previous code only touched it after confirming it was on the mailbox thread.\n\nUrgent puts now routinely come from RPC and network threads. `ArrayDeque.peekFirst` reads the `elements` array and the `head` index separately. If the mailbox thread grows the deque in between, a caller can pair the old array with a new, larger `head` and get an `ArrayIndexOutOfBoundsException`. The window is narrow, but in `waitForPriorityEvents` only `RejectedExecutionException` is caught, so the exception would escape into `assertNoException`.\n\n**Suggested fix:** Check the thread first, and only call `batch.peek()` inside the mailbox-thread branch:\n\n```java\nif (isMailboxThread() && !hasNewUrgentMail) {\n    Mail peek = batch.peek();\n    if (peek != null && !peek.getMailOptions().isUrgent()) {\n        checkPutStateConditions();\n        batch.addFirst(mail);\n        return;\n    }\n}\n// locked queue path\n```",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 8470,
+    "cache_read_input_tokens": 169923,
+    "cache_creation_input_tokens": 68876,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 8470,
+        "cacheReadInputTokens": 169923,
+        "cacheCreationInputTokens": 68876,
+        "webSearchRequests": 0,
+        "costUSD": 0.7544246,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3565,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 68876,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.7544246,
+    "estimated_cost_usd": null,
+    "duration_s": 70.18
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "`triggerCheckpointAsync` now enqueues with `MailOptions.urgent()` when the alignment is `UNALIGNED`. `dispatchOperatorEvent` still enqueues with default options... After a restore from N, S is in neither the enumerator state nor the reader state, so its data is silently lost.",
+    "reasoning": "Finding 1 identifies the same root cause as the ground truth. Urgent unaligned checkpoint handling overtakes FLIP-27 operator events, such as AddSplitEvent, that were queued as normal mail, so splits are lost on restore. It also mentions the priority barrier path. Finding 2 covers the FIFO ordering of urgent mails, which the ground truth notes is also affected. Finding 3 is a thread-safety race on the non-thread-safe batch deque. It is narrow but a concrete, plausible defect, so it is not counted as noise.",
+    "total_findings": 3,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 469,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 3066,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 469,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 3066,
+          "webSearchRequests": 0,
+          "costUSD": 0.0172361,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 3066,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0172361,
+      "estimated_cost_usd": null,
+      "duration_s": 3.456
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "c1711ee9ca8f",
+  "scoring_hash": "b503b3002d35",
+  "timestamp": "2026-12-24T12:10:35.594659+00:00"
+}

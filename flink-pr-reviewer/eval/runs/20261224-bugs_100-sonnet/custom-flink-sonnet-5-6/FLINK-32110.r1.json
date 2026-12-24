@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-32110",
+  "subsystem": "python",
+  "split": "dev",
+  "introducing_sha": "d137c12877fa2b21688acd3a89bb947975b0553a",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "I found 8 issues, 3 of them blocking. These come from reading the source; I didn't run any tests or a build. A first shell command was denied, so I used the file read and search tools for the rest.\n\nPaths are under `flink-python/`. \"Java operator\" means `EmbeddedPythonWindowOperator.java`.\n\n## BLOCKING\n\n**1. Chaining a window operator with a following `map` breaks job construction** (Java operator, `copy()`)\n- **Failure:** `copy()` returns `null`, but this commit adds the operator to the allowed upstream types in `PythonOperatorChainingOptimizer`. In thread mode, `key_by(..).window(..).process(..).map(f)` therefore chains. `createChainedTransformation` then builds a `OneInputTransformation` around a null operator, so I expect an NPE at submission. Chaining is on by default.\n- **Fix:** return `new EmbeddedPythonWindowOperator<>(config, pythonFunctionInfo, getInputTypeInfo(), outputTypeInfo, windowSerializer)`.\n\n**2. Session windows with reduce or aggregate produce wrong results** (`pyflink/fn_execution/datastream/embedded/state_impl.py:117` and `:167`, `merge_namespaces`)\n- **Target value is lost:** `MergingWindowSet.add_window` removes the target state window from `merged_state_windows`, so `sources` doesn't include it. Both methods then `update()` the target with the merge of the sources only, overwriting what it already held. For example, a sum with target 5 and source 3 ends up as 3.\n- **Aggregates merge the wrong values:** `AggregatingStateImpl.get()` returns `get_result(accumulator)`. The merge passes those results to `agg_function.merge()` and stores the output as an accumulator. This fails or silently corrupts any aggregate whose result differs from its accumulator, such as an average.\n- **Fix:** merge the raw values (`self._state.value()`, converted to Python), and include the target's existing value.\n\n**3. Non-window state uses a `VoidNamespace` value with the window serializer** (`pyflink/fn_execution/embedded/state_impl.py`, `_get_or_create_keyed_state`)\n- **Failure:** the window operator's backend registers every state with `window_serializer` and namespace `VoidNamespace.INSTANCE`. `merging-window-set` and `context.global_state()` states never change that namespace.\n- **Effect:** RocksDB serializes the namespace on each access, so I expect `ClassCastException` for any session window or global state. The heap backend would fail later, when a checkpoint serializes it.\n- **Fix:** register these states with `VoidNamespaceSerializer`, and use the window serializer only for per-window, trigger and window-content state.\n\n## MAJOR\n\n**4. Timers on `GlobalWindows` throw `ClassCastException`** (Java operator, `<W extends Window>` and `getWindow()`)\n- **Failure:** `Window` here is the table-runtime class, but `GlobalWindow` extends the DataStream `Window`. `getWindow()` returns `W`, so Java inserts a cast that fails. A `GlobalWindows` assigner with a trigger that registers timers will hit this.\n- **Fix:** don't bound `W` to the table `Window`.\n\n**5. Timers are dispatched by assigner type, not timer type** (`datastream/embedded/operations.py`, `on_timer_func`)\n- **Failure:** a processing-time timer registered under an event-time assigner (e.g. `ContinuousProcessingTimeTrigger` on tumbling event-time windows) calls `trigger.on_event_time` with a wall-clock timestamp. The reverse case is also wrong. Process mode dispatches by the timer's own type.\n- **Fix:** pass the time domain from `onEventTime` and `onProcessingTime`, as `EmbeddedPythonKeyedProcessOperator` does, and branch on it.\n\n**6. Late-data side output isn't supported, and nothing rejects it** (`data_stream.py`, operator selection)\n- **Failure:** `WindowOperator` yields `(late_data_output_tag, value)`. The embedded path treats that tuple as a normal output record, so it fails conversion or corrupts the main stream. This used to work in thread mode, which fell back to the external operator. The test was moved to process mode only.\n- **Fix:** keep using the external operator when a late-data tag is set, or implement side outputs.\n\n**7. Custom window types are converted to `GlobalWindow`** (`datastream/embedded/operations.py`, converter selection)\n- **Failure:** any coder other than time or count falls into `GlobalWindowConverter`. Java meanwhile uses `ByteArrayWrapperSerializer` for custom windows. Distinct windows collapse into one, and serialization or the Java cast fails.\n- **Fix:** add a pickled-bytes converter and check for `GlobalWindowCoder` explicitly, or fall back to process mode.\n\n**8. `on_timer` is invoked twice** (Java operator, `invokeUserFunction`)\n- **Failure:** a bare `interpreter.invokeMethod(\"operation\", \"on_timer\", ...)` comes right before the real call. Its returned iterator is never consumed or closed, so each timer leaves a Python generator reference unreleased. The function body shouldn't run twice, since the generator is lazy.\n- **Fix:** delete the first call.",
+  "review_usage": {
+    "input_tokens": 14,
+    "output_tokens": 15510,
+    "cache_read_input_tokens": 502471,
+    "cache_creation_input_tokens": 104992,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 14,
+        "outputTokens": 15510,
+        "cacheReadInputTokens": 502471,
+        "cacheCreationInputTokens": 104992,
+        "webSearchRequests": 0,
+        "costUSD": 0.6253431,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9123,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 104992,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.6253431,
+    "estimated_cost_usd": null,
+    "duration_s": 98.22
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "a bare `interpreter.invokeMethod(\"operation\", \"on_timer\", ...)` comes right before the real call. Its returned iterator is never consumed or closed, so each timer leaves a Python generator reference unreleased.",
+    "reasoning": "Finding 8 pinpoints the exact line removed by the fix, in EmbeddedPythonWindowOperator. It gives the leak mechanism: the returned Python object or iterator is never closed, so a reference is left unreleased on each timer. This is the native memory leak of FLINK-32110. Its title frames it as a double invocation, but the body states the resource leak.\n\nOf the 8 findings, the other 7 are concrete, substantive claims about functional defects such as chaining NPE, merge_namespaces, serializers, casts, timer dispatch, late data and custom windows. None is stylistic or pedantic. Their correctness cannot be verified from the text alone, so none is counted as noise.",
+    "total_findings": 8,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 479,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2932,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 479,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2932,
+          "webSearchRequests": 0,
+          "costUSD": 0.0168001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2932,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0168001,
+      "estimated_cost_usd": null,
+      "duration_s": 3.946
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "055b153a334d",
+  "scoring_hash": "4ed23a8b50a8",
+  "timestamp": "2026-12-24T11:45:56.466982+00:00"
+}

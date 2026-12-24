@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-30878",
+  "subsystem": "runtime",
+  "split": "dev",
+  "introducing_sha": "fd4f918bbaa6f3fb1876dc90d9528d190b98a2f7",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "Two issues found, both caused by holding the service-wide `lock` while running the event handler. I confirmed them by reading the code; I did not reproduce them at runtime.\n\n### BLOCKING: lock-order inversion can deadlock leader election\n\n**Location:** `flink-runtime/src/main/java/org/apache/flink/runtime/leaderelection/DefaultMultipleComponentLeaderElectionService.java:252`, `sendLeaderInformationChange`\n\nThe new code calls `leaderElectionEventHandler.onLeaderInformationChange(...)` while holding the multi-component service's `lock`. In production the handler is a `DefaultLeaderElectionService`, which synchronizes on its own lock (`DefaultLeaderElectionService.java:256`). Existing code takes the two locks in the opposite order.\n\n**Failure mechanism:**\n1. **Contender thread:** it calls `DefaultLeaderElectionService.confirmLeadership()` or `hasLeadership()` and takes the per-component lock. `ResourceManagerServiceImpl.java:270` does this from `ioExecutor`, for example. The call goes through `leaderElectionDriver.hasLeadership()` and `MultipleComponentLeaderElectionDriverAdapter.hasLeadership()`. It ends in `DefaultMultipleComponentLeaderElectionService.hasLeadership()`, which waits for the service lock (line 179).\n2. **`leadershipOperationExecutor` thread:** it runs a queued leader information change for the same component. It holds the service lock and waits for the per-component lock.\n\nNeither thread can proceed. The executor is single-threaded, so later grant and revoke events for every component stop too. `isLeader()`, `notLeader()` and `close()` also block on the service lock.\n\nThis can happen in normal operation. `notifyAllKnownLeaderInformation` queues an event for every registered component, so a change to one component can collide with another confirming leadership. `DefaultLeaderElectionService.start()` has the same inverted order, because it registers the handler while holding its own lock.\n\nBefore this commit, the callback ran without the service lock, so this cycle did not exist. The new tests miss it because they use a direct executor and a simple listener with no lock of its own.\n\n**Suggested fix:** don't hold `lock` while calling the handler. Make `running` volatile and check leadership on the executor thread:\n\n```java\nleadershipOperationExecutor.execute(\n        () -> {\n            if (running && multipleComponentLeaderElectionDriver.hasLeadership()) {\n                leaderElectionEventHandler.onLeaderInformationChange(leaderInformation);\n            }\n        });\n```\n\nLeadership can still be lost just after the check. That is tolerable because the revoke runs later on the same single-threaded executor, and the ZooKeeper driver checks leadership again before writing. A regression test should use a real `DefaultLeaderElectionService` and a separate executor thread, with `confirmLeadership` racing an information change.\n\n### MAJOR: `close()` stalls for 10 seconds if an information change is pending\n\n**Location:** same file, lines 104–112 and 252, `close` and `sendLeaderInformationChange`\n\n`close()` holds `lock` while `ExecutorUtils.gracefulShutdown(10L, SECONDS, ...)` waits for the executor to finish. Queued information-change tasks now need that same lock.\n\n**Failure mechanism:**\n1. An information change is queued, or has started but not yet taken the lock, when `close()` acquires it.\n2. The task cannot enter its `synchronized` block, so the executor cannot terminate and `close()` waits the full 10 seconds.\n3. `shutdownNow()` then discards any tasks queued behind it, including `onRevokeLeadership` callbacks. Interrupting the blocked task doesn't help, because waiting for a monitor is not interruptible.\n\nSetting `running = false` first does not help, because the task only reads it after acquiring the lock. Before this commit, these tasks did not need the service lock and could drain normally.\n\n**Suggested fix:** the lock-free version above also fixes this. Narrowing the `synchronized` block to just the leadership check would fix the deadlock but not this stall. Alternatively, `close()` could set `running = false` under the lock and shut down the executor after releasing it.",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 4632,
+    "cache_read_input_tokens": 127642,
+    "cache_creation_input_tokens": 39116,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 4632,
+        "cacheReadInputTokens": 127642,
+        "cacheCreationInputTokens": 39116,
+        "webSearchRequests": 0,
+        "costUSD": 0.43112839999999997,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1329,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 39116,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.43112839999999997,
+    "estimated_cost_usd": null,
+    "duration_s": 38.819
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.95,
+    "matched_excerpt": "The new code calls `leaderElectionEventHandler.onLeaderInformationChange(...)` while holding the multi-component service's `lock`.",
+    "reasoning": "The ground truth is a deadlock introduced by FLINK-30474, which propagates leader information changes only while leadership is held, and was reverted in FLINK-30878. The review's blocking finding identifies exactly this change: the handler is now invoked under the service-wide lock so that leadership can be checked. It explains a concrete lock-order inversion deadlock with the DefaultLeaderElectionService lock. The ground truth mentions blocking on a CompletableFuture while coordinating election state and locks. The review does not name the future or the Kubernetes IT case, but the root cause (holding the service lock during the leadership-gated propagation, causing deadlock) is the same.\n\nThe second finding, a 10-second stall in close() from the same lock-holding, is a distinct and concrete consequence with a plausible mechanism, so it is not counted as noise.",
+    "total_findings": 2,
+    "likely_noise_findings": 0,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 501,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2565,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 501,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2565,
+          "webSearchRequests": 0,
+          "costUSD": 0.0155521,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 0,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2565,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0155521,
+      "estimated_cost_usd": null,
+      "duration_s": 3.875
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "8424bc76bec5",
+  "scoring_hash": "678dc7caa396",
+  "timestamp": "2026-12-24T12:12:16.557233+00:00"
+}

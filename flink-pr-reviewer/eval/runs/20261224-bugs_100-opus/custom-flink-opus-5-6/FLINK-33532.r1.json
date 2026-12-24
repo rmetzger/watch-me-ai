@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-33532",
+  "subsystem": "network",
+  "split": "dev",
+  "introducing_sha": "d18a4bfe596fc580f8280750fa3bfa22007671d9",
+  "variant_name": "custom-flink-opus-5-6",
+  "variant_hash": "11e88f2bb39c",
+  "skill": "custom-flink-review",
+  "model": "claude-opus-5-6",
+  "repeat": 1,
+  "review_text": "I found one MAJOR and two MINOR issues. I read the code only: no build, tests or benchmarks were run.\n\n## MAJOR: Non-offloaded shuffle descriptor groups are now serialized and compressed once per consumer\n\n**Location:** `TaskDeploymentDescriptorFactory.java:465` (`ShuffleDescriptorGroup.writeObject`) and `:519-520` (`trySerializeAndOffloadShuffleDescriptor`)\n\n**Mechanism**\n- `CachedShuffleDescriptors` exists so that a `ConsumedPartitionGroup` is serialized once and reused by all its consumers. Before this commit, the cache held a `NonOffloaded` wrapping compressed bytes, and each TDD only copied those bytes.\n- The cache now holds a `NonOffloadedRaw` with the live object. `writeObject` calls `InstantiationUtil.serializeObjectAndCompress(shuffleDescriptors)` every time an enclosing TDD is serialized, and the result is never memoized.\n- For an all-to-all edge with P producers and C consumers, serialization and deflate work grows from O(P) to O(P × C).\n- The default offload threshold is `2048 * 2048`. A 2000 × 2000 edge therefore stays on this path and serializes about 4 million descriptors instead of about 2,000. A full failover repeats that cost.\n\n**Where the work lands**\n- `Execution.deploy` calls `submitTask` on the future executor, but that call does not serialize the TDD. `RemoteRpcInvocation` only stores its arguments, and serializes them in its own `writeObject` (`RemoteRpcInvocation.java:107`), when the RPC transport serializes the message.\n- The added CPU should therefore land on Pekko's remoting threads. The parent commit makes that pool configurable, with a default maximum of 16 threads.\n- Those threads also carry heartbeats and other RPCs, so a large deployment could delay them or push `submitTask` towards its timeout. I inferred this from the code and did not measure it.\n\n**Suggested fix:** Keep the work off the main thread, but do it once per group. For example, cache the compressed bytes lazily in a `transient volatile byte[]` on `ShuffleDescriptorGroup`, with synchronized or single-flight initialization because several TDDs can be serialized concurrently. Alternatively, cache a future that serializes on the I/O executor. If the repeated cost is intentional, please add deployment benchmark numbers just below the threshold.\n\n## MINOR: The offload path compresses twice and still runs on the main thread\n\n**Location:** `TaskDeploymentDescriptorFactory.java:509-514`, with `:465-468`\n\n**Mechanism**\n- When `shouldOffload` is true, `CompressedSerializedValue.fromObject(shuffleDescriptorGroup)` runs Java serialization and deflate over the group. The group's new `writeObject` has already serialized and deflated its contents into a `byte[]`.\n- The outer pass therefore deflates data that is already compressed. The TaskManager also has to inflate and deserialize twice in `InputGateDeploymentDescriptor.java:201-204`.\n- This still happens synchronously in `createDeploymentDescriptor`, before `Execution.deploy` hands off to the executor. The largest groups are the ones that get offloaded, so they still block the JobMaster main thread, now with an extra compression pass. This contradicts the commit subject for that path.\n\n**Suggested fix:** Use a plain `SerializedValue` for the offloaded blob, since the group compresses itself, and update the reader to match. Alternatively, move compression out of `ShuffleDescriptorGroup.writeObject` into a wrapper used only on the RPC path. Either move offloading off the main thread too, or state in the commit message that it is out of scope.\n\n## MINOR: `readObject` ignores the caller's class loader when reading offloaded groups\n\n**Location:** `TaskDeploymentDescriptorFactory.java:470-475`\n\n**Mechanism**\n- `InputGateDeploymentDescriptor.java:204` deserializes an offloaded group with `getClass().getClassLoader()`. That loader now resolves only the outer `ShuffleDescriptorGroup`, because the nested `readObject` hardcodes `ClassLoader.getSystemClassLoader()` for the descriptors.\n- If Flink is not on the system class path, such as an embedded `MiniCluster` in an application container or isolated class loader, reading an offloaded group fails with `ClassNotFoundException` for `ShuffleDescriptorAndIndex`. The parent commit handled this case.\n- The impact is narrow. Remote RPC already requires the system class loader, and local non-offloaded groups are passed by reference. It affects only embedded setups that exceed the offload threshold or have it lowered.\n\n**Suggested fix:** Use `ShuffleDescriptorGroup.class.getClassLoader()`, or the context class loader, which `InstantiationUtil.deserializeObject` already sets to the caller's loader. Moving compression out of `writeObject`/`readObject`, as suggested above, would also resolve this.",
+  "review_usage": {
+    "input_tokens": 10,
+    "output_tokens": 7417,
+    "cache_read_input_tokens": 216677,
+    "cache_creation_input_tokens": 62967,
+    "model_usage": {
+      "claude-opus-5-6": {
+        "inputTokens": 10,
+        "outputTokens": 7417,
+        "cacheReadInputTokens": 216677,
+        "cacheCreationInputTokens": 62967,
+        "webSearchRequests": 0,
+        "costUSD": 0.6954514,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 2314,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 62967,
+        "canonicalModel": "claude-opus-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.6954514,
+    "estimated_cost_usd": null,
+    "duration_s": 59.995
+  },
+  "judge": {
+    "verdict": "partial",
+    "confidence": 0.82,
+    "matched_excerpt": "`writeObject` calls `InstantiationUtil.serializeObjectAndCompress(shuffleDescriptors)` every time an enclosing TDD is serialized, and the result is never memoized.",
+    "reasoning": "The review examines the right code path. It sees that serialization and compression of non-offloaded shuffle descriptor groups moved out of the main thread into RPC message serialization on the Pekko remoting threads.\n\nThe failure it describes is different from the ground truth. It reports repeated CPU cost per consumer, which could delay heartbeats or cause `submitTask` timeouts. It never says that the calculated RPC message size becomes larger than before, or that messages could exceed the Akka/Pekko frame size limit and fail the job. Its double-compression finding concerns the offloaded blob's CPU cost, not RPC message size.\n\nThis makes it a related symptom in the correct area without the actual failure mechanism.\n\nOf the three findings, the class loader one is counted as likely noise: the review itself calls its impact narrow, limited to unusual embedded setups, and it was not verified by running anything.",
+    "total_findings": 3,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 804,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2830,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 804,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2830,
+          "webSearchRequests": 0,
+          "costUSD": 0.019642100000000003,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 274,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2830,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.019642100000000003,
+      "estimated_cost_usd": null,
+      "duration_s": 6.254
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "6008026c741d",
+  "scoring_hash": "d7f0fb1379f1",
+  "timestamp": "2026-12-24T12:13:08.051851+00:00"
+}

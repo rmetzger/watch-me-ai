@@ -591,8 +591,9 @@ step is a variant measured against the smoke set.
       Magpie, Cursor pstack and Bugbot, Sashiko, Mason's review-prompts,
       Anthropic's code-review plugin, industry papers
 - [x] Eval harness v1 for historical escaped bugs (`src/flink_reviewer/eval/`,
-      `eval/sets/bugs_10.toml`, isolated `eval/truth/*.json`, 3 review skills,
-      9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
+      `eval/sets/bugs_10.toml` smoke set, `eval/sets/bugs_100.toml` 100-bug set
+      with 22 holdout + 78 dev mined 1:1 via git blame, isolated `eval/truth/*.json`,
+      3 review skills, 9 variants across `claude-opus-5-6`, `claude-sonnet-5-6`, and
       `gemini-helium-high`, pinned `claude-sonnet-5-6` judge, hash-based
       caching, `runs/ledger.jsonl`, `flink-reviewer eval`). Baseline run on
       `bugs_10` (`eval/runs/20261223-bugs_10/report.md`, `repeat=1`, 90/90
@@ -606,6 +607,19 @@ step is a variant measured against the smoke set.
       - `custom-flink-gemini-helium-high`: 50.0% recall (5C/3P/2M, 2/4 holdout), 1.3 noise/rev, 1.23M tok, 146.3s
       - `claude-review-sonnet-5-6`: 40.0% recall (4C/1P/5M, 1/4 holdout), 0.4 noise/rev, `$0.296`/rev, 54.5s
       - `mattpocock-gemini-helium-high`: 40.0% recall (4C/3P/3M, 1/4 holdout), 13.2 noise/rev, 516k tok, 205.9s
+- [x] 100-bug run on `bugs_100` with `custom-flink-sonnet-5-6` using isolated
+      shallow checkouts (`eval/runs/20261224-bugs_100-sonnet/report.md`,
+      `repeat=1`, 100/100 valid, review cost `$34.66` + judge `$1.67` = `$36.34`,
+      39m36s wall time at `--concurrency 4`):
+      - Overall: 66.0% recall (66C/13P/21M), 4.10 findings/rev, 0.82 noise/rev,
+        375k tok/rev, `$0.347`/rev mean (`$0.328` median, `$0.526` p90), 64.7s mean
+      - Holdout (22 bugs, 2024-07 to 2026-09): 72.7% recall (16C/2P/4M)
+      - Dev (78 bugs): 64.1% recall (50C/11P/17M)
+      - `bugs_10` subset under isolated checkouts: 80.0% recall (8C/2P/0M),
+        matching the earlier run
+- [ ] Finish 100-bug run with `custom-flink-opus-5-6` (`eval/runs/20261224-bugs_100-opus/`,
+      18/100 cached at 72.2% recall / 0.4 noise / `$0.878`/rev; resume command and
+      `dev`-split failure analysis for skill iteration in `eval/HANDOFF.md`)
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`

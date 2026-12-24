@@ -1,0 +1,82 @@
+{
+  "eval_set": "bugs_100",
+  "sample_id": "FLINK-34063",
+  "subsystem": "state",
+  "split": "dev",
+  "introducing_sha": "d04d727958b641c041d593618de6a40fd62d5338",
+  "variant_name": "custom-flink-sonnet-5-6",
+  "variant_hash": "6337f4182c5f",
+  "skill": "custom-flink-review",
+  "model": "claude-sonnet-5-6",
+  "repeat": 1,
+  "review_text": "## Review of `d04d7279` (FLINK-30113: operator state compression)\n\nThe format bump is readable for old checkpoints, but **with `execution.checkpointing.snapshot-compression` enabled, restore can fail or silently return wrong state**. I don't think this should merge as is.\n\nThese findings come from reading the source. My attempt to look for the Snappy jar and run a reproduction was denied by the permission mode, so nothing was executed.\n\n### BLOCKING\n\n**1. Partition offsets don't identify positions in the compressed data**\n`CompressibleFSDataOutputStream.getPos()` (and `CompressibleFSDataInputStream.seek()`)\n\n- **Mechanism:** `getPos()` returns the raw stream position while `SnappyFramedOutputStream` is still buffering up to 64 KiB. `PartitionableListState.write()` therefore records the same offset, just after the stream header, for every element in the first block.\n- **On restore:** `seek()` moves only the raw stream and does not reset the decompressor's buffer.\n- **More than one block:** repeated `seek(H)` calls rewind the raw stream. The next buffer refill then re-reads an earlier frame, giving duplicated or garbled elements, even at unchanged parallelism.\n- **Rescaling:** `RoundRobinOperatorStateRepartitioner.repartitionSplitState` hands each subtask a slice of these offsets. Because they are identical, several subtasks read the same leading elements and others are never read. This is silent data loss and duplication.\n- **Fix:** make offsets addressable. For example, end the compression frame before each partition and reset the decompressor after each `seek()`, or use an offset scheme made of block position plus in-block position. Flushing per element costs compression ratio, so this needs a deliberate format choice before version 6 ships.\n\n**2. The decompressor is created before seeking to the state's data**\n`OperatorStateRestoreOperation.restore()`, the per-state loop\n\n- **Mechanism:** `SnappyFramedInputStream` reads the stream header in its constructor, from wherever `in` currently is. The `seek()` happens later.\n- **Ordering:** the loop iterates `getStateNameToPartitionOffsets()`, a `HashMap`. Its order need not match the write order (all operator states, then all broadcast states).\n- **Failure:** with two or more states, if the physically last state is restored before another one, `in` is at EOF. Constructing the next decompressor then throws, so the restore fails. Repartitioned handles that hold only some of a file's states can also start at a position that is not a header.\n- **Fix:** seek to each state's header before constructing the stream. The stored offsets point *after* the header, so the state's start position has to be recorded or derived.\n\n### MAJOR\n\n**3. All operator state I/O is now byte by byte, including with compression off**\n`CompressibleFSDataOutputStream` and `CompressibleFSDataInputStream`\n\n- **Mechanism:** only `write(int)` and `read()` are overridden. The inherited `write(byte[], int, int)` and `read(byte[], int, int)` loop one byte at a time.\n- **Impact:** every checkpoint and restore of operator state goes through these wrappers, so the default uncompressed path loses bulk I/O too. The default `InputStream.read(byte[], …)` also swallows an `IOException` raised after the first byte and returns a short read.\n- **Fix:** override the array-based `read` and `write` methods and delegate them. Alternatively, skip the wrapper entirely when compression is off.\n\n### MINOR\n\n**4. The meta-info version was bumped although its format didn't change**\n`StateMetaInfoSnapshotReadersWriters.CURRENT_STATE_META_INFO_SNAPSHOT_VERSION` (6 → 7)\n\n- **Mechanism:** the new boolean belongs to `OperatorBackendSerializationProxy`, but `read()` detects it with `metaInfoSnapshotVersion >= 7`. The bump also changes the version that `AbstractStateChangeLogger` writes into changelog data, which older releases will reject.\n- **Fix:** leave the constant at 6 and check `proxyReadVersion >= 6`. This also removes the need for the hard-coded `readVersion < 6`, whose neighbouring comment still says \"before 5\".\n\n**5. No test covers a compressed snapshot and restore**\n`SerializationProxiesTest` only round-trips the boolean. Add backend-level tests with compression on that cover:\n- several operator and broadcast states\n- a list state larger than 64 KiB\n- restore after repartitioning (split and union)\n- restore of a version 5 snapshot",
+  "review_usage": {
+    "input_tokens": 8,
+    "output_tokens": 6133,
+    "cache_read_input_tokens": 151283,
+    "cache_creation_input_tokens": 33758,
+    "model_usage": {
+      "claude-sonnet-5-6": {
+        "inputTokens": 8,
+        "outputTokens": 6133,
+        "cacheReadInputTokens": 151283,
+        "cacheCreationInputTokens": 33758,
+        "webSearchRequests": 0,
+        "costUSD": 0.2115063,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3191,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 33758,
+        "canonicalModel": "claude-sonnet-5-6",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "reported_cost_usd": 0.2115063,
+    "estimated_cost_usd": null,
+    "duration_s": 42.979
+  },
+  "judge": {
+    "verdict": "caught",
+    "confidence": 0.97,
+    "matched_excerpt": "On restore: `seek()` moves only the raw stream and does not reset the decompressor's buffer.",
+    "reasoning": "Finding #1 identifies the root cause. `CompressibleFSDataInputStream.seek()` repositions only the underlying stream and leaves buffered decompressed data in the Snappy stream, so reads after a seek are wrong when the earlier read was partial. It also covers the related `getPos()` problem in `CompressibleFSDataOutputStream`, where unflushed compressor buffering makes offsets unaddressable. These are the two files the fix touched. The suggested remedy (end the frame before each partition and reset or discard the decompressor buffer after seek) matches the intent of the fix, which drains the buffered data with available/skip.\n\nThere are five distinct findings. Only the missing-test-coverage item is counted as noise, since it is not a defect in itself. The byte-by-byte I/O and version-bump findings are concrete and actionable.",
+    "total_findings": 5,
+    "likely_noise_findings": 1,
+    "judge_model": "claude-sonnet-5-6",
+    "judge_usage": {
+      "input_tokens": 2,
+      "output_tokens": 757,
+      "cache_read_input_tokens": 2781,
+      "cache_creation_input_tokens": 2751,
+      "model_usage": {
+        "claude-sonnet-5-6": {
+          "inputTokens": 2,
+          "outputTokens": 757,
+          "cacheReadInputTokens": 2781,
+          "cacheCreationInputTokens": 2751,
+          "webSearchRequests": 0,
+          "costUSD": 0.0188561,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 269,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 2751,
+          "canonicalModel": "claude-sonnet-5-6",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "reported_cost_usd": 0.0188561,
+      "estimated_cost_usd": null,
+      "duration_s": 5.715
+    }
+  },
+  "error": null,
+  "review_error": null,
+  "judge_error": null,
+  "review_input_hash": "40fa7f4206c6",
+  "scoring_hash": "42854e8a09cf",
+  "timestamp": "2026-12-24T11:43:42.855111+00:00"
+}
