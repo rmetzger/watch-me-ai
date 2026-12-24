@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from flink_reviewer.eval.backends import EvalBackend, EvalRequest
 from flink_reviewer.eval.models import GroundTruth, JudgeVerdict, UsageRecord
+
+JUDGE_RUBRIC_VERSION = "v1"
 
 JUDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -29,6 +33,19 @@ JUDGE_SCHEMA: dict[str, Any] = {
     ],
     "additionalProperties": False,
 }
+
+
+def scoring_identity(judge_model: str, truth: GroundTruth) -> str:
+    """Stable hash covering judge model, rubric version, schema, and ground truth."""
+    h = hashlib.sha256()
+    h.update(judge_model.encode("utf-8"))
+    h.update(b"\0")
+    h.update(JUDGE_RUBRIC_VERSION.encode("utf-8"))
+    h.update(b"\0")
+    h.update(json.dumps(JUDGE_SCHEMA, sort_keys=True).encode("utf-8"))
+    h.update(b"\0")
+    h.update(truth.model_dump_json().encode("utf-8"))
+    return h.hexdigest()[:12]
 
 
 def build_judge_prompt(truth: GroundTruth, review_text: str) -> str:
@@ -64,20 +81,22 @@ def score_review(
     judge_model: str,
     truth: GroundTruth,
     review_text: str,
-    workdir: Path,
     max_budget_usd: float = 0.50,
     timeout_s: int = 180,
 ) -> JudgeVerdict:
-    request = EvalRequest(
-        prompt=build_judge_prompt(truth, review_text),
-        workdir=workdir,
-        model=judge_model,
-        json_schema=JUDGE_SCHEMA,
-        max_budget_usd=max_budget_usd,
-        read_only=True,
-        timeout_s=timeout_s,
-    )
-    result = backend.run(request)
+    # Run the judge inside a fresh empty temp dir with no tools so it cannot read repo files.
+    with tempfile.TemporaryDirectory(prefix="flink-eval-judge-") as empty_dir:
+        request = EvalRequest(
+            prompt=build_judge_prompt(truth, review_text),
+            workdir=Path(empty_dir),
+            model=judge_model,
+            json_schema=JUDGE_SCHEMA,
+            max_budget_usd=max_budget_usd,
+            read_only=True,
+            no_tools=True,
+            timeout_s=timeout_s,
+        )
+        result = backend.run(request)
     if result.is_error:
         raise RuntimeError(f"Judge failed for {truth.id}: {result.text[:500]}")
 

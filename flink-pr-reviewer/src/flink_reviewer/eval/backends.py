@@ -3,12 +3,38 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+
+_ENV_KEEP = (
+    "HOME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "SHELL",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+)
+_ENV_KEEP_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_")
+
+
+def _minimal_env() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key in _ENV_KEEP or key.startswith(_ENV_KEEP_PREFIXES)
+    }
+
 
 READ_ONLY_ALLOWED_TOOLS = ",".join(
     [
@@ -65,6 +91,7 @@ class EvalRequest:
     effort: str | None = None
     max_budget_usd: float | None = None
     read_only: bool = True
+    no_tools: bool = False
     timeout_s: int = 900
 
 
@@ -133,6 +160,9 @@ class ClaudeCodeEvalBackend:
             "json",
             "--no-session-persistence",
             "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "" if request.no_tools else "project",
         ]
         if request.model:
             cmd.extend(["--model", request.model])
@@ -144,7 +174,9 @@ class ClaudeCodeEvalBackend:
             cmd.extend(["--append-system-prompt", request.system_prompt])
         if request.json_schema is not None:
             cmd.extend(["--json-schema", json.dumps(request.json_schema)])
-        if request.read_only:
+        if request.no_tools:
+            cmd.extend(["--restricted", "--tools", ""])
+        elif request.read_only:
             cmd.extend(
                 [
                     "--permission-mode",
@@ -164,6 +196,7 @@ class ClaudeCodeEvalBackend:
             cmd,
             input=request.prompt,
             cwd=str(request.workdir),
+            env=_minimal_env(),
             capture_output=True,
             text=True,
             timeout=request.timeout_s,
@@ -280,6 +313,7 @@ class AgyEvalBackend:
             proc = subprocess.run(
                 cmd,
                 cwd=str(request.workdir),
+                env=_minimal_env(),
                 capture_output=True,
                 text=True,
                 timeout=request.timeout_s + 30,

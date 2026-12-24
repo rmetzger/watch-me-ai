@@ -52,9 +52,11 @@ uv run flink-reviewer eval report eval/runs/<run-dir>
 - The upstream `claude-code-review.md` prompt internally references
   `haiku`/`sonnet`/`opus` sub-agents. Inspect `model_usage` in each run JSON
   for the actual per-model breakdown.
-- Each review runs in a fresh detached `git worktree` with read-only tools
-  (`Read`, `Glob`, `Grep`, `Task`, `Agent`, read-only `git` commands) and
-  `Edit`/`Write`/`WebFetch`/`WebSearch` disallowed.
+- Each review runs in a unique standalone shallow git clone in the OS temp
+  directory containing only `parent_sha..introducing_sha` (no shared refs or
+  object database with the source repo, and outside this repo so no ancestor
+  `CLAUDE.md` or truth files are inherited). Tools are restricted to read-only
+  access (`Edit`/`Write`/`WebFetch`/`WebSearch` disallowed).
 - `FLINK-41442`..`FLINK-41863` are `holdout` (2025–2026); the other 6 are `dev`.
   Use `--split dev` when iterating on `custom-flink-review.md` to avoid
   overfitting to the holdout bugs.

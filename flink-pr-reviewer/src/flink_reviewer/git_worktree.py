@@ -1,9 +1,10 @@
-"""Detached read-only git worktree helpers for evaluating historical commits."""
+"""Isolated read-only historical git checkout helpers for evaluating commits."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -64,7 +65,7 @@ def read_commit_info(
     if len(diff) > max_diff_chars:
         diff = (
             diff[:max_diff_chars] + f"\n... [diff truncated at {max_diff_chars} chars; "
-            f"run `git diff {parent_sha}..HEAD` in the worktree for full diff]\n"
+            f"run `git diff {parent_sha}..HEAD` in the checkout for full diff]\n"
         )
     return CommitInfo(
         sha=sha,
@@ -77,31 +78,70 @@ def read_commit_info(
 
 
 @contextmanager
-def detached_worktree(repo: Path, sha: str, base_dir: Path) -> Iterator[Path]:
-    """Create a temporary detached git worktree at ``sha`` and clean it up afterward."""
-    verify_commit_exists(repo, sha)
-    base_dir.mkdir(parents=True, exist_ok=True)
-    worktree_dir = (base_dir / f"wt-{sha[:12]}").resolve()
+def isolated_checkout(
+    repo: Path,
+    sha: str,
+    parent_sha: str | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> Iterator[Path]:
+    """Create a unique standalone shallow clone containing only ``parent_sha..sha``.
 
-    if worktree_dir.exists():
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree_dir)],
-            capture_output=True,
+    Unlike ``git worktree add``, this does not share refs or the object database
+    with ``repo``, so future commits/fixes/reverts cannot be inspected via
+    ``git log --all`` or ``git show``. By default the checkout is created in the
+    OS temp directory outside the harness repo so no ancestor ``CLAUDE.md`` or
+    evaluation files are inherited.
+    """
+    repo_resolved = repo.resolve()
+    verify_commit_exists(repo_resolved, sha)
+    if parent_sha is not None:
+        verify_commit_exists(repo_resolved, parent_sha)
+
+    if base_dir is not None:
+        base_dir.mkdir(parents=True, exist_ok=True)
+    checkout_dir = Path(
+        tempfile.mkdtemp(
+            prefix=f"flink-eval-{sha[:12]}-",
+            dir=str(base_dir) if base_dir is not None else None,
         )
-        if worktree_dir.exists():
-            shutil.rmtree(worktree_dir, ignore_errors=True)
+    ).resolve()
 
-    _run_git(repo, "worktree", "add", "--detach", str(worktree_dir), sha)
     try:
-        yield worktree_dir
+        _run_git(checkout_dir, "init", "-q")
+        repo_uri = repo_resolved.as_uri()
+        upload_pack = "git -c uploadpack.allowAnySHA1InWant=true upload-pack"
+        _run_git(
+            checkout_dir,
+            "fetch",
+            "-q",
+            f"--upload-pack={upload_pack}",
+            "--no-tags",
+            "--depth=2",
+            repo_uri,
+            sha,
+        )
+        if parent_sha is not None:
+            check_parent = subprocess.run(
+                ["git", "-C", str(checkout_dir), "cat-file", "-t", parent_sha],
+                capture_output=True,
+                text=True,
+            )
+            if check_parent.returncode != 0:
+                _run_git(
+                    checkout_dir,
+                    "fetch",
+                    "-q",
+                    f"--upload-pack={upload_pack}",
+                    "--no-tags",
+                    "--depth=1",
+                    repo_uri,
+                    parent_sha,
+                )
+        _run_git(checkout_dir, "checkout", "-q", "--detach", sha)
+        # Erase FETCH_HEAD so the local source repository path is not exposed.
+        fetch_head = checkout_dir / ".git" / "FETCH_HEAD"
+        fetch_head.unlink(missing_ok=True)
+        yield checkout_dir
     finally:
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree_dir)],
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "prune"],
-            capture_output=True,
-        )
-        if worktree_dir.exists():
-            shutil.rmtree(worktree_dir, ignore_errors=True)
+        shutil.rmtree(checkout_dir, ignore_errors=True)

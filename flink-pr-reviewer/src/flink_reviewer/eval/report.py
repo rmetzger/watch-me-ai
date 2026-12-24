@@ -25,6 +25,15 @@ def _effective_cost(res: SampleRunResult) -> float | None:
     return res.review_usage.estimated_cost_usd
 
 
+def _review_succeeded(res: SampleRunResult) -> bool:
+    if res.review_error is not None:
+        return False
+    if res.error is None:
+        return True
+    # Judge-only failure after a completed review still has recorded review output/usage.
+    return bool(res.review_text) or res.review_usage.duration_s > 0.0
+
+
 def _fmt_float(value: float | None, fmt: str = ".2f", prefix: str = "") -> str:
     if value is None:
         return "n/a"
@@ -41,9 +50,38 @@ def _mean_spread(values: list[float]) -> str:
     return f"{mean:.1f}% ± {spread:.1f}%"
 
 
+def validate_report_consistency(results: list[SampleRunResult]) -> None:
+    """Reject mixed variant hashes/models or mixed judge models in a single report."""
+    by_variant: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+    judge_models: set[str] = set()
+    for res in results:
+        by_variant[res.variant_name].add((res.variant_hash, res.skill, res.model))
+        if res.judge is not None and res.judge.judge_model:
+            judge_models.add(res.judge.judge_model)
+
+    for variant_name, identities in sorted(by_variant.items()):
+        if len(identities) > 1:
+            details = ", ".join(
+                f"{v_hash} ({skill}/{model})" for v_hash, skill, model in sorted(identities)
+            )
+            raise ValueError(
+                f"Mixed identities for variant {variant_name!r} in run directory: {details}. "
+                "Use a fresh --run-dir or re-run stale samples."
+            )
+
+    if len(judge_models) > 1:
+        models_str = ", ".join(sorted(judge_models))
+        raise ValueError(
+            f"Mixed judge models in run directory: {models_str}. "
+            "Re-score with one pinned --judge-model before comparing."
+        )
+
+
 def render_report(results: list[SampleRunResult], *, title: str = "Flink PR Reviewer Eval") -> str:
     if not results:
         return f"# {title}\n\nNo results found.\n"
+
+    validate_report_consistency(results)
 
     by_variant: dict[str, list[SampleRunResult]] = defaultdict(list)
     for res in results:
@@ -91,31 +129,36 @@ def render_report(results: list[SampleRunResult], *, title: str = "Flink PR Revi
             if judged
             else None
         )
-        ok_items = [r for r in items if r.error is None]
+
+        # Include all completed reviews in token/time averages and every recorded review cost
+        # in cost totals, even if a subsequent judge call failed.
+        reviewed_items = [r for r in items if _review_succeeded(r)]
         avg_tokens = (
             statistics.mean(
                 r.review_usage.input_tokens
                 + r.review_usage.output_tokens
                 + r.review_usage.cache_read_input_tokens
                 + r.review_usage.cache_creation_input_tokens
-                for r in ok_items
+                for r in reviewed_items
             )
-            if ok_items
+            if reviewed_items
             else None
         )
-        costs = [c for r in ok_items if (c := _effective_cost(r)) is not None]
+        costs = [c for r in items if (c := _effective_cost(r)) is not None]
         avg_cost = statistics.mean(costs) if costs else None
         total_cost = sum(costs) if costs else None
         avg_time = (
-            statistics.mean(r.review_usage.duration_s for r in ok_items) if ok_items else None
+            statistics.mean(r.review_usage.duration_s for r in reviewed_items)
+            if reviewed_items
+            else None
         )
 
         tokens_txt = f"{avg_tokens:,.0f}" if avg_tokens is not None else "n/a"
         time_txt = f"{avg_time:.1f}s" if avg_time is not None else "n/a"
         lines.append(
             f"| `{variant_name}` | `{first.skill}` | `{first.model}` | `{first.variant_hash}` "
-            f"| {len(ok_items)}/{len(items)} | {caught} | {partial} | {missed} | {recall_str} "
-            f"| {_fmt_float(avg_findings, '.1f')} | {_fmt_float(avg_noise, '.1f')} "
+            f"| {len(reviewed_items)}/{len(items)} | {caught} | {partial} | {missed} "
+            f"| {recall_str} | {_fmt_float(avg_findings, '.1f')} | {_fmt_float(avg_noise, '.1f')} "
             f"| {tokens_txt} "
             f"| {_fmt_float(avg_cost, '.3f', '$')} | {_fmt_float(total_cost, '.2f', '$')} "
             f"| {time_txt} |"
@@ -143,7 +186,9 @@ def render_report(results: list[SampleRunResult], *, title: str = "Flink PR Revi
             if res is None:
                 cells.append("—")
             elif res.error:
-                cells.append("ERR")
+                cost = _effective_cost(res)
+                cost_txt = f" ({_fmt_float(cost, '.2f', '$')})" if cost is not None else ""
+                cells.append(f"ERR{cost_txt}")
             elif res.judge is None:
                 cells.append("unjudged")
             else:

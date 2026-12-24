@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from flink_reviewer.eval.backends import EvalBackend, EvalRequest
-from flink_reviewer.eval.judge import score_review
+from flink_reviewer.eval.judge import score_review, scoring_identity
 from flink_reviewer.eval.models import (
     EvalSample,
     EvalSet,
+    GroundTruth,
     SampleRunResult,
     UsageRecord,
     VariantConfig,
 )
 from flink_reviewer.eval.pricing import estimate_cost_usd, load_pricing
-from flink_reviewer.eval.report import render_report
-from flink_reviewer.git_worktree import CommitInfo, detached_worktree, read_commit_info
+from flink_reviewer.eval.report import load_run_results, render_report
+from flink_reviewer.git_worktree import CommitInfo, isolated_checkout, read_commit_info
+
+HARNESS_PROMPT_VERSION = "v1"
 
 
 def build_review_prompt(sample: EvalSample, commit: CommitInfo, skill_text: str) -> str:
@@ -54,6 +62,85 @@ def build_review_prompt(sample: EvalSample, commit: CommitInfo, skill_text: str)
         f"{commit.diff}\n"
         "```\n"
     )
+
+
+def review_input_identity(
+    variant_hash: str,
+    sample: EvalSample,
+    review_prompt: str,
+) -> str:
+    """Stable hash of all inputs that affect the reviewer's output."""
+    h = hashlib.sha256()
+    h.update(HARNESS_PROMPT_VERSION.encode("utf-8"))
+    h.update(b"\0")
+    h.update(variant_hash.encode("utf-8"))
+    h.update(b"\0")
+    h.update(sample.introducing_sha.encode("utf-8"))
+    h.update(b"\0")
+    h.update(sample.parent_sha.encode("utf-8"))
+    h.update(b"\0")
+    h.update(review_prompt.encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write ``content`` to a temp file in the same directory and replace ``path`` atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_cached_result(path: Path) -> SampleRunResult | None:
+    """Load a cached result, returning None if missing or damaged."""
+    if not path.is_file():
+        return None
+    try:
+        return SampleRunResult.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError, ValidationError):
+        return None
+
+
+def _review_matches_cache(
+    cached: SampleRunResult,
+    *,
+    variant_hash: str,
+    sample: EvalSample,
+    review_hash: str,
+) -> bool:
+    if cached.review_error is not None:
+        return False
+    if cached.review_input_hash:
+        return cached.review_input_hash == review_hash
+    # Legacy artifact written before review_input_hash existed: reuse only if clean & matching.
+    return (
+        cached.error is None
+        and cached.variant_hash == variant_hash
+        and cached.introducing_sha == sample.introducing_sha
+    )
+
+
+def _judge_matches_cache(
+    cached: SampleRunResult,
+    *,
+    judge_model: str,
+    score_hash: str,
+) -> bool:
+    if cached.judge is None or cached.judge_error is not None:
+        return False
+    if cached.judge.judge_model != judge_model:
+        return False
+    if cached.scoring_hash:
+        return cached.scoring_hash == score_hash
+    return cached.error is None
 
 
 def _result_path(run_dir: Path, variant: VariantConfig, sample: EvalSample, repeat: int) -> Path:
@@ -106,7 +193,7 @@ def run_eval(
     skip_judge: bool = False,
     split: str | None = None,
     sample_ids: set[str] | None = None,
-    cache_dir: Path | None = None,
+    checkout_base: Path | None = None,
     ledger_path: Path | None = None,
     use_cache: bool = True,
     concurrency: int = 1,
@@ -131,7 +218,6 @@ def run_eval(
     if sample_ids is not None:
         samples = [s for s in samples if s.id in sample_ids]
 
-    worktrees_base = (cache_dir or (root / ".cache")) / "worktrees"
     ledger = ledger_path or (root / "runs" / "ledger.jsonl")
     pricing = load_pricing(root=root)
 
@@ -142,70 +228,93 @@ def run_eval(
     def _run_one(
         sample: EvalSample,
         commit: CommitInfo,
-        truth: object,
-        wt: Path,
+        truth: GroundTruth | None,
+        checkout_dir: Path,
         variant: VariantConfig,
         v_hash: str,
         skill_text: str,
         r: int,
     ) -> SampleRunResult:
         out_file = _result_path(run_dir, variant, sample, r)
-        if use_cache and out_file.is_file():
-            cached = SampleRunResult.model_validate(
-                json.loads(out_file.read_text(encoding="utf-8"))
-            )
-            if cached.variant_hash == v_hash and cached.error is None:
-                print(f"[cache] {sample.id} {variant.name} r{r}", flush=True)
-                return cached
+        review_prompt = build_review_prompt(sample, commit, skill_text)
+        r_hash = review_input_identity(v_hash, sample, review_prompt)
+        s_hash = scoring_identity(judge_model, truth) if truth is not None else ""
+
+        cached = _load_cached_result(out_file) if use_cache else None
+        review_cached = cached is not None and _review_matches_cache(
+            cached, variant_hash=v_hash, sample=sample, review_hash=r_hash
+        )
+        judge_cached = (
+            review_cached
+            and cached is not None
+            and not skip_judge
+            and _judge_matches_cache(cached, judge_model=judge_model, score_hash=s_hash)
+        )
+
+        if review_cached and cached is not None and (skip_judge or judge_cached):
+            print(f"[cache] {sample.id} {variant.name} r{r}", flush=True)
+            return cached
 
         now = datetime.now(UTC).isoformat()
-        error_msg: str | None = None
+        review_error: str | None = None
+        judge_error: str | None = None
         review_text = ""
         review_usage = UsageRecord()
         judge_verdict = None
+        reused_review = False
 
-        try:
-            request = EvalRequest(
-                prompt=build_review_prompt(sample, commit, skill_text),
-                workdir=wt,
-                model=variant.model,
-                effort=variant.effort,
-                max_budget_usd=variant.max_budget_usd,
-                read_only=True,
-                timeout_s=variant.timeout_s,
-            )
-            res = _backend_for(variant).run(request)
-            review_text = res.text
-            est_cost = estimate_cost_usd(
-                model=variant.model,
-                usage=res.usage,
-                model_usage=res.model_usage,
-                pricing=pricing,
-            )
-            review_usage = UsageRecord(
-                input_tokens=res.usage.input_tokens,
-                output_tokens=res.usage.output_tokens,
-                cache_read_input_tokens=res.usage.cache_read_input_tokens,
-                cache_creation_input_tokens=res.usage.cache_creation_input_tokens,
-                model_usage=res.model_usage,
-                reported_cost_usd=res.reported_cost_usd,
-                estimated_cost_usd=est_cost,
-                duration_s=res.duration_s,
-            )
-            if res.is_error:
-                error_msg = review_text[:500] or "Backend returned is_error=True"
-            elif truth is not None:
-                assert scorer_backend is not None
+        if review_cached and cached is not None:
+            review_text = cached.review_text
+            review_usage = cached.review_usage
+            reused_review = True
+        else:
+            try:
+                request = EvalRequest(
+                    prompt=review_prompt,
+                    workdir=checkout_dir,
+                    model=variant.model,
+                    effort=variant.effort,
+                    max_budget_usd=variant.max_budget_usd,
+                    read_only=True,
+                    timeout_s=variant.timeout_s,
+                )
+                res = _backend_for(variant).run(request)
+                review_text = res.text
+                est_cost = estimate_cost_usd(
+                    model=variant.model,
+                    usage=res.usage,
+                    model_usage=res.model_usage,
+                    pricing=pricing,
+                )
+                review_usage = UsageRecord(
+                    input_tokens=res.usage.input_tokens,
+                    output_tokens=res.usage.output_tokens,
+                    cache_read_input_tokens=res.usage.cache_read_input_tokens,
+                    cache_creation_input_tokens=res.usage.cache_creation_input_tokens,
+                    model_usage=res.model_usage,
+                    reported_cost_usd=res.reported_cost_usd,
+                    estimated_cost_usd=est_cost,
+                    duration_s=res.duration_s,
+                )
+                if res.is_error:
+                    review_error = review_text[:500] or "Backend returned is_error=True"
+            except Exception as exc:
+                review_error = f"{type(exc).__name__}: {exc}"
+
+        if review_error is None and truth is not None:
+            assert scorer_backend is not None
+            try:
                 judge_verdict = score_review(
                     backend=scorer_backend,
                     judge_model=judge_model,
-                    truth=truth,  # type: ignore[arg-type]
+                    truth=truth,
                     review_text=review_text,
-                    workdir=root,
+                    timeout_s=180,
                 )
-        except Exception as exc:  # capture per-sample failure so remaining run
-            error_msg = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                judge_error = f"{type(exc).__name__}: {exc}"
 
+        combined_error = review_error or (f"judge: {judge_error}" if judge_error else None)
         record = SampleRunResult(
             eval_set=eval_set.name,
             sample_id=sample.id,
@@ -220,21 +329,27 @@ def run_eval(
             review_text=review_text,
             review_usage=review_usage,
             judge=judge_verdict,
-            error=error_msg,
+            error=combined_error,
+            review_error=review_error,
+            judge_error=judge_error,
+            review_input_hash=r_hash,
+            scoring_hash=s_hash if judge_verdict is not None else "",
             timestamp=now,
         )
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+        _atomic_write_text(out_file, record.model_dump_json(indent=2))
         with ledger_lock:
             _append_ledger(ledger, record)
-        verdict_txt = judge_verdict.verdict if judge_verdict else ("ERR" if error_msg else "ok")
+        verdict_txt = (
+            judge_verdict.verdict if judge_verdict else ("ERR" if combined_error else "ok")
+        )
+        tag = "[rejudge]" if reused_review else "[done]  "
         cost_txt = (
             f"${review_usage.reported_cost_usd:.2f}"
             if review_usage.reported_cost_usd is not None
             else "n/a"
         )
         print(
-            f"[done]  {sample.id} {variant.name} r{r} -> {verdict_txt} "
+            f"{tag} {sample.id} {variant.name} r{r} -> {verdict_txt} "
             f"({cost_txt}, {review_usage.duration_s:.1f}s)",
             flush=True,
         )
@@ -244,7 +359,12 @@ def run_eval(
         commit = read_commit_info(repo, sample.introducing_sha, sample.parent_sha)
         truth = None if skip_judge else load_ground_truth(sample.id, root=root)
 
-        with detached_worktree(repo, sample.introducing_sha, worktrees_base) as wt:
+        with isolated_checkout(
+            repo,
+            sample.introducing_sha,
+            sample.parent_sha,
+            base_dir=checkout_base,
+        ) as checkout_dir:
             jobs = [
                 (variant, variant.content_hash(root), variant.resolved_skill_path(root), r)
                 for variant in variants
@@ -257,7 +377,7 @@ def run_eval(
                             sample,
                             commit,
                             truth,
-                            wt,
+                            checkout_dir,
                             variant,
                             v_hash,
                             skill_path.read_text(encoding="utf-8"),
@@ -272,7 +392,7 @@ def run_eval(
                             sample,
                             commit,
                             truth,
-                            wt,
+                            checkout_dir,
                             variant,
                             v_hash,
                             skill_path.read_text(encoding="utf-8"),
@@ -283,6 +403,8 @@ def run_eval(
                     for fut in as_completed(futures):
                         all_results.append(fut.result())
 
-    report_md = render_report(all_results, title=f"Eval: {eval_set.name}")
-    (run_dir / "report.md").write_text(report_md, encoding="utf-8")
+    # Render report.md from every artifact in run_dir so filtered retries keep the full population.
+    full_results = load_run_results(run_dir)
+    report_md = render_report(full_results, title=f"Eval: {eval_set.name}")
+    _atomic_write_text(run_dir / "report.md", report_md)
     return all_results

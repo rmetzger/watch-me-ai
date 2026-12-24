@@ -113,6 +113,10 @@ class SampleRunResult(_Strict):
     review_usage: UsageRecord
     judge: JudgeVerdict | None = None
     error: str | None = None
+    review_error: str | None = None
+    judge_error: str | None = None
+    review_input_hash: str = ""
+    scoring_hash: str = ""
     timestamp: str
 
 

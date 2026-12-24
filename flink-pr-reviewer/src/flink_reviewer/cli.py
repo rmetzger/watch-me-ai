@@ -384,7 +384,6 @@ def eval_run(
         skip_judge=skip_judge,
         split=split,
         sample_ids=set(sample) if sample else None,
-        cache_dir=cfg.paths.cache_dir,
         ledger_path=cfg.paths.runs_dir / "ledger.jsonl",
         use_cache=not no_cache,
         concurrency=concurrency,
