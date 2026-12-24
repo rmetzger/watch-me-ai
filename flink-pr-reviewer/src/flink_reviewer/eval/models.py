@@ -63,6 +63,11 @@ class VariantConfig(_Strict):
     timeout_s: int = 900
     description: str = ""
     notes: str = ""
+    # "multi-agent" expects skill_path to be a directory, see eval/multi_agent.py.
+    pipeline: Literal["single", "multi-agent"] = "single"
+    specialists: list[str] = Field(default_factory=list)
+    judge_model: str | None = None
+    judge_effort: str | None = None
 
     def resolved_skill_path(self, root: Path) -> Path:
         return (root / self.skill_path).resolve()
@@ -70,9 +75,19 @@ class VariantConfig(_Strict):
     def content_hash(self, root: Path) -> str:
         """Stable SHA-256 prefix over the variant config and skill file bytes."""
         h = hashlib.sha256()
-        h.update(self.model_dump_json().encode("utf-8"))
+        # Fields added after the first runs are hashed only when set, so that the
+        # hashes recorded in eval/runs/ stay valid.
+        added = {"pipeline", "specialists", "judge_model", "judge_effort"}
+        unset = added - self.model_fields_set
+        h.update(self.model_dump_json(exclude=unset).encode("utf-8"))
         h.update(b"\0")
-        h.update(self.resolved_skill_path(root).read_bytes())
+        skill = self.resolved_skill_path(root)
+        if skill.is_dir():
+            for path in sorted(skill.rglob("*.md")):
+                h.update(str(path.relative_to(skill)).encode("utf-8") + b"\0")
+                h.update(path.read_bytes() + b"\0")
+        else:
+            h.update(skill.read_bytes())
         return h.hexdigest()[:12]
 
 
@@ -87,6 +102,15 @@ class UsageRecord(_Strict):
     duration_s: float = 0.0
 
 
+class StageRecord(_Strict):
+    """One agent call of a multi-agent review."""
+
+    name: str
+    model: str
+    output: dict[str, Any]
+    usage: UsageRecord
+
+
 class JudgeVerdict(_Strict):
     verdict: Literal["caught", "partial", "missed"]
     confidence: float = Field(ge=0.0, le=1.0)
@@ -96,6 +120,25 @@ class JudgeVerdict(_Strict):
     likely_noise_findings: int = Field(ge=0)
     judge_model: str = ""
     judge_usage: UsageRecord | None = None
+
+
+class FindingAudit(_Strict):
+    title: str
+    status: Literal["confirmed", "refuted", "unproven"]
+    would_fix: bool
+    reason: str
+
+    @property
+    def accepted(self) -> bool:
+        return self.status == "confirmed" and self.would_fix
+
+
+class AuditResult(_Strict):
+    """Findings of one review, checked against the code by an auditor (eval/audit.py)."""
+
+    model: str
+    findings: list[FindingAudit]
+    usage: UsageRecord
 
 
 class SampleRunResult(_Strict):
@@ -117,6 +160,8 @@ class SampleRunResult(_Strict):
     judge_error: str | None = None
     review_input_hash: str = ""
     scoring_hash: str = ""
+    stages: list[StageRecord] = Field(default_factory=list)
+    audit: AuditResult | None = None
     timestamp: str
 
 

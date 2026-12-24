@@ -13,16 +13,20 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from flink_reviewer.eval.audit import audit_review
 from flink_reviewer.eval.backends import EvalBackend, EvalRequest
 from flink_reviewer.eval.judge import score_review, scoring_identity
 from flink_reviewer.eval.models import (
+    AuditResult,
     EvalSample,
     EvalSet,
     GroundTruth,
     SampleRunResult,
+    StageRecord,
     UsageRecord,
     VariantConfig,
 )
+from flink_reviewer.eval.multi_agent import MultiAgentReviewer
 from flink_reviewer.eval.pricing import estimate_cost_usd, load_pricing
 from flink_reviewer.eval.report import load_run_results, render_report
 from flink_reviewer.git_worktree import CommitInfo, isolated_checkout, read_commit_info
@@ -62,6 +66,11 @@ def build_review_prompt(sample: EvalSample, commit: CommitInfo, skill_text: str)
         f"{commit.diff}\n"
         "```\n"
     )
+
+
+def build_commit_prompt(sample: EvalSample, commit: CommitInfo) -> str:
+    """Harness rules, commit message and diff, without a skill (multi-agent stages add theirs)."""
+    return build_review_prompt(sample, commit, "The instructions follow after the diff.")
 
 
 def review_input_identity(
@@ -232,11 +241,17 @@ def run_eval(
         checkout_dir: Path,
         variant: VariantConfig,
         v_hash: str,
-        skill_text: str,
+        skill_path: Path,
         r: int,
     ) -> SampleRunResult:
         out_file = _result_path(run_dir, variant, sample, r)
-        review_prompt = build_review_prompt(sample, commit, skill_text)
+        multi_agent = variant.pipeline == "multi-agent"
+        # The skill files of a multi-agent variant are covered by v_hash.
+        review_prompt = (
+            build_commit_prompt(sample, commit)
+            if multi_agent
+            else build_review_prompt(sample, commit, skill_path.read_text(encoding="utf-8"))
+        )
         r_hash = review_input_identity(v_hash, sample, review_prompt)
         s_hash = scoring_identity(judge_model, truth) if truth is not None else ""
 
@@ -262,23 +277,38 @@ def run_eval(
         review_usage = UsageRecord()
         judge_verdict = None
         reused_review = False
+        stages: list[StageRecord] = []
+        audit: AuditResult | None = None
 
         if review_cached and cached is not None:
             review_text = cached.review_text
             review_usage = cached.review_usage
+            stages = cached.stages
+            audit = cached.audit
             reused_review = True
         else:
             try:
-                request = EvalRequest(
-                    prompt=review_prompt,
-                    workdir=checkout_dir,
-                    model=variant.model,
-                    effort=variant.effort,
-                    max_budget_usd=variant.max_budget_usd,
-                    read_only=True,
-                    timeout_s=variant.timeout_s,
-                )
-                res = _backend_for(variant).run(request)
+                if multi_agent:
+                    res, stages = MultiAgentReviewer(
+                        _backend_for(variant), root / ".cache" / "eval-stages"
+                    ).review(
+                        commit_prompt=review_prompt,
+                        skill_dir=skill_path,
+                        variant=variant,
+                        workdir=checkout_dir,
+                        repeat=r,
+                    )
+                else:
+                    request = EvalRequest(
+                        prompt=review_prompt,
+                        workdir=checkout_dir,
+                        model=variant.model,
+                        effort=variant.effort,
+                        max_budget_usd=variant.max_budget_usd,
+                        read_only=True,
+                        timeout_s=variant.timeout_s,
+                    )
+                    res = _backend_for(variant).run(request)
                 review_text = res.text
                 est_cost = estimate_cost_usd(
                     model=variant.model,
@@ -334,6 +364,8 @@ def run_eval(
             judge_error=judge_error,
             review_input_hash=r_hash,
             scoring_hash=s_hash if judge_verdict is not None else "",
+            stages=stages,
+            audit=audit,
             timestamp=now,
         )
         _atomic_write_text(out_file, record.model_dump_json(indent=2))
@@ -384,7 +416,7 @@ def run_eval(
                             checkout_dir,
                             variant,
                             v_hash,
-                            skill_path.read_text(encoding="utf-8"),
+                            skill_path,
                             r,
                         )
                         for variant, v_hash, skill_path, r in jobs
@@ -406,7 +438,7 @@ def run_eval(
                             checkout_dir,
                             variant,
                             v_hash,
-                            skill_path.read_text(encoding="utf-8"),
+                            skill_path,
                             r,
                         )
                     )
@@ -432,3 +464,58 @@ def run_eval(
     report_md = render_report(full_results, title=f"Eval: {eval_set.name}")
     _atomic_write_text(run_dir / "report.md", report_md)
     return all_results
+
+
+def audit_run(
+    *,
+    repo: Path,
+    eval_set: EvalSet,
+    run_dir: Path,
+    backend: EvalBackend,
+    model: str,
+    sample_ids: set[str] | None = None,
+    concurrency: int = 1,
+) -> None:
+    """Audit the reviews in ``run_dir`` that have no audit yet and update them in place."""
+    samples = {s.id: s for s in eval_set.samples}
+    todo = []
+    for path in sorted(run_dir.glob("*/*.json")):
+        res = _load_cached_result(path)
+        if res is None or res.review_error or res.sample_id not in samples:
+            continue
+        if sample_ids is not None and res.sample_id not in sample_ids:
+            continue
+        if res.audit is None or res.audit.model != model:
+            todo.append((path, res))
+
+    def _audit(path: Path, res: SampleRunResult) -> None:
+        sample = samples[res.sample_id]
+        commit = read_commit_info(repo, sample.introducing_sha, sample.parent_sha)
+        try:
+            with isolated_checkout(repo, sample.introducing_sha, sample.parent_sha) as workdir:
+                audit = audit_review(
+                    backend=backend,
+                    model=model,
+                    commit_prompt=build_commit_prompt(sample, commit),
+                    review_text=res.review_text,
+                    workdir=workdir,
+                )
+        except Exception as exc:
+            print(f"[audit]  {res.sample_id} {res.variant_name} ERR {exc}"[:300], flush=True)
+            return
+        updated = res.model_copy(update={"audit": audit})
+        _atomic_write_text(path, updated.model_dump_json(indent=2))
+        accepted = sum(f.accepted for f in audit.findings)
+        print(
+            f"[audit]  {res.sample_id} {res.variant_name} r{res.repeat} "
+            f"accepted {accepted}/{len(audit.findings)}",
+            flush=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for fut in [pool.submit(_audit, p, r) for p, r in todo]:
+            fut.result()
+    _atomic_write_text(
+        run_dir / "report.md",
+        render_report(load_run_results(run_dir), title=f"Eval: {eval_set.name}"),
+    )

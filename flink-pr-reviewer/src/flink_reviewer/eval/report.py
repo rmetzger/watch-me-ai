@@ -94,12 +94,12 @@ def render_report(results: list[SampleRunResult], *, title: str = "Flink PR Revi
         "",
         (
             "| Variant | Skill | Model | Hash | Samples | Caught | Partial | Missed | "
-            "Recall (mean ± spread) | Findings / review | Noise / review | "
+            "Recall (mean ± spread) | Findings / review | Noise / review | Accepted (audit) | "
             "Avg tokens | Avg cost / review | Total cost | Avg time |"
         ),
         (
             "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | "
-            "---: | ---: | ---: | ---: |"
+            "--- | ---: | ---: | ---: | ---: |"
         ),
     ]
 
@@ -153,13 +153,23 @@ def render_report(results: list[SampleRunResult], *, title: str = "Flink PR Revi
             else None
         )
 
+        audits = [r.audit for r in items if r.audit is not None]
+        audited = [f for a in audits for f in a.findings]
+        audit_txt = "n/a"
+        if audited:
+            accepted = sum(f.accepted for f in audited)
+            audit_txt = (
+                f"{100.0 * accepted / len(audited):.0f}% ({accepted}/{len(audited)} findings, "
+                f"{len(audits)} reviews)"
+            )
+
         tokens_txt = f"{avg_tokens:,.0f}" if avg_tokens is not None else "n/a"
         time_txt = f"{avg_time:.1f}s" if avg_time is not None else "n/a"
         lines.append(
             f"| `{variant_name}` | `{first.skill}` | `{first.model}` | `{first.variant_hash}` "
             f"| {len(reviewed_items)}/{len(items)} | {caught} | {partial} | {missed} "
             f"| {recall_str} | {_fmt_float(avg_findings, '.1f')} | {_fmt_float(avg_noise, '.1f')} "
-            f"| {tokens_txt} "
+            f"| {audit_txt} | {tokens_txt} "
             f"| {_fmt_float(avg_cost, '.3f', '$')} | {_fmt_float(total_cost, '.2f', '$')} "
             f"| {time_txt} |"
         )

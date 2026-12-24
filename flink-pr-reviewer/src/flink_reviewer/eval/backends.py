@@ -24,8 +24,19 @@ _ENV_KEEP = (
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
 )
-_ENV_KEEP_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_")
+# No blanket CLAUDE_ prefix: when an eval is started from inside a Claude Code session,
+# that would hand the session's effort level and messaging token to the reviewer.
+_ENV_KEEP_PREFIXES = (
+    "ANTHROPIC_",
+    "CLAUDE_CODE_USE_",
+    "AWS_",
+    "GOOGLE_",
+    "CLOUD_ML_",
+    "VERTEX_",
+)
 
 
 def _minimal_env() -> dict[str, str]:
