@@ -629,8 +629,8 @@ step is a variant measured against the smoke set.
       inserts the skill into `prompts/default/skill.md` and keeps the
       structured output; every review now has a risk rating; `post` previews
       the GitHub review and sends it only with `--yes`. First use:
-      apache/flink#30446 (reviewed; not posted yet, because the `gh` token
-      has no write access to apache/flink).
+      apache/flink#30446, posted 2026-12-24 as review 6500321770 (5 inline
+      comments; record in `data/prs/30446/posted-f3fc8143f3be.json`).
 - [ ] Output schema v2 (R7): every finding structured (also outside the
       diff), `scope`, `evidence`, quoted `rule`, dismissed concerns, severity
       `high`/`medium`/`low`

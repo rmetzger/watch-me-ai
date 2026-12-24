@@ -28,4 +28,10 @@ uv run flink-reviewer post 30446 --yes    # post as a COMMENT review
 
 `post` uses `GITHUB_TOKEN`, else the token `gh` is logged in with. It needs
 pull-request write access to apache/flink; a fine-grained token limited to
-your own repositories gets a 403.
+your own repositories gets a 403. A classic token with only `public_repo`
+works. Keep it in a file and set it for this one command, so `gh` keeps its
+own login:
+
+```bash
+GITHUB_TOKEN="$(cat ~/.config/flink-reviewer/github-token)" uv run flink-reviewer post 30446 --yes
+```
