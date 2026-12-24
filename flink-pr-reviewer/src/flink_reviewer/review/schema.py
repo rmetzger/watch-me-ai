@@ -77,6 +77,7 @@ class ReviewMeta(_Strict):
     model: str
     effort: str
     skill: str = ""  # review.skill, if the review used one
+    skill_hash: str = ""  # content of the skill file; reviews stored before the field have none
     created_at: str
     duration_s: float
     num_turns: int | None = None
