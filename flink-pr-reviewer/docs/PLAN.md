@@ -725,6 +725,7 @@ step is a variant measured against the smoke set.
 - [x] Public pages (2026-12-24, D26): `/quality` with the skill and its eval
       results, `/status` with the system state and the queue. Review pages say
       whether the eval results apply to them.
+- [x] New styles reach browsers with each deploy (2026-12-24, D31)
 - [ ] Export new reviews from `~/reviewer-data` to the repo (a periodic PR),
       so they stay part of the public record
 
