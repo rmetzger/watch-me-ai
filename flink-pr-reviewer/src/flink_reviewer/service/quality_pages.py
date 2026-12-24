@@ -51,8 +51,8 @@ def _headline(score: Score, config: Config) -> str:
         )
     if not score.current:
         usage += (
-            " The skill or its settings have changed since this run, so the text below may be newer "
-            "than the scores."
+            " The skill or its settings have changed since this run, so the text below may be "
+            "newer than the scores."
         )
     cost = f" and costs ${score.cost:.2f} at API prices" if score.cost is not None else ""
     held_out = (
